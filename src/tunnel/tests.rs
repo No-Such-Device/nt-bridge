@@ -43,16 +43,20 @@ async fn serve(entries: Vec<NtEntry>) -> String {
 }
 
 async fn serve_with(entries: Vec<NtEntry>, token: Option<&str>) -> String {
+    serve_full(entries, token, CancellationToken::new()).await
+}
+
+async fn serve_full(
+    entries: Vec<NtEntry>,
+    token: Option<&str>,
+    cancel: CancellationToken,
+) -> String {
     let cfg = ServeConfig {
         listen: "127.0.0.1:0".parse().unwrap(),
         token: token.map(Into::into),
         max_body: body_limit(1 << 20),
     };
-    let app = router(
-        Arc::new(Registry::new(entries)),
-        &cfg,
-        CancellationToken::new(),
-    );
+    let app = router(Arc::new(Registry::new(entries)), &cfg, cancel);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await });
@@ -155,17 +159,14 @@ async fn other_messages_pass_through_and_bad_frames_are_dropped() {
 }
 
 #[tokio::test]
-async fn an_unsupported_nt_answers_only_its_version() {
+async fn an_unsupported_nt_is_plain_pass_through() {
     let (session, _nt) = nt();
     let url = serve(vec![entry(session, false)]).await;
     let mut a = connect(&url).await;
     send(&mut a, &version_request(0)).await;
     assert_eq!(next_binary(&mut a).await[6], 0x32);
     send(&mut a, &codec::build(0, 0x60, &[])).await;
-    match next(&mut a, 2000).await {
-        Some(Ws::Close(Some(f))) => assert_eq!(u16::from(f.code), close::UNSUPPORTED),
-        other => panic!("expected a close, got {other:?}"),
-    }
+    assert_eq!(next_binary(&mut a).await[6], 0x60);
 }
 
 struct Sink;
@@ -205,12 +206,7 @@ async fn an_unknown_nt_is_not_found() {
 async fn a_client_that_falls_behind_is_closed() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (close, close_rx) = watch::channel(None);
-    let outbox = Outbox {
-        tx,
-        messages: AtomicUsize::new(0),
-        bytes: AtomicUsize::new(0),
-        close,
-    };
+    let outbox = Outbox::new(tx, close);
     for _ in 0..QUEUE_MESSAGES {
         outbox.push(vec![0xF8]);
     }
@@ -222,17 +218,21 @@ async fn a_client_that_falls_behind_is_closed() {
     assert_eq!(*close_rx.borrow(), None);
     outbox.push(vec![0xF8]);
     assert_eq!(*close_rx.borrow(), Some(close::TOO_SLOW));
-    // Bytes count too.
-    let (tx, _rx) = mpsc::unbounded_channel();
+    // Bytes count too, but one message of any size may wait alone (an SD
+    // download).
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let (close, close_rx) = watch::channel(None);
-    let outbox = Outbox {
-        tx,
-        messages: AtomicUsize::new(0),
-        bytes: AtomicUsize::new(0),
-        close,
-    };
+    let outbox = Outbox::new(tx, close);
     outbox.push(vec![0; QUEUE_BYTES + 1]);
+    assert_eq!(*close_rx.borrow(), None);
+    outbox.push(vec![0; 10]);
     assert_eq!(*close_rx.borrow(), Some(close::TOO_SLOW));
+    assert_eq!(rx.recv().await.unwrap().len(), QUEUE_BYTES + 1);
+    assert_eq!(
+        outbox.messages.load(Ordering::SeqCst),
+        1,
+        "the refused one is not counted"
+    );
 }
 
 #[test]
@@ -258,6 +258,7 @@ fn frames_are_one_midi_message() {
         &[0xB0, 1, 2, 3],
         &[0xB0, 0x80, 2],
         &[0xF7],
+        &[0xF0, 0x00, 0x21, 0x27, 0x6D, 0x00, 0xF7],
     ] {
         assert_eq!(frame(bad), Frame::Invalid, "{bad:?}");
     }
@@ -276,4 +277,75 @@ async fn the_tunnel_needs_the_token_when_there_is_one() {
     let (mut c, _) = connect_async(req).await.unwrap();
     send(&mut c, &version_request(0)).await;
     assert_eq!(next_binary(&mut c).await[6], 0x32);
+}
+
+#[tokio::test]
+async fn a_client_that_stops_reading_is_cut_off() {
+    let (session, nt) = nt();
+    let url = serve(vec![entry(session, true)]).await;
+    let mut a = connect(&url).await;
+    send(&mut a, &version_request(0)).await;
+    next_binary(&mut a).await;
+    // 26 MB of NT output, more than the queue and the socket buffers hold,
+    // while the client reads nothing.
+    let mut big = vec![0xF0, 0x7D];
+    big.extend(std::iter::repeat_n(0x11, 64 << 10));
+    big.push(0xF7);
+    for _ in 0..400 {
+        nt.inject.send(big.clone()).unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Now read: the connection ends instead of delivering everything.
+    let mut got = 0;
+    let ended = timeout(Duration::from_secs(10), async {
+        while let Some(Ok(m)) = a.next().await {
+            match m {
+                Ws::Binary(_) => got += 1,
+                Ws::Close(_) => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "the connection stayed open");
+    assert!(got < 400, "{got}");
+}
+
+#[tokio::test]
+async fn each_reply_carries_the_id_of_its_own_request() {
+    let (session, _nt) = nt();
+    let url = serve(vec![entry(session, true)]).await;
+    let mut a = connect(&url).await;
+    send(&mut a, &codec::build(3, 0x60, &[])).await;
+    send(&mut a, &version_request(5)).await;
+    assert_eq!(next_binary(&mut a).await[5], 3);
+    assert_eq!(next_binary(&mut a).await[5], 5);
+}
+
+#[tokio::test]
+async fn late_nt_output_carries_the_clients_id() {
+    let (session, nt) = nt();
+    let url = serve(vec![entry(session, true)]).await;
+    let mut a = connect(&url).await;
+    send(&mut a, &version_request(9)).await;
+    next_binary(&mut a).await;
+    // Lua output that arrived after its request was done.
+    nt.inject.send(codec::build(0, 0x09, b"hello\0")).unwrap();
+    let m = next_binary(&mut a).await;
+    assert_eq!((m[5], m[6]), (9, 0x09));
+}
+
+#[tokio::test]
+async fn stopping_the_bridge_closes_tunnels_cleanly() {
+    let (session, _nt) = nt();
+    let cancel = CancellationToken::new();
+    let url = serve_full(vec![entry(session, true)], None, cancel.clone()).await;
+    let mut a = connect(&url).await;
+    send(&mut a, &version_request(0)).await;
+    next_binary(&mut a).await;
+    cancel.cancel();
+    match next(&mut a, 2000).await {
+        Some(Ws::Close(Some(f))) => assert_eq!(u16::from(f.code), close::GOING_AWAY),
+        other => panic!("expected a close, got {other:?}"),
+    }
 }

@@ -5,7 +5,7 @@
 use super::Tracker;
 use crate::codec::{self, ReplyClass};
 use crate::model::Source;
-use crate::reader::{ReadError, Reader};
+use crate::reader::{ReadError, Reader, has_dynamic_shape};
 use crate::session::{Health, Priority};
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -102,6 +102,8 @@ impl Tracker {
             return Ok(());
         };
         let mut new = model.preset.clone();
+        // Set when what was written can have changed a slot's parameters.
+        let mut reshaped = false;
         for s in &scopes {
             match *s {
                 Scope::Values(slot) if !swept => {
@@ -109,9 +111,10 @@ impl Tracker {
                         continue;
                     };
                     let values = reader.values(slot).await?;
-                    if values.len() != sl.shape.parameters.len() {
-                        // A new program brought new parameters.
-                        self.structure_due = true;
+                    // A new program (Lua Script, Three Pot) brings new
+                    // parameters, perhaps as many as before.
+                    if values.len() != sl.shape.parameters.len() || has_dynamic_shape(&sl.guid) {
+                        reshaped = true;
                         continue;
                     }
                     sl.value_strings = reader.value_strings(slot, &sl.shape).await?;
@@ -125,7 +128,7 @@ impl Tracker {
                     if h.guid != sl.guid
                         || h.specifications.as_deref().unwrap_or(&[]) != sl.specifications
                     {
-                        self.structure_due = true;
+                        reshaped = true;
                         continue;
                     }
                     sl.name = h.name;
@@ -168,6 +171,10 @@ impl Tracker {
             }
         }
         self.commit(new, &Source::Tunnel);
+        if reshaped {
+            self.sweep_as(true, Source::Tunnel, Priority::Background, false)
+                .await?;
+        }
         Ok(())
     }
 }

@@ -1858,3 +1858,49 @@ async fn a_structure_check_gives_way_to_a_tunnel_write() {
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].source, Source::Tunnel);
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_edit_reads_back_a_waiting_tunnel_write_first() {
+    let sim = sim_with(vec![clock_slot(), attn_slot()]);
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    // The tunnel changed parameter 0; an MCP edit of parameter 1 follows
+    // before the read-back is due.
+    sim.lock().unwrap().slots[0].values[0] = 1300;
+    let mut w = p16(0, 0);
+    w.extend(encode16(1300));
+    h.tunnel_wrote(0x46, &w);
+    edit(&h, None, set(0, 1, ValueSpec::Raw(3))).await.unwrap();
+    let events = h.changes_since(0).events;
+    let tunnel: Vec<_> = events
+        .iter()
+        .filter(|e| e.source == Source::Tunnel)
+        .collect();
+    assert_eq!(tunnel.len(), 1, "{events:?}");
+    assert_eq!(h.current().unwrap().preset.slots[0].values[0].raw, 1300);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tunnel_program_change_rereads_the_shape_as_the_tunnels() {
+    let sim = sim_with(vec![lua_slot("a.lua", "Rate")]);
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    {
+        let mut s = sim.lock().unwrap();
+        s.slots[0].values[0] = 2;
+        s.slots[0].strings = vec![(0, "c.lua")];
+        s.slots[0].params[1].name = "Cutoff";
+    }
+    let mut w = p16(0, 0);
+    w.extend(encode16(2));
+    h.tunnel_wrote(0x46, &w);
+    sleep(Duration::from_millis(100)).await;
+    let m = h.current().unwrap();
+    assert_eq!(m.preset.slots[0].shape.parameters[1].info.name, "Cutoff");
+    let events = h.changes_since(0).events;
+    assert!(!events.is_empty());
+    assert!(
+        events.iter().all(|e| e.source == Source::Tunnel),
+        "{events:?}"
+    );
+}

@@ -358,7 +358,9 @@ impl Task {
     }
 
     fn enqueue(&mut self, job: Job) {
-        let is_normal = matches!(job.req.kind, Kind::Normal { .. });
+        // Raw messages too: a stream of them (clock from a tunnel client)
+        // would keep the session from ever pinging.
+        let is_normal = matches!(job.req.kind, Kind::Normal { .. } | Kind::Raw(_));
         if is_normal && self.health() == Health::Unresponsive {
             let _ = job.done.send(Err(SessionError::Unresponsive));
             return;
@@ -383,7 +385,7 @@ impl Task {
         for q in [&mut self.client, &mut self.background] {
             let mut keep = VecDeque::new();
             for job in q.drain(..) {
-                if all || matches!(job.req.kind, Kind::Normal { .. }) {
+                if all || matches!(job.req.kind, Kind::Normal { .. } | Kind::Raw(_)) {
                     let _ = job.done.send(Err(err.clone()));
                 } else {
                     keep.push_back(job);

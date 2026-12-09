@@ -132,10 +132,15 @@ impl ModelHandle {
     /// have changed is read back once the client's burst is over.
     pub fn tunnel_wrote(&self, cmd: u8, payload: &[u8]) {
         if let Some(s) = readback::scope(cmd, payload) {
-            self.edits_waiting.fetch_add(1, Ordering::SeqCst);
-            if self.commands.send(Command::Tunnel(s)).is_err() {
-                self.edits_waiting.fetch_sub(1, Ordering::SeqCst);
-            }
+            self.tunnel_changed(s);
+        }
+    }
+
+    /// A tunnel write of this scope has been sent to the NT.
+    pub fn tunnel_changed(&self, s: Scope) {
+        self.edits_waiting.fetch_add(1, Ordering::SeqCst);
+        if self.commands.send(Command::Tunnel(s)).is_err() {
+            self.edits_waiting.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
@@ -335,6 +340,11 @@ impl Tracker {
     }
 
     async fn command(&mut self, c: Command) {
+        // A tunnel write waiting to be read back goes first: an edit's or a
+        // refresh's read-back would otherwise put its change down to them.
+        if self.tunnel_due.is_some() && !matches!(c, Command::Tunnel(_)) {
+            self.tunnel_readback().await;
+        }
         match c {
             Command::Refresh(reply) => {
                 let r = self

@@ -126,7 +126,7 @@ async fn nts(State(registry): State<Arc<Registry>>) -> Json<Value> {
 
 pub fn router(registry: Arc<Registry>, cfg: &ServeConfig, cancel: CancellationToken) -> Router {
     let mut mcp_cfg = StreamableHttpServerConfig::default()
-        .with_cancellation_token(cancel)
+        .with_cancellation_token(cancel.clone())
         .with_max_request_body_bytes(cfg.max_body);
     if !cfg.listen.ip().is_loopback() {
         // Reached by LAN names and addresses we cannot list; the bearer
@@ -141,7 +141,10 @@ pub fn router(registry: Arc<Registry>, cfg: &ServeConfig, cancel: CancellationTo
     );
     let mut app = Router::new()
         .route("/nts", get(nts))
-        .route("/nts/{name}/midi", get(crate::tunnel::handler))
+        .route(
+            "/nts/{name}/midi",
+            get(crate::tunnel::handler).layer(axum::Extension(cancel.clone())),
+        )
         .with_state(registry)
         .route_service("/mcp", mcp);
     if cfg.listen.ip().is_loopback() {

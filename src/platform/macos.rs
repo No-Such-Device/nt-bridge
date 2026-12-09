@@ -12,14 +12,17 @@ use std::ffi::CString;
 /// Endpoint names that mark a disting NT.
 const NT_PORT: &str = "disting NT";
 
-fn cf_to_string(s: CFStringRef) -> String {
-    let mut buf = vec![0 as std::ffi::c_char; 1024];
+fn cf_to_string(s: CFStringRef) -> Option<String> {
+    let mut buf = vec![0 as std::ffi::c_char; 4096];
     // SAFETY: `s` is a valid CFString and `buf` is writable for its length.
-    unsafe { CFStringGetCString(s, buf.as_mut_ptr(), buf.len() as _, kCFStringEncodingUTF8) };
-    // SAFETY: CFStringGetCString wrote a NUL-terminated string (or left zeros).
-    unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }
-        .to_string_lossy()
-        .into_owned()
+    let ok =
+        unsafe { CFStringGetCString(s, buf.as_mut_ptr(), buf.len() as _, kCFStringEncodingUTF8) };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: on success CFStringGetCString wrote a NUL-terminated string into `buf`.
+    let c = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
+    Some(c.to_string_lossy().into_owned())
 }
 
 fn string_prop(o: MIDIObjectRef, key: CFStringRef) -> Option<String> {
@@ -32,7 +35,7 @@ fn string_prop(o: MIDIObjectRef, key: CFStringRef) -> Option<String> {
     let r = cf_to_string(s);
     // SAFETY: we own the +1 reference returned above.
     unsafe { CFRelease(s as CFTypeRef) };
-    Some(r)
+    r
 }
 
 fn named_prop(o: MIDIObjectRef, name: &str) -> Option<String> {

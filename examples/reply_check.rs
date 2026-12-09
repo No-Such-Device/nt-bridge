@@ -139,10 +139,7 @@ fn main() -> anyhow::Result<()> {
             label,
             cmd,
             hex(&payload),
-            format!("{class:?}")
-                .split(['(', ' '])
-                .next()
-                .unwrap_or(""),
+            format!("{class:?}").split(['(', ' ']).next().unwrap_or(""),
             got.len()
         );
         if let Some((t, m)) = got.first() {

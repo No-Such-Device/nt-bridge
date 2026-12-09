@@ -19,8 +19,10 @@ pub struct SessionConfig {
     pub reply_timeout: Duration,
     /// For the first request after a structural write.
     pub structural_timeout: Duration,
-    /// Quiet time that ends settling after a timeout.
+    /// SysEx-quiet time that ends settling after a timeout.
     pub settle_quiet: Duration,
+    /// Longest settling can last, even while SysEx keeps arriving.
+    pub settle_max: Duration,
     /// Minimum time between writes.
     pub write_gap: Duration,
     pub ping_interval: Duration,
@@ -39,6 +41,7 @@ impl Default for SessionConfig {
             reply_timeout: Duration::from_secs(1),
             structural_timeout: Duration::from_secs(5),
             settle_quiet: Duration::from_millis(100),
+            settle_max: Duration::from_secs(2),
             write_gap: Duration::from_millis(2),
             ping_interval: Duration::from_secs(2),
             pings_before_rescan: 3,
@@ -63,9 +66,11 @@ enum Kind {
         cmd: u8,
         payload: Vec<u8>,
     },
-    /// `0x22` at a given SysEx ID, short timeout, no retry, no health effect.
+    /// `0x22` at a given SysEx ID: no retry, no health effect. Waits
+    /// `timeout`, or the configured probe timeout.
     Probe {
         id: u8,
+        timeout: Option<Duration>,
     },
     SetId(u8),
 }
@@ -85,10 +90,11 @@ impl Request {
         }
     }
 
-    /// Ask whether an NT answers at SysEx ID `id` (spec §4.1).
-    pub fn probe(id: u8) -> Request {
+    /// Ask whether an NT answers at SysEx ID `id` (spec §4.1). With no
+    /// `timeout`, waits only the short discovery probe time.
+    pub fn probe(id: u8, timeout: Option<Duration>) -> Request {
         Request {
-            kind: Kind::Probe { id },
+            kind: Kind::Probe { id, timeout },
         }
     }
 
@@ -173,7 +179,7 @@ impl Session {
             input_closed: false,
             framer: Framer::default(),
             pending: VecDeque::new(),
-            last_rx: Instant::now(),
+            last_sysex_rx: Instant::now(),
             jobs_rx,
             client: VecDeque::new(),
             background: VecDeque::new(),
@@ -252,7 +258,7 @@ struct Task {
     input_closed: bool,
     framer: Framer,
     pending: VecDeque<MidiMessage>,
-    last_rx: Instant,
+    last_sysex_rx: Instant,
     jobs_rx: mpsc::UnboundedReceiver<Job>,
     client: VecDeque<Job>,
     background: VecDeque<Job>,
@@ -368,10 +374,18 @@ impl Task {
     }
 
     fn frame(&mut self, bytes: &[u8]) {
-        self.last_rx = Instant::now();
+        let was_in_sysex = self.framer.in_sysex();
         let mut out = Vec::new();
         let mut discards = Vec::new();
         self.framer.push(bytes, &mut out, &mut discards);
+        // Only SysEx counts as activity: MIDI clock or CCs must not hold off a
+        // timeout or settling.
+        if was_in_sysex
+            || self.framer.in_sysex()
+            || out.iter().any(|m| matches!(m, MidiMessage::Sysex(_)))
+        {
+            self.last_sysex_rx = Instant::now();
+        }
         for d in discards {
             match d {
                 Discard::Aborted { len } => {
@@ -421,7 +435,9 @@ impl Task {
         loop {
             let deadline = match wait {
                 Wait::Fixed(d) => start + d,
-                Wait::Idle { idle, total } => (self.last_rx.max(start) + idle).min(start + total),
+                Wait::Idle { idle, total } => {
+                    (self.last_sysex_rx.max(start) + idle).min(start + total)
+                }
             };
             match self.step(deadline).await {
                 Step::Msg(MidiMessage::Sysex(bytes)) => {
@@ -437,10 +453,32 @@ impl Task {
         }
     }
 
-    /// After a timeout: wait for quiet, discarding late replies (spec §4.3).
-    async fn settle(&mut self) {
+    /// Hand everything already received to subscribers (stray NT replies are
+    /// dropped), so nothing that arrived earlier can answer the next request.
+    fn flush(&mut self) {
         loop {
-            match self.step(Instant::now() + self.cfg.settle_quiet).await {
+            match self.input.try_recv() {
+                Ok(bytes) => self.frame(&bytes),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.close_input();
+                    break;
+                }
+            }
+        }
+        while let Some(m) = self.pending.pop_front() {
+            self.unsolicited(m);
+        }
+    }
+
+    /// After a timeout: wait until no SysEx has arrived for `settle_quiet`
+    /// (at most `settle_max`), discarding late replies (spec §4.3).
+    async fn settle(&mut self) {
+        let start = Instant::now();
+        let cap = start + self.cfg.settle_max;
+        loop {
+            let deadline = (self.last_sysex_rx.max(start) + self.cfg.settle_quiet).min(cap);
+            match self.step(deadline).await {
                 Step::Msg(MidiMessage::Sysex(bytes)) if codec::parse(&bytes).is_some() => {
                     debug!(len = bytes.len(), "late reply discarded while settling");
                 }
@@ -461,6 +499,10 @@ impl Task {
         if is_write && let Some(t) = self.last_write {
             sleep_until(t + self.cfg.write_gap).await;
         }
+        self.flush();
+        if self.input_closed {
+            return Err(SessionError::Closed);
+        }
         let m = codec::build(id, cmd, payload);
         self.out.send(&m).map_err(SessionError::Send)?;
         if is_write {
@@ -470,26 +512,33 @@ impl Task {
     }
 
     async fn run_job(&mut self, job: Job) {
+        if job.done.is_closed() {
+            debug!("request dropped by its client before it was sent");
+            return;
+        }
         let result = match job.req.kind {
             Kind::SetId(id) => {
                 self.id = id;
                 self.id_tx.send_replace(id);
                 Ok(Reply::default())
             }
-            Kind::Probe { id } => self.probe(id).await.ok_or(SessionError::Timeout),
+            Kind::Probe { id, timeout } => {
+                let t = timeout.unwrap_or(self.cfg.probe_timeout);
+                match self.probe(id, t).await {
+                    Some(r) => Ok(r),
+                    None if self.input_closed => Err(SessionError::Closed),
+                    None => Err(SessionError::Timeout),
+                }
+            }
             Kind::Normal { cmd, payload } => self.run_normal(cmd, &payload).await,
         };
         let _ = job.done.send(result);
     }
 
-    async fn probe(&mut self, id: u8) -> Option<Reply> {
+    async fn probe(&mut self, id: u8, timeout: Duration) -> Option<Reply> {
         self.send(id, 0x22, &[], false).await.ok()?;
         let m = self
-            .await_match(
-                id,
-                &Expect::new(0x32, &[]),
-                Wait::Fixed(self.cfg.probe_timeout),
-            )
+            .await_match(id, &Expect::new(0x32, &[]), Wait::Fixed(timeout))
             .await?;
         Some(Reply { messages: vec![m] })
     }
@@ -500,7 +549,9 @@ impl Task {
         }
         let id = self.id;
         let class = codec::reply_class(cmd, payload);
-        let timeout = if std::mem::take(&mut self.long_next) {
+        // Only a request that waits for its reply uses up the longer timeout.
+        let waits = matches!(class, ReplyClass::Single(_));
+        let timeout = if waits && std::mem::take(&mut self.long_next) {
             self.cfg.structural_timeout
         } else {
             self.cfg.reply_timeout
@@ -530,23 +581,23 @@ impl Task {
                 }
                 ReplyClass::Maybe { expect, window } => {
                     let m = self.await_match(id, expect, Wait::Fixed(*window)).await;
-                    return Ok(Reply {
-                        messages: m.into_iter().collect(),
-                    });
+                    return self.at_most_one(m);
                 }
                 ReplyClass::Optional {
                     cmd: out_cmd,
                     window,
                 } => {
-                    return Ok(self.collect(id, *out_cmd, *window).await);
+                    let reply = self.collect(id, *out_cmd, *window).await;
+                    if reply.messages.is_empty() && self.input_closed {
+                        return Err(SessionError::Closed);
+                    }
+                    return Ok(reply);
                 }
                 ReplyClass::Unknown { window } => {
                     let m = self
                         .await_match(id, &Expect::new(cmd, &[]), Wait::Fixed(*window))
                         .await;
-                    return Ok(Reply {
-                        messages: m.into_iter().collect(),
-                    });
+                    return self.at_most_one(m);
                 }
             };
             if let Some(reply) = got {
@@ -563,6 +614,16 @@ impl Task {
             Err(SessionError::Unresponsive)
         } else {
             Err(SessionError::Timeout)
+        }
+    }
+
+    /// A reply that may be absent; absence because the port closed is an error.
+    fn at_most_one(&self, m: Option<Vec<u8>>) -> Result<Reply, SessionError> {
+        match m {
+            None if self.input_closed => Err(SessionError::Closed),
+            m => Ok(Reply {
+                messages: m.into_iter().collect(),
+            }),
         }
     }
 
@@ -615,7 +676,15 @@ impl Task {
         }
         self.failed_pings = 0;
         for candidate in crate::discovery::scan_order(Some(id)) {
-            if candidate != id && self.probe(candidate).await.is_some() {
+            if self.input_closed {
+                return;
+            }
+            if candidate != id
+                && self
+                    .probe(candidate, self.cfg.probe_timeout)
+                    .await
+                    .is_some()
+            {
                 info!(
                     old = id,
                     new = candidate,
@@ -659,7 +728,12 @@ pub(crate) mod tests {
     /// A fake NT: answers requests with `respond`, recording what it got.
     pub(crate) struct FakeNt {
         pub log: Log,
+        /// Bytes "from the NT" that answer nothing (clock, CCs).
+        pub inject: mpsc::UnboundedSender<Vec<u8>>,
     }
+
+    /// Pass as `nt_id` for a fake that leaves every SysEx ID to `respond`.
+    pub(crate) const ANY_ID: u8 = 0xFF;
 
     struct FakeOut(mpsc::UnboundedSender<Vec<u8>>);
 
@@ -679,6 +753,7 @@ pub(crate) mod tests {
         let (from_nt, input) = mpsc::unbounded_channel::<Vec<u8>>();
         let log: Log = Arc::default();
         let log2 = log.clone();
+        let inject = from_nt.clone();
         tokio::spawn(async move {
             while let Some(m) = nt_rx.recv().await {
                 let p = codec::parse(&m).expect("session sent a non-NT message");
@@ -689,7 +764,7 @@ pub(crate) mod tests {
                     .filter(|e| e.1[6] == p.cmd)
                     .count();
                 log2.lock().unwrap().push((Instant::now(), m.clone()));
-                if p.id != nt_id {
+                if nt_id != ANY_ID && p.id != nt_id {
                     continue;
                 }
                 for (delay, bytes) in respond(p.id, p.cmd, p.payload, n) {
@@ -702,7 +777,7 @@ pub(crate) mod tests {
             }
         });
         let session = Session::spawn(Box::new(FakeOut(to_nt)), input, 0, cfg);
-        (session, FakeNt { log })
+        (session, FakeNt { log, inject })
     }
 
     pub(crate) fn now(id: u8, cmd: u8, payload: &[u8]) -> Vec<(Duration, Vec<u8>)> {
@@ -958,5 +1033,190 @@ pub(crate) mod tests {
             sub.recv().await.unwrap(),
             MidiMessage::Short(vec![0xBF, 0x76, 5])
         );
+    }
+
+    fn clock(nt: &FakeNt) {
+        let tx = nt.inject.clone();
+        tokio::spawn(async move {
+            while tx.send(vec![0xF8]).is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn midi_clock_does_not_stall_timeouts_or_settling() {
+        let (s, nt) = fake(0, SessionConfig::default(), |_, _, _, _| vec![]);
+        clock(&nt);
+        let r = tokio::time::timeout(
+            Duration::from_secs(10),
+            s.request(Request::new(0x60, &[]), Priority::Client),
+        )
+        .await
+        .expect("session hung while MIDI clock was running");
+        assert_eq!(r.unwrap_err(), SessionError::Unresponsive);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn download_times_out_when_sysex_stops_despite_clock() {
+        let (s, nt) = fake(0, SessionConfig::default(), |_, _, _, _| vec![]);
+        clock(&nt);
+        let t0 = Instant::now();
+        let r = tokio::time::timeout(
+            Duration::from_secs(60),
+            s.request(Request::new(0x7A, b"\x02/a.json\0"), Priority::Client),
+        )
+        .await
+        .expect("download wait ignored its idle timeout");
+        assert_eq!(r.unwrap_err(), SessionError::Timeout);
+        assert!(t0.elapsed() < Duration::from_secs(12));
+        assert_eq!(nt.cmds(), vec![0x7A], "SD operations are never retried");
+        assert_eq!(s.health(), Health::Responsive);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_download_completes_while_bytes_keep_coming() {
+        let (s, nt) = fake(0, SessionConfig::default(), |_, _, _, _| vec![]);
+        let tx = nt.inject.clone();
+        let req = s.request(Request::new(0x7A, b"\x02/a.json\0"), Priority::Client);
+        let feed = async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let mut head = vec![0xF0, 0, 0x21, 0x27, 0x6D, 0, 0x7A, 0x00, 0x02];
+            tx.send(std::mem::take(&mut head)).unwrap();
+            for _ in 0..15 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                tx.send(vec![1, 2, 3, 4]).unwrap();
+            }
+            tx.send(vec![0xF7]).unwrap();
+        };
+        let (r, ()) = tokio::join!(req, feed);
+        assert_eq!(r.unwrap().messages[0].len(), 9 + 60 + 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lua_output_in_window_and_late_output_to_subscribers() {
+        let (s, _) = fake(0, SessionConfig::default(), |id, cmd, _, _| match cmd {
+            0x08 => vec![
+                (Duration::from_millis(100), codec::build(id, 0x09, b"hi\0")),
+                (Duration::from_secs(1), codec::build(id, 0x09, b"late\0")),
+            ],
+            _ => vec![],
+        });
+        let mut sub = s.subscribe();
+        let r = s
+            .request(Request::new(0x08, b"print('hi')"), Priority::Client)
+            .await
+            .unwrap();
+        assert_eq!(r.messages.len(), 1);
+        let late = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(late, MidiMessage::Sysex(codec::build(0, 0x09, b"late\0")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn port_closing_fails_requests_with_closed() {
+        let (to_nt, _nt_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (from_nt, input) = mpsc::unbounded_channel::<Vec<u8>>();
+        let s = Session::spawn(Box::new(FakeOut(to_nt)), input, 0, SessionConfig::default());
+        let close = async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            from_nt.send(vec![0xF0, 0, 0x21]).unwrap(); // partial SysEx
+            drop(from_nt);
+        };
+        let (r, ()) = tokio::join!(s.request(Request::new(0x60, &[]), Priority::Client), close);
+        assert_eq!(r.unwrap_err(), SessionError::Closed);
+        assert_eq!(
+            s.request(Request::new(0x50, &[0, 0, 0, 1]), Priority::Client)
+                .await
+                .unwrap_err(),
+            SessionError::Closed
+        );
+        assert_eq!(s.health(), Health::Closed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_requests_fail_when_nt_goes_unresponsive() {
+        let (s, nt) = fake(0, SessionConfig::default(), |_, _, _, _| vec![]);
+        let (a, b, c) = tokio::join!(
+            s.request(Request::new(0x60, &[]), Priority::Client),
+            s.request(Request::new(0x41, &[]), Priority::Client),
+            s.request(Request::new(0x44, &[0]), Priority::Background),
+        );
+        for r in [a, b, c] {
+            assert_eq!(r.unwrap_err(), SessionError::Unresponsive);
+        }
+        assert_eq!(nt.cmds(), vec![0x60, 0x60]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn structural_timeout_survives_an_intervening_write() {
+        let (s, nt) = fake(0, SessionConfig::default(), |id, cmd, _, _| match cmd {
+            0x60 => vec![(Duration::from_secs(3), codec::build(id, 0x60, &[14]))],
+            _ => vec![],
+        });
+        s.request(Request::new(0x32, b"attn"), Priority::Client)
+            .await
+            .unwrap();
+        s.request(Request::new(0x51, b"\x0dname\0"), Priority::Client)
+            .await
+            .unwrap();
+        let r = s
+            .request(Request::new(0x60, &[]), Priority::Client)
+            .await
+            .unwrap();
+        assert_eq!(r.payload(), Some(&[14][..]));
+        assert_eq!(nt.cmds(), vec![0x32, 0x51, 0x60]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_reply_never_answers_the_next_request() {
+        let (s, _) = fake(0, SessionConfig::default(), |id, cmd, _, n| {
+            match (cmd, n) {
+                (0x50, 0) => vec![(
+                    Duration::from_millis(300),
+                    codec::build(id, 0x50, b"\0\0\0\x01OLD\0"),
+                )],
+                (0x50, _) => now(id, 0x50, b"\0\0\0\x01NEW\0"),
+                _ => vec![],
+            }
+        });
+        let first = s
+            .request(Request::new(0x50, &[0, 0, 0, 1]), Priority::Client)
+            .await
+            .unwrap();
+        assert!(first.messages.is_empty());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let second = s
+            .request(Request::new(0x50, &[0, 0, 0, 1]), Priority::Client)
+            .await
+            .unwrap();
+        assert_eq!(codec::cstr(&second.payload().unwrap()[4..]).0, "NEW");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_requests_are_not_sent() {
+        let (s, nt) = fake(0, SessionConfig::default(), |id, cmd, _, _| match cmd {
+            0x60 => vec![(Duration::from_millis(500), codec::build(id, 0x60, &[13]))],
+            0x41 => now(id, 0x41, b"P\0"),
+            _ => vec![],
+        });
+        let first = s.request(Request::new(0x60, &[]), Priority::Client);
+        let abandon = async {
+            tokio::task::yield_now().await;
+            let r = tokio::time::timeout(
+                Duration::from_millis(10),
+                s.request(Request::new(0x44, &[0]), Priority::Client),
+            )
+            .await;
+            assert!(r.is_err(), "gave up waiting");
+        };
+        let (r, ()) = tokio::join!(first, abandon);
+        r.unwrap();
+        s.request(Request::new(0x41, &[]), Priority::Client)
+            .await
+            .unwrap();
+        assert_eq!(nt.cmds(), vec![0x60, 0x41]);
     }
 }

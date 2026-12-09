@@ -74,7 +74,12 @@ async fn list(cli: &Cli, scan_all_ids: bool) -> anyhow::Result<()> {
         let (session, _guard) =
             platform::open(&nt, cli.sysex_id.unwrap_or(0), SessionConfig::default())?;
         let found = match cli.sysex_id {
-            Some(id) => discovery::probe(&session, id).await.into_iter().collect(),
+            Some(id) => {
+                discovery::probe(&session, id, Some(SessionConfig::default().reply_timeout))
+                    .await
+                    .into_iter()
+                    .collect()
+            }
             None => discovery::discover(&session, None, scan_all_ids).await,
         };
         let several = found.len() > 1;

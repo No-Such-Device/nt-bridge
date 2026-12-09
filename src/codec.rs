@@ -55,15 +55,17 @@ pub fn encode16(v: i32) -> [u8; 3] {
     ]
 }
 
-/// Decode three 7-bit bytes as a signed 16-bit value.
-pub fn decode_i16(b: &[u8]) -> i32 {
-    let v = (((b[0] & 0x03) as i32) << 14) | (((b[1] & 0x7F) as i32) << 7) | (b[2] & 0x7F) as i32;
-    if v & 0x8000 != 0 { v - 0x10000 } else { v }
+/// Decode three 7-bit bytes as a signed 16-bit value; `None` if `b` is short.
+pub fn decode_i16(b: &[u8]) -> Option<i32> {
+    let &[b0, b1, b2, ..] = b else { return None };
+    let v = (((b0 & 0x03) as i32) << 14) | (((b1 & 0x7F) as i32) << 7) | (b2 & 0x7F) as i32;
+    Some(if v & 0x8000 != 0 { v - 0x10000 } else { v })
 }
 
-/// Decode three 7-bit bytes as an unsigned 21-bit count.
-pub fn decode_u21(b: &[u8]) -> u32 {
-    (((b[0] & 0x7F) as u32) << 14) | (((b[1] & 0x7F) as u32) << 7) | (b[2] & 0x7F) as u32
+/// Decode three 7-bit bytes as an unsigned 21-bit count; `None` if `b` is short.
+pub fn decode_u21(b: &[u8]) -> Option<u32> {
+    let &[b0, b1, b2, ..] = b else { return None };
+    Some((((b0 & 0x7F) as u32) << 14) | (((b1 & 0x7F) as u32) << 7) | (b2 & 0x7F) as u32)
 }
 
 /// A null-terminated ASCII string at the start of `b`, and the bytes consumed
@@ -386,9 +388,11 @@ mod tests {
     #[test]
     fn sixteen_bit_values() {
         for v in [-32768, -1, 0, 1, 127, 128, 1300, 32767] {
-            assert_eq!(decode_i16(&encode16(v)), v, "{v}");
+            assert_eq!(decode_i16(&encode16(v)), Some(v), "{v}");
         }
-        assert_eq!(decode_u21(&[0x01, 0x00, 0x05]), 16384 + 5);
+        assert_eq!(decode_u21(&[0x01, 0x00, 0x05]), Some(16384 + 5));
+        assert_eq!(decode_i16(&[0x01, 0x00]), None);
+        assert_eq!(decode_u21(&[]), None);
     }
 
     #[test]

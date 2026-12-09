@@ -2,6 +2,7 @@
 
 use crate::codec::{self, Firmware};
 use crate::session::{Priority, Request, Session};
+use std::time::Duration;
 
 /// The order IDs are tried in: the preferred one, then 0, then 1…126.
 pub fn scan_order(preferred: Option<u8>) -> Vec<u8> {
@@ -27,7 +28,7 @@ pub struct Found {
 pub async fn discover(session: &Session, preferred: Option<u8>, all: bool) -> Vec<Found> {
     let mut found = Vec::new();
     for id in scan_order(preferred) {
-        if let Some(f) = probe(session, id).await {
+        if let Some(f) = probe(session, id, None).await {
             found.push(f);
             if !all {
                 break;
@@ -37,10 +38,11 @@ pub async fn discover(session: &Session, preferred: Option<u8>, all: bool) -> Ve
     found
 }
 
-/// Ask for the version at one SysEx ID.
-pub async fn probe(session: &Session, id: u8) -> Option<Found> {
+/// Ask for the version at one SysEx ID. With no `timeout`, waits only the
+/// short discovery probe time.
+pub async fn probe(session: &Session, id: u8, timeout: Option<Duration>) -> Option<Found> {
     let reply = session
-        .request(Request::probe(id), Priority::Client)
+        .request(Request::probe(id, timeout), Priority::Client)
         .await
         .ok()?;
     let (version, built) = codec::version_reply(reply.payload()?);
@@ -57,7 +59,7 @@ pub async fn probe(session: &Session, id: u8) -> Option<Found> {
 mod tests {
     use super::*;
     use crate::session::SessionConfig;
-    use crate::session::tests::{fake, now};
+    use crate::session::tests::{ANY_ID, fake, now};
 
     #[test]
     fn order_starts_with_preferred() {
@@ -87,5 +89,19 @@ mod tests {
             crate::session::Health::Responsive,
             "probes never mark the NT unresponsive"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scan_all_finds_every_nt_on_a_port() {
+        let (s, nt) = fake(ANY_ID, SessionConfig::default(), |id, cmd, _, _| {
+            match (cmd, id) {
+                (0x22, 2 | 9) => now(id, 0x32, b"v1.21.0\0x\0"),
+                _ => vec![],
+            }
+        });
+        let found = discover(&s, None, true).await;
+        let ids: Vec<u8> = found.iter().map(|f| f.sysex_id).collect();
+        assert_eq!(ids, vec![2, 9]);
+        assert_eq!(nt.cmds().len(), 127);
     }
 }

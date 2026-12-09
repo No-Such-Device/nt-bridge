@@ -342,17 +342,14 @@ fn parameter_json(model: &NtModel, s: &Slot, number: u16, detail: bool) -> Value
 
 /// Default bus names, to show only renamed buses.
 fn default_bus_name(model: &NtModel, bus: usize) -> String {
-    let (inputs, outputs) = model
-        .info
-        .io
-        .map_or((12, 8), |l| (l.inputs as usize, l.outputs as usize));
-    if bus <= inputs {
-        format!("Input {bus}")
-    } else if bus <= inputs + outputs {
-        format!("Output {}", bus - inputs)
-    } else {
-        format!("Aux {}", bus - inputs - outputs)
-    }
+    crate::routing::default_bus_name(&crate::routing::layout(model), bus as u16)
+}
+
+/// `show_routing`.
+pub fn routing(model: &NtModel) -> Value {
+    let mut v = serde_json::to_value(crate::routing::derive(model)).unwrap_or_default();
+    v["revision"] = json!(model.revision);
+    v
 }
 
 /// `show_preset`.

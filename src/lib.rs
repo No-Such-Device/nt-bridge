@@ -11,6 +11,7 @@ pub mod platform;
 pub mod protocol;
 pub mod reader;
 pub mod registry;
+pub mod routing;
 pub mod server;
 pub mod session;
 pub mod tracker;

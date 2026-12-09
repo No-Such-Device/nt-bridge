@@ -251,6 +251,17 @@ impl Tracker {
         if let Some(slot) = req.edit.slot() {
             view::slot(model, slot, req.expect.as_ref())?;
         }
+        // Edits that can change which buses slots read and write. A whole new
+        // preset changes everything; its routing is one show_routing away.
+        let routes = matches!(
+            req.edit,
+            Edit::SetParameter { .. }
+                | Edit::AddAlgorithm { .. }
+                | Edit::RemoveAlgorithm { .. }
+                | Edit::MoveAlgorithm { .. }
+                | Edit::RespecifyAlgorithm { .. }
+        );
+        let routing_before = routes.then(|| crate::routing::derive(model));
         let source = Source::Client {
             request: req.request.clone(),
         };
@@ -315,6 +326,12 @@ impl Tracker {
                 })
             }
         };
+        if let (Some(before), Ok(m)) = (&routing_before, self.model_ref()) {
+            let changed = crate::routing::changed(before, &crate::routing::derive(m));
+            if !changed.is_empty() {
+                reply["routing_changed"] = json!(changed);
+            }
+        }
         reply["revision"] = json!(self.revision());
         Ok(reply)
     }
@@ -485,6 +502,13 @@ impl Tracker {
         f: &MappingFields,
         source: &Source,
     ) -> Result<Value, ToolError> {
+        if *f == MappingFields::default() {
+            // Fields go at the top level of the arguments; a misplaced
+            // object would otherwise rewrite the mapping unchanged.
+            return Err(invalid(
+                "give at least one mapping field (source, input, volts, cc, …) next to `kind`",
+            ));
+        }
         let wrong = edit::misplaced(kind, f);
         if !wrong.is_empty() {
             return Err(invalid(format!(
@@ -1045,12 +1069,5 @@ impl Tracker {
 
 /// A bus's name when it has none of its own: inputs, then outputs, then aux.
 fn default_bus_name(io: &crate::protocol::IoLayout, bus: usize) -> String {
-    let (i, o) = (io.inputs as usize, io.outputs as usize);
-    if bus <= i {
-        format!("Input {bus}")
-    } else if bus <= i + o {
-        format!("Output {}", bus - i)
-    } else {
-        format!("Aux {}", bus - i - o)
-    }
+    crate::routing::default_bus_name(io, bus as u16)
 }

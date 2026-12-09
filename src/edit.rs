@@ -49,9 +49,11 @@ impl MidiType {
 /// `set_mapping`'s fields. Anything omitted keeps its current value.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, JsonSchema)]
 pub struct MappingFields {
-    /// CV: source (0 = the CV inputs; see the manual for others).
+    /// CV: where the input bus is read: 0 = as it is just before this slot,
+    /// 1 = the module's inputs, n ≥ 2 = the outputs of slot n−2. The NT
+    /// keeps it pointing at the same slot through moves.
     pub source: Option<u8>,
-    /// CV: input number, 0 = none (unmapped), 1–12 inputs.
+    /// CV: the bus to read, 0 = none (unmapped).
     pub input: Option<u8>,
     /// CV: unipolar.
     pub unipolar: Option<bool>,

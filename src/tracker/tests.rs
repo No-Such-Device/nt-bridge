@@ -381,7 +381,13 @@ fn reply(sim: &Sim, cmd: u8, p: &[u8]) -> Option<Vec<u8>> {
             out.extend(encode16(0));
             out.push(sp.unit);
             out.extend(sp.name.as_bytes());
-            out.extend([0, 0]);
+            // Bus parameters say whether they read or write.
+            let io = match (sp.enums == [BUSES], sp.name.contains("Output")) {
+                (false, _) => 0,
+                (true, false) => crate::protocol::io::INPUT,
+                (true, true) => crate::protocol::io::OUTPUT,
+            };
+            out.extend([0, io << 2]);
         }
         0x44 => {
             out.push(p[0]);
@@ -1903,4 +1909,49 @@ async fn a_tunnel_program_change_rereads_the_shape_as_the_tunnels() {
         events.iter().all(|e| e.source == Source::Tunnel),
         "{events:?}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_edit_that_moves_a_bus_reports_the_routing_change() {
+    let mut slot = attn_slot();
+    slot.params.push(SimParam {
+        name: "Input",
+        max: 28,
+        unit: 1,
+        enums: vec![BUSES],
+    });
+    slot.values.push(1);
+    let sim = sim_with(vec![clock_slot(), slot]);
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let n = h.current().unwrap().preset.slots[1].shape.parameters.len() as u16 - 1;
+    let r = edit(&h, None, set(1, n, ValueSpec::Raw(3))).await.unwrap();
+    let changed = r["routing_changed"].as_array().expect("routing_changed");
+    let buses: Vec<u64> = changed.iter().map(|c| c["bus"].as_u64().unwrap()).collect();
+    assert_eq!(buses, vec![1, 3], "{r}");
+    // A value that is not a bus changes no routing.
+    let r = edit(&h, None, set(1, 0, ValueSpec::Raw(5))).await.unwrap();
+    assert!(r.get("routing_changed").is_none(), "{r}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mapping_edit_with_no_fields_is_refused() {
+    let sim = sim_with(vec![clock_slot()]);
+    let (h, nt) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let before = nt.cmds().len();
+    let e = edit(
+        &h,
+        None,
+        Edit::SetMapping {
+            slot: 0,
+            parameter: by_number(0),
+            kind: MappingKind::Cv,
+            fields: MappingFields::default(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "invalid_argument", "{e:?}");
+    assert_eq!(nt.cmds().len(), before, "nothing sent");
 }

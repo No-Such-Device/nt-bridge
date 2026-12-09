@@ -25,6 +25,7 @@ Every reply carries the NT's `revision`; poll changes_since with it to learn wha
 Edits are confirmed: the Bridge writes, reads back, and replies with what the NT now holds (or not_confirmed). \
 Pass `expect: {guid, specifications}` with slot edits so a slot that changed under you is refused (stale_expectation). \
 rename_preset and edits do not save the preset; save_preset does. \
+Edits that change which buses slots read or write say so in `routing_changed`; show_routing shows the whole routing. \
 Errors are {code, message, current?}.";
 
 /// Names each edit in change events: a Bridge-wide sequence number and the
@@ -431,6 +432,13 @@ impl NtMcp {
         self.read(a.nt.as_deref(), |m| {
             Ok(view::algorithms(m, a.query.as_deref(), paging))
         })
+    }
+
+    #[tool(
+        description = "Show the preset's signal routing: the buses each slot reads and writes (add or replace), the reads and writes on each bus in processing order, and warnings (a bus read before anything writes it; a replace that overwrites a write nothing read)."
+    )]
+    pub async fn show_routing(&self, Parameters(a): Parameters<NtArgs>) -> CallToolResult {
+        self.read(a.nt.as_deref(), |m| Ok(view::routing(m)))
     }
 
     #[tool(

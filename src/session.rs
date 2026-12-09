@@ -30,6 +30,9 @@ pub struct SessionConfig {
     pub pings_before_rescan: u32,
     /// How long a discovery probe waits at one SysEx ID.
     pub probe_timeout: Duration,
+    /// Other SD requests (upload chunks, deletes, listings, plug-in rescans)
+    /// may take this long.
+    pub sd_timeout: Duration,
     /// SD download: no bytes for this long is a timeout.
     pub download_idle: Duration,
     pub download_total: Duration,
@@ -46,6 +49,7 @@ impl Default for SessionConfig {
             ping_interval: Duration::from_secs(2),
             pings_before_rescan: 3,
             probe_timeout: Duration::from_millis(20),
+            sd_timeout: Duration::from_secs(11),
             download_idle: Duration::from_secs(10),
             download_total: Duration::from_secs(30 * 60),
         }
@@ -171,6 +175,8 @@ struct Job {
 pub struct Session {
     jobs: mpsc::UnboundedSender<Job>,
     health: watch::Receiver<Health>,
+    /// Since when a long operation (an SD download) has held the queue.
+    busy: watch::Receiver<Option<std::time::SystemTime>>,
     id: watch::Receiver<u8>,
     other: broadcast::Sender<MidiMessage>,
 }
@@ -186,6 +192,7 @@ impl Session {
         let (jobs, jobs_rx) = mpsc::unbounded_channel();
         let (health_tx, health) = watch::channel(Health::Responsive);
         let (id_tx, id) = watch::channel(sysex_id);
+        let (busy_tx, busy) = watch::channel(None);
         let (other, _) = broadcast::channel(1024);
         let task = Task {
             out,
@@ -201,6 +208,7 @@ impl Session {
             id: sysex_id,
             id_tx,
             health_tx,
+            busy_tx,
             other: other.clone(),
             last_write: None,
             long_next: false,
@@ -211,9 +219,16 @@ impl Session {
         Session {
             jobs,
             health,
+            busy,
             id,
             other,
         }
+    }
+
+    /// Since when a long operation has held the NT's queue: until it ends,
+    /// nothing else reaches the NT and the model is not kept fresh.
+    pub fn busy_since(&self) -> Option<std::time::SystemTime> {
+        *self.busy.borrow()
     }
 
     pub async fn request(&self, req: Request, prio: Priority) -> Result<Reply, SessionError> {
@@ -292,6 +307,7 @@ struct Task {
     cfg: SessionConfig,
     id: u8,
     id_tx: watch::Sender<u8>,
+    busy_tx: watch::Sender<Option<std::time::SystemTime>>,
     health_tx: watch::Sender<Health>,
     other: broadcast::Sender<MidiMessage>,
     last_write: Option<Instant>,
@@ -607,17 +623,24 @@ impl Task {
             let got = match &class {
                 ReplyClass::None => return Ok(Reply::default()),
                 ReplyClass::Single(expect) => {
-                    let wait = if cmd == 0x7A && payload.first() == Some(&0x02) {
+                    let download = cmd == 0x7A && payload.first() == Some(&0x02);
+                    let wait = if download {
+                        self.busy_tx
+                            .send_replace(Some(std::time::SystemTime::now()));
                         Wait::Idle {
                             idle: self.cfg.download_idle,
                             total: self.cfg.download_total,
                         }
+                    } else if cmd == 0x7A {
+                        Wait::Fixed(self.cfg.sd_timeout)
                     } else {
                         Wait::Fixed(timeout)
                     };
-                    self.await_match(id, expect, wait)
-                        .await
-                        .map(|m| Reply { messages: vec![m] })
+                    let m = self.await_match(id, expect, wait).await;
+                    if download {
+                        self.busy_tx.send_replace(None);
+                    }
+                    m.map(|m| Reply { messages: vec![m] })
                 }
                 ReplyClass::Maybe { expect, window } => {
                     let m = self.await_match(id, expect, Wait::Fixed(*window)).await;

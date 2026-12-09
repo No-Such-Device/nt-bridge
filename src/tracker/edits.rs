@@ -89,6 +89,9 @@ fn soft<T>(r: Result<T, ReadError>) -> Result<Option<T>, ToolError> {
     }
 }
 
+/// Where plug-ins live on the SD card.
+const PLUGIN_DIR: &str = "/programs/plug-ins";
+
 fn read_err(e: ReadError) -> ToolError {
     ToolError::from_read(&e)
 }
@@ -318,6 +321,11 @@ impl Tracker {
                     "note": "the display mode cannot be read back",
                 })
             }
+            Edit::InstallPlugin {
+                filename,
+                bytes,
+                overwrite,
+            } => self.install_plugin(&filename, &bytes, overwrite).await?,
             Edit::RemoteControl { action } => {
                 for msg in wire::remote(action)? {
                     self.send(msg).await?;
@@ -337,6 +345,97 @@ impl Tracker {
         }
         reply["revision"] = json!(self.revision());
         Ok(reply)
+    }
+
+    async fn install_plugin(
+        &mut self,
+        filename: &str,
+        bytes: &[u8],
+        overwrite: bool,
+    ) -> Result<Value, ToolError> {
+        if !filename.ends_with(".o") || filename.starts_with('/') {
+            return Err(invalid(
+                "a plug-in filename ends in .o and is relative to /programs/plug-ins",
+            ));
+        }
+        let path = format!("{PLUGIN_DIR}/{filename}");
+        crate::ops::check_path(&path)?;
+        // Replacing a plug-in a slot uses would pull it from under the
+        // preset; the agent decides what to do with that preset.
+        let model = self.model_ref()?;
+        let guids: Vec<&str> = model
+            .library
+            .iter()
+            .filter(|a| a.is_plugin && a.filename.as_deref() == Some(filename))
+            .map(|a| a.guid.as_str())
+            .collect();
+        let using: Vec<usize> = (0..model.preset.slots.len())
+            .filter(|i| guids.contains(&model.preset.slots[*i].guid.as_str()))
+            .collect();
+        if !using.is_empty() {
+            return Err(invalid(format!(
+                "{filename} is in use by slot(s) {using:?}; remove them or start a new preset first"
+            )));
+        }
+        // The NT refuses to rescan while the preset uses any plug-in.
+        let plugins: Vec<usize> = (0..model.preset.slots.len())
+            .filter(|i| {
+                let g = &model.preset.slots[*i].guid;
+                model.library.iter().any(|a| a.is_plugin && a.guid == *g)
+            })
+            .collect();
+        if !plugins.is_empty() {
+            return Err(invalid(format!(
+                "the NT will not rescan its plug-ins while the preset uses one (slot(s) {plugins:?}); save the preset, start a new one, install, then load it again"
+            )));
+        }
+        let before: std::collections::BTreeSet<String> =
+            model.library.iter().map(|a| a.guid.clone()).collect();
+        crate::ops::write(&self.session, &path, bytes, overwrite, usize::MAX).await?;
+        crate::ops::rescan(&self.session)
+            .await
+            .map_err(|e| ToolError {
+                current: Some(json!({ "path": path, "size": bytes.len(), "written": true })),
+                message: format!("{path} was written, but the rescan failed: {}", e.message),
+                ..e
+            })?;
+        // The rescan's answer does not mean the library is ready: read it
+        // until two readings agree.
+        let reader = Reader::new(&self.session, Priority::Client);
+        let mut library = reader.library().await.map_err(read_err)?;
+        for _ in 0..2 {
+            let again = reader.library().await.map_err(read_err)?;
+            if again == library {
+                break;
+            }
+            library = again;
+        }
+        let found: Vec<Value> = library
+            .iter()
+            .filter(|a| a.is_plugin && a.filename.as_deref() == Some(filename))
+            .map(|a| {
+                json!({
+                    "guid": a.guid, "name": a.name, "loaded": a.is_loaded,
+                    "new": !before.contains(&a.guid),
+                })
+            })
+            .collect();
+        if let Some(m) = self.model.as_mut() {
+            m.library = library;
+        }
+        self.publish();
+        if found.is_empty() {
+            return Err(ToolError {
+                current: Some(json!({ "path": path, "size": bytes.len() })),
+                ..ToolError::new(
+                    code::NOT_CONFIRMED,
+                    format!(
+                        "{path} was written, but after a rescan the library has no plug-in from it"
+                    ),
+                )
+            });
+        }
+        Ok(json!({ "path": path, "size": bytes.len(), "plugins": found }))
     }
 
     async fn set_parameter(

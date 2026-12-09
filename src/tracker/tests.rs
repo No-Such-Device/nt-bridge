@@ -1991,3 +1991,31 @@ async fn structural_edits_report_routing_changes_and_new_presets_do_not() {
     let r = edit(&h, None, Edit::NewPreset).await.unwrap();
     assert!(r.get("routing_changed").is_none(), "{r}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn plugin_installs_are_refused_before_anything_is_written() {
+    let plug = template("plug", &[]).unwrap();
+    let sim = sim_with(vec![clock_slot(), plug]);
+    sim.lock().unwrap().plugin_loaded = true;
+    let (h, nt) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let install = |filename: &str| Edit::InstallPlugin {
+        filename: filename.into(),
+        bytes: vec![0x7F, b'E', b'L', b'F'],
+        overwrite: true,
+    };
+    for (name, says) in [
+        ("x.so", "ends in .o"),
+        ("/programs/plug-ins/x.o", "relative"),
+        ("../x.o", ".."),
+        ("x.o", "will not rescan"),
+    ] {
+        let e = edit(&h, None, install(name)).await.unwrap_err();
+        assert_eq!(e.code, "invalid_argument");
+        assert!(e.message.contains(says), "{name}: {}", e.message);
+    }
+    assert!(
+        !nt.cmds().contains(&0x7A),
+        "nothing was sent to the SD card"
+    );
+}

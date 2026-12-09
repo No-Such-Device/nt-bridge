@@ -1,0 +1,336 @@
+//! Operations on an NT (spec §5, "operations, not state"): the screen, CPU
+//! and memory, and SD-card files. They go straight to the session; none of
+//! them changes the NT model.
+
+use crate::codec;
+use crate::sd::{self, Entry};
+use crate::session::{Priority, Request, Session, SessionError};
+use crate::view::{ToolError, code};
+use serde_json::{Value, json};
+
+/// The largest file the Bridge reads or writes, unless configured.
+pub const DEFAULT_MAX_FILE: usize = 8 << 20;
+/// The NT refuses longer requests.
+const PATH_MAX: usize = 1000;
+
+pub const SCREEN_WIDTH: usize = 256;
+pub const SCREEN_HEIGHT: usize = 64;
+
+pub fn session_error(e: SessionError) -> ToolError {
+    let c = match e {
+        SessionError::Timeout | SessionError::Unresponsive => code::NT_UNRESPONSIVE,
+        SessionError::Closed => code::NT_ABSENT,
+        _ => code::NT_ERROR,
+    };
+    ToolError::new(c, e.to_string())
+}
+
+fn invalid(m: impl Into<String>) -> ToolError {
+    ToolError::new(code::INVALID, m)
+}
+
+async fn ask(session: &Session, cmd: u8, payload: &[u8]) -> Result<Vec<u8>, ToolError> {
+    let r = session
+        .request(Request::new(cmd, payload), Priority::Client)
+        .await
+        .map_err(session_error)?;
+    r.payload()
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| ToolError::new(code::NT_ERROR, "empty reply"))
+}
+
+// ---------------------------------------------------------------------------
+// Screen, CPU, memory
+
+/// The screen as 4-bit pixels, row by row, from a `0x33` reply payload:
+/// a format byte, then either one byte per pixel or (format 1) runs. A run
+/// byte's low nibble is the pixel; below 0x70 its high nibble is the length
+/// less one, else the next byte is the length less eight.
+pub fn decode_screen(p: &[u8]) -> Option<Vec<u8>> {
+    let n = SCREEN_WIDTH * SCREEN_HEIGHT;
+    let (&format, data) = p.split_first()?;
+    let mut px = Vec::with_capacity(n);
+    if format == 1 {
+        let mut i = 0;
+        while i < data.len() && px.len() < n {
+            let b = data[i];
+            i += 1;
+            let len = if b < 0x70 {
+                (b >> 4) as usize + 1
+            } else {
+                let l = *data.get(i)? as usize + 8;
+                i += 1;
+                l
+            };
+            px.extend(std::iter::repeat_n(b & 0x0F, len));
+        }
+    } else {
+        px.extend(data.iter().take(n).map(|b| b & 0x0F));
+    }
+    (px.len() >= n).then(|| {
+        px.truncate(n);
+        px
+    })
+}
+
+/// The screen as a greyscale PNG, each pixel `scale` × `scale`.
+pub fn screen_png(pixels: &[u8], scale: usize) -> Vec<u8> {
+    let (w, h) = (SCREEN_WIDTH * scale, SCREEN_HEIGHT * scale);
+    // The display's 16 levels, brightened as the NT's own panel looks.
+    let level: Vec<u8> = (0..16)
+        .map(|v| ((v as f64 / 15.0).powf(0.45) * 255.0).round() as u8)
+        .collect();
+    let mut img = Vec::with_capacity(w * h);
+    for row in pixels.chunks(SCREEN_WIDTH) {
+        let line: Vec<u8> = row
+            .iter()
+            .flat_map(|&p| std::iter::repeat_n(level[p as usize & 0x0F], scale))
+            .collect();
+        for _ in 0..scale {
+            img.extend_from_slice(&line);
+        }
+    }
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
+    enc.set_color(png::ColorType::Grayscale);
+    enc.set_depth(png::BitDepth::Eight);
+    if let Ok(mut wr) = enc.write_header() {
+        let _ = wr.write_image_data(&img);
+    }
+    out
+}
+
+/// `show_screen`: a PNG of the NT's display.
+pub async fn screen(session: &Session, scale: usize) -> Result<Vec<u8>, ToolError> {
+    // 1 asks for the run-length form (fw 1.21+).
+    let p = ask(session, 0x01, &[0x01]).await?;
+    let px = decode_screen(&p)
+        .ok_or_else(|| ToolError::new(code::NT_ERROR, "the screenshot could not be decoded"))?;
+    Ok(screen_png(&px, scale))
+}
+
+/// `show_cpu`: both cores and each slot, in percent.
+pub async fn cpu(session: &Session) -> Result<Value, ToolError> {
+    let p = ask(session, 0x62, &[]).await?;
+    if p.len() < 2 {
+        return Err(ToolError::new(code::NT_ERROR, "short CPU reply"));
+    }
+    Ok(json!({ "cores": [p[0], p[1]], "slots": &p[2..] }))
+}
+
+const POOLS: [&str; 4] = ["sram", "dram", "dtc", "itc"];
+
+/// A `0x39` reply: status 3, then twelve 5-byte numbers: totals, used, and
+/// what the algorithm asked about needs, each for SRAM, DRAM, DTC and ITC.
+pub fn parse_memory(p: &[u8]) -> Option<Value> {
+    if p.len() != 61 || p[0] != 3 {
+        return None;
+    }
+    let n = |i: usize| -> u64 {
+        p[1 + 5 * i..6 + 5 * i]
+            .iter()
+            .fold(0u64, |a, &b| (a << 7) | (b & 0x7F) as u64)
+    };
+    let mut pools = serde_json::Map::new();
+    for (k, name) in POOLS.iter().enumerate() {
+        let (total, used, required) = (n(k), n(4 + k), n(8 + k));
+        pools.insert(
+            (*name).into(),
+            json!({
+                "total": total, "used": used,
+                "free": total.saturating_sub(used), "required": required,
+                "fits": required <= total.saturating_sub(used),
+            }),
+        );
+    }
+    Some(Value::Object(pools))
+}
+
+/// `check_memory`: would this algorithm, with these specifications, fit?
+pub async fn memory(session: &Session, guid: &str, specs: &[i32]) -> Result<Value, ToolError> {
+    if guid.len() != 4 || !guid.bytes().all(|b| (0x20..0x7F).contains(&b)) {
+        return Err(invalid("a GUID is four characters"));
+    }
+    if specs.len() > 3 {
+        return Err(invalid("the NT takes at most three specifications here"));
+    }
+    let mut p = guid.as_bytes().to_vec();
+    for i in 0..3 {
+        p.extend(codec::encode16(specs.get(i).copied().unwrap_or(0)));
+    }
+    let r = ask(session, 0x39, &p).await?;
+    let pools = parse_memory(&r)
+        .ok_or_else(|| ToolError::new(code::NT_ERROR, "unexpected memory reply"))?;
+    let fits = POOLS.iter().all(|k| pools[k]["fits"] == true);
+    Ok(json!({ "guid": guid, "specifications": specs, "fits": fits, "pools": pools }))
+}
+
+// ---------------------------------------------------------------------------
+// SD card
+
+/// A path the NT can take: absolute, printable ASCII, no `..`.
+pub fn check_path(path: &str) -> Result<(), ToolError> {
+    if !path.starts_with('/') {
+        return Err(invalid("SD paths start with /"));
+    }
+    if path.len() > PATH_MAX || !path.bytes().all(|b| (0x20..0x7F).contains(&b)) {
+        return Err(invalid(
+            "SD paths are printable ASCII, up to 1000 characters",
+        ));
+    }
+    if path.split('/').any(|c| c == "..") {
+        return Err(invalid("SD paths may not contain .."));
+    }
+    Ok(())
+}
+
+/// The directory and name of a file path.
+fn split(path: &str) -> Result<(&str, &str), ToolError> {
+    let path = path.trim_end_matches('/');
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    if name.is_empty() {
+        return Err(invalid("give a file path, not a directory"));
+    }
+    Ok((if dir.is_empty() { "/" } else { dir }, name))
+}
+
+async fn sd(session: &Session, payload: Vec<u8>) -> Result<Vec<u8>, ToolError> {
+    ask(session, 0x7A, &payload).await
+}
+
+/// `list_sd`: a directory's entries.
+pub async fn list(session: &Session, path: &str) -> Result<Vec<Entry>, ToolError> {
+    check_path(path)?;
+    let p = sd(session, sd::list(path)).await?;
+    sd::parse_list(&p).ok_or_else(|| ToolError::new(code::NT_ERROR, "unexpected listing reply"))
+}
+
+/// The entry for a file, from its directory's listing; None if there is
+/// no such file. An error if the directory does not exist.
+pub async fn stat(session: &Session, path: &str) -> Result<Option<Entry>, ToolError> {
+    let (dir, name) = split(path)?;
+    let entries = list(session, dir).await.map_err(|e| {
+        if e.code == code::NT_ERROR {
+            ToolError::new(
+                code::NOT_FOUND,
+                format!("no directory {dir} ({})", e.message),
+            )
+        } else {
+            e
+        }
+    })?;
+    Ok(entries.into_iter().find(|e| e.name == name))
+}
+
+fn too_large(what: &str, size: usize, max: usize) -> ToolError {
+    ToolError::new(
+        "too_large",
+        format!("{what} is {size} bytes; the limit is {max} (max_file_mib in the Bridge's config)"),
+    )
+}
+
+/// `read_sd_file`.
+pub async fn read(session: &Session, path: &str, max: usize) -> Result<Vec<u8>, ToolError> {
+    check_path(path)?;
+    let entry = stat(session, path)
+        .await?
+        .ok_or_else(|| ToolError::new(code::NOT_FOUND, format!("no file {path}")))?;
+    if entry.directory {
+        return Err(invalid(format!("{path} is a directory; use list_sd")));
+    }
+    if entry.size as usize > max {
+        return Err(too_large(path, entry.size as usize, max));
+    }
+    let p = sd(session, sd::download(path)).await?;
+    let bytes = sd::parse_download(&p)
+        .ok_or_else(|| ToolError::new(code::NT_ERROR, "unexpected download reply"))?;
+    if bytes.len() as u64 != entry.size {
+        return Err(ToolError::new(
+            code::NT_ERROR,
+            format!(
+                "the download held {} bytes; the file has {}",
+                bytes.len(),
+                entry.size
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Upload a whole file, a chunk at a time; the NT answers each chunk.
+async fn upload(session: &Session, path: &str, bytes: &[u8]) -> Result<(), ToolError> {
+    if bytes.is_empty() {
+        sd(session, sd::upload(path, 0, &[])).await?;
+    }
+    for (i, chunk) in bytes.chunks(sd::CHUNK).enumerate() {
+        sd(session, sd::upload(path, i * sd::CHUNK, chunk)).await?;
+    }
+    Ok(())
+}
+
+/// `write_sd_file`: confirmed by the size the NT then lists.
+pub async fn write(
+    session: &Session,
+    path: &str,
+    bytes: &[u8],
+    overwrite: bool,
+    max: usize,
+) -> Result<Value, ToolError> {
+    check_path(path)?;
+    if bytes.len() > max {
+        return Err(too_large("the file", bytes.len(), max));
+    }
+    match stat(session, path).await? {
+        Some(e) if e.directory => return Err(invalid(format!("{path} is a directory"))),
+        Some(_) if !overwrite => {
+            return Err(invalid(format!(
+                "{path} exists; pass overwrite to replace it"
+            )));
+        }
+        _ => {}
+    }
+    upload(session, path, bytes).await?;
+    let held = stat(session, path).await?.map(|e| e.size);
+    if held != Some(bytes.len() as u64) {
+        return Err(ToolError {
+            current: Some(json!({ "size": held })),
+            ..ToolError::new(
+                code::NOT_CONFIRMED,
+                format!("the NT lists {path} with a different size"),
+            )
+        });
+    }
+    Ok(json!({ "path": path, "size": bytes.len() }))
+}
+
+/// `delete_sd_file`: confirmed by the file no longer being listed.
+pub async fn delete(session: &Session, path: &str) -> Result<Value, ToolError> {
+    check_path(path)?;
+    match stat(session, path).await? {
+        None => return Err(ToolError::new(code::NOT_FOUND, format!("no file {path}"))),
+        Some(e) if e.directory => {
+            return Err(invalid(format!(
+                "{path} is a directory; only files are deleted"
+            )));
+        }
+        Some(_) => {}
+    }
+    sd(session, sd::delete(path)).await?;
+    if stat(session, path).await?.is_some() {
+        return Err(ToolError::new(
+            code::NOT_CONFIRMED,
+            format!("{path} is still listed"),
+        ));
+    }
+    Ok(json!({ "path": path, "deleted": true }))
+}
+
+/// Ask the NT to rescan its plug-ins (fw 1.13+).
+pub async fn rescan(session: &Session) -> Result<(), ToolError> {
+    sd(session, sd::request(sd::op::RESCAN, &[]))
+        .await
+        .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests;

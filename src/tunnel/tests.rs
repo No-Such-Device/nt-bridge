@@ -55,6 +55,7 @@ async fn serve_full(
         listen: "127.0.0.1:0".parse().unwrap(),
         token: token.map(Into::into),
         max_body: body_limit(1 << 20),
+        max_file: 1 << 20,
     };
     let app = router(Arc::new(Registry::new(entries)), &cfg, cancel);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

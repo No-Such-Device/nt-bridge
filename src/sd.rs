@@ -1,0 +1,183 @@
+//! The NT's SD-card sub-protocol (`0x7A`): request payloads and reply
+//! parsing. Requests carry a trailing 7-bit checksum; replies start
+//! `00 <op>` (success) or `01 <message>` (error, handled by the session).
+
+use serde::Serialize;
+
+pub mod op {
+    pub const LIST: u8 = 0x01;
+    pub const DOWNLOAD: u8 = 0x02;
+    pub const DELETE: u8 = 0x03;
+    pub const UPLOAD: u8 = 0x04;
+    pub const RESCAN: u8 = 0x08;
+}
+
+/// Bytes of file data per upload chunk.
+pub const CHUNK: usize = 512;
+
+/// A `0x7A` payload: the op, its data, and a checksum that makes the 7-bit
+/// sum of all three zero.
+pub fn request(op: u8, data: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(data.len() + 2);
+    body.push(op);
+    body.extend_from_slice(data);
+    let sum = body.iter().fold(0u32, |a, &b| a.wrapping_add(b as u32));
+    body.push((0u32.wrapping_sub(sum) & 0x7F) as u8);
+    body
+}
+
+fn path_bytes(path: &str) -> Vec<u8> {
+    let mut d = path.as_bytes().to_vec();
+    d.push(0);
+    d
+}
+
+pub fn list(path: &str) -> Vec<u8> {
+    request(op::LIST, path.as_bytes())
+}
+
+pub fn download(path: &str) -> Vec<u8> {
+    request(op::DOWNLOAD, path.as_bytes())
+}
+
+pub fn delete(path: &str) -> Vec<u8> {
+    request(op::DELETE, path.as_bytes())
+}
+
+/// One upload chunk: the first one (offset 0) creates the file.
+pub fn upload(path: &str, offset: usize, data: &[u8]) -> Vec<u8> {
+    let mut d = path_bytes(path);
+    d.push((offset == 0) as u8);
+    d.extend(encode_u64(offset as u64));
+    d.extend(encode_u64(data.len() as u64));
+    for &b in data {
+        d.push(b >> 4);
+        d.push(b & 0x0F);
+    }
+    request(op::UPLOAD, &d)
+}
+
+/// A 64-bit value as ten 7-bit groups, most significant first.
+pub fn encode_u64(v: u64) -> [u8; 10] {
+    let mut o = [0u8; 10];
+    for (i, b) in o.iter_mut().rev().enumerate() {
+        *b = ((v >> (7 * i)) & 0x7F) as u8;
+    }
+    o
+}
+
+pub fn decode_u64(b: &[u8]) -> Option<u64> {
+    let b = b.get(..10)?;
+    Some(b.iter().fold(0u64, |a, &x| (a << 7) | (x & 0x7F) as u64))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Entry {
+    pub name: String,
+    pub directory: bool,
+    pub size: u64,
+}
+
+/// FAT attribute bit for a directory.
+const DIRECTORY: u8 = 0x10;
+
+/// A listing reply's payload (after `7A`): `00 01`, then per entry an
+/// attribute byte, six bytes of date and time, a 10-byte size and a
+/// NUL-terminated name.
+pub fn parse_list(p: &[u8]) -> Option<Vec<Entry>> {
+    let mut rest = p.strip_prefix(&[0x00, op::LIST])?;
+    let mut out = Vec::new();
+    while rest.len() > 17 {
+        let attr = rest[0] & 0x3F;
+        let size = decode_u64(&rest[7..17])?;
+        let (name, used) = crate::codec::cstr(&rest[17..]);
+        if used == 0 {
+            break;
+        }
+        out.push(Entry {
+            name,
+            directory: attr & DIRECTORY != 0,
+            size,
+        });
+        rest = &rest[17 + used..];
+    }
+    Some(out)
+}
+
+/// A download reply's payload (after `7A`): `00 02`, then the file as
+/// nibble pairs, high nibble first. A trailing odd byte (a checksum) is not
+/// file data.
+pub fn parse_download(p: &[u8]) -> Option<Vec<u8>> {
+    let data = p.strip_prefix(&[0x00, op::DOWNLOAD])?;
+    Some(
+        data.chunks_exact(2)
+            .map(|c| ((c[0] & 0x0F) << 4) | (c[1] & 0x0F))
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checksum_zeroes_the_7_bit_sum() {
+        for data in [&b"/"[..], b"/programs/plug-ins", &[0x7F; 300]] {
+            let r = request(op::LIST, data);
+            let sum: u32 = r.iter().map(|&b| b as u32).sum();
+            assert_eq!(sum & 0x7F, 0);
+            assert!(r.iter().all(|&b| b < 0x80));
+        }
+    }
+
+    #[test]
+    fn u64_round_trip() {
+        for v in [0, 1, 127, 128, 512, 1 << 40, u64::MAX >> 1] {
+            assert_eq!(decode_u64(&encode_u64(v)), Some(v));
+        }
+    }
+
+    #[test]
+    fn upload_chunks_carry_offset_length_and_nibbles() {
+        let c = upload("/a", 0, &[0xAB, 0x01]);
+        assert_eq!(&c[..4], &[op::UPLOAD, b'/', b'a', 0]);
+        assert_eq!(c[4], 1, "the first chunk creates the file");
+        assert_eq!(decode_u64(&c[5..15]), Some(0));
+        assert_eq!(decode_u64(&c[15..25]), Some(2));
+        assert_eq!(&c[25..29], &[0x0A, 0x0B, 0x00, 0x01]);
+        assert_eq!(c.len(), 30);
+        assert_eq!(upload("/a", 512, &[1])[4], 0);
+    }
+
+    #[test]
+    fn listing_and_download_parse() {
+        let mut p = vec![0x00, op::LIST];
+        for (attr, size, name) in [(0x10u8, 0u64, "presets"), (0x20, 1234, "a.json")] {
+            p.push(attr);
+            p.extend([0; 6]);
+            p.extend(encode_u64(size));
+            p.extend(name.as_bytes());
+            p.push(0);
+        }
+        assert_eq!(
+            parse_list(&p).unwrap(),
+            vec![
+                Entry {
+                    name: "presets".into(),
+                    directory: true,
+                    size: 0
+                },
+                Entry {
+                    name: "a.json".into(),
+                    directory: false,
+                    size: 1234
+                },
+            ]
+        );
+        assert_eq!(
+            parse_download(&[0x00, op::DOWNLOAD, 0x0A, 0x0B, 0x00, 0x01, 0x55]).unwrap(),
+            vec![0xAB, 0x01]
+        );
+        assert!(parse_list(&[0x01, b'x']).is_none());
+    }
+}

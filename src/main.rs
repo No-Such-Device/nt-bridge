@@ -169,6 +169,7 @@ async fn serve(
             .unwrap_or_else(|| server::DEFAULT_LISTEN.parse().expect("valid default")),
         token,
         max_body: server::body_limit(max_file),
+        max_file,
     };
     server::check(&serve_cfg)?;
     let tracker_cfg = TrackerConfig {

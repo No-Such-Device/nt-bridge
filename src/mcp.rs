@@ -6,6 +6,7 @@ use crate::edit::{
 };
 use crate::registry::{NtEntry, NtStatus, Registry};
 use crate::view::{self, Expect, Paging, ParamRef, ToolError, code};
+use base64::Engine;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::CallToolResult;
@@ -17,6 +18,10 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+fn b64() -> base64::engine::GeneralPurpose {
+    base64::engine::general_purpose::STANDARD
+}
+
 const INSTRUCTIONS: &str = "Tools for disting NT modules attached to this Bridge. \
 Every tool takes an optional `nt` (an NT name from list_nts; omit it when only one NT is connected). \
 Slots are addressed by position from 0; parameters by number, or by `name` plus `occurrence` (from 1). \
@@ -26,6 +31,7 @@ Edits are confirmed: the Bridge writes, reads back, and replies with what the NT
 Pass `expect: {guid, specifications}` with slot edits so a slot that changed under you is refused (stale_expectation). \
 rename_preset and edits do not save the preset; save_preset does. \
 Edits that change which buses slots read or write say so in `routing_changed`; show_routing shows the whole routing. \
+SD-card tools take absolute paths (list_sd with path / to start). A large read holds the NT for a while (about 32 KB/s); replies then carry `stale_since`. \
 Errors are {code, message, current?}.";
 
 /// Names each edit in change events: a Bridge-wide sequence number and the
@@ -131,6 +137,79 @@ pub struct SetParameterArgs {
     pub expect_value: Option<i32>,
     /// Refuse if the slot no longer holds this algorithm.
     pub expect: Option<Expect>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ScreenArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    /// Pixel size, 1–4 (default 2: 512×128).
+    pub scale: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MemoryArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    /// Algorithm GUID from list_algorithms.
+    pub guid: String,
+    /// Up to three specification values; omitted ones are 0.
+    #[serde(default)]
+    pub specifications: Vec<i32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ListSdArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    /// Directory, from the root: "/", "/presets", "/programs/plug-ins".
+    pub path: Option<String>,
+    pub offset: Option<usize>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SdPathArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    /// File path from the root, e.g. "/presets/My preset.json".
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReadSdArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    /// File path from the root, e.g. "/presets/My preset.json".
+    pub path: String,
+    /// Return the content as `text` (it must be UTF-8) instead of `base64`.
+    pub as_text: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct WriteSdArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    /// File path from the root; its directory must exist.
+    pub path: String,
+    /// The content as text. Give this or `base64`.
+    pub text: Option<String>,
+    /// The content, base64-encoded. Give this or `text`.
+    pub base64: Option<String>,
+    /// Replace the file if it exists.
+    pub overwrite: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct InstallPluginArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    /// The plug-in's file name, relative to /programs/plug-ins, ending in .o.
+    pub filename: String,
+    /// The plug-in, base64-encoded.
+    pub base64: String,
+    /// Replace the file if it exists.
+    pub overwrite: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -302,6 +381,8 @@ pub struct RemoteArgs {
 #[derive(Clone)]
 pub struct NtMcp {
     registry: Arc<Registry>,
+    /// Largest file the SD tools read or write.
+    max_file: usize,
     tool_router: ToolRouter<NtMcp>,
 }
 
@@ -318,6 +399,12 @@ fn with_status(nt: &NtEntry, mut v: Value) -> Value {
     let status = nt.status();
     if status != NtStatus::Connected {
         v["status"] = json!(status);
+    }
+    // A long operation holds the NT: what the model says may be old.
+    if let Some(since) = nt.session.busy_since()
+        && let Ok(t) = since.duration_since(std::time::UNIX_EPOCH)
+    {
+        v["stale_since"] = json!(t.as_millis() as u64);
     }
     v
 }
@@ -353,8 +440,35 @@ impl NtMcp {
     pub fn new(registry: Arc<Registry>) -> NtMcp {
         NtMcp {
             registry,
+            max_file: crate::ops::DEFAULT_MAX_FILE,
             tool_router: Self::tool_router(),
         }
+    }
+
+    pub fn with_max_file(mut self, max_file: usize) -> NtMcp {
+        self.max_file = max_file;
+        self
+    }
+
+    /// The session of a supported NT, for an operation.
+    fn session(&self, nt: Option<&str>) -> Result<(&NtEntry, crate::session::Session), ToolError> {
+        let entry = self.registry.find(nt)?;
+        entry.model()?;
+        let session = entry.session.clone();
+        Ok((entry, session))
+    }
+
+    /// Run an operation and reply with its result and the NT's status.
+    async fn operate<F, Fut>(&self, nt: Option<&str>, f: F) -> CallToolResult
+    where
+        F: FnOnce(crate::session::Session) -> Fut,
+        Fut: std::future::Future<Output = Result<Value, ToolError>>,
+    {
+        let (entry, session) = match self.session(nt) {
+            Ok(s) => s,
+            Err(e) => return reply(Err(e)),
+        };
+        reply(f(session).await.map(|v| with_status(entry, v)))
     }
 
     /// Run `f` on the named NT's model.
@@ -432,6 +546,172 @@ impl NtMcp {
         self.read(a.nt.as_deref(), |m| {
             Ok(view::algorithms(m, a.query.as_deref(), paging))
         })
+    }
+
+    #[tool(
+        description = "Take a screenshot of the NT's display (256×64, 16 grey levels) as a PNG image."
+    )]
+    pub async fn show_screen(&self, Parameters(a): Parameters<ScreenArgs>) -> CallToolResult {
+        let scale = a.scale.unwrap_or(2);
+        if !(1..=4).contains(&scale) {
+            return reply(Err(ToolError::new(code::INVALID, "scale is 1–4")));
+        }
+        let session = match self.session(a.nt.as_deref()) {
+            Ok((_, s)) => s,
+            Err(e) => return reply(Err(e)),
+        };
+        match crate::ops::screen(&session, scale).await {
+            Ok(png) => CallToolResult::success(vec![rmcp::model::ContentBlock::image(
+                b64().encode(png),
+                "image/png",
+            )]),
+            Err(e) => reply(Err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Show the NT's CPU load now: each of its two cores and each slot, in percent."
+    )]
+    pub async fn show_cpu(&self, Parameters(a): Parameters<NtArgs>) -> CallToolResult {
+        self.operate(
+            a.nt.as_deref(),
+            |s| async move { crate::ops::cpu(&s).await },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Would this algorithm, with these specifications, fit in the NT's memory now? Shows total, used, free and required memory for each pool (SRAM, DRAM, DTC, ITC)."
+    )]
+    pub async fn check_memory(&self, Parameters(a): Parameters<MemoryArgs>) -> CallToolResult {
+        self.operate(a.nt.as_deref(), |s| async move {
+            crate::ops::memory(&s, &a.guid, &a.specifications).await
+        })
+        .await
+    }
+
+    #[tool(
+        description = "List a directory on the NT's SD card: names, sizes, which are directories. Directories end in /."
+    )]
+    pub async fn list_sd(&self, Parameters(a): Parameters<ListSdArgs>) -> CallToolResult {
+        let paging = Paging::new(a.offset, a.limit, 100);
+        let path = a.path.unwrap_or_else(|| "/".into());
+        self.operate(a.nt.as_deref(), |s| async move {
+            let entries = crate::ops::list(&s, &path).await?;
+            let (page, info) = paging.apply(entries);
+            let entries: Vec<Value> = page
+                .into_iter()
+                .map(|e| {
+                    if e.directory {
+                        json!({ "name": format!("{}/", e.name) })
+                    } else {
+                        json!({ "name": e.name, "size": e.size })
+                    }
+                })
+                .collect();
+            Ok(json!({ "path": path, "entries": entries, "page": info }))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Read a file from the NT's SD card, as base64 or (as_text) as text. Large files are slow: about 32 KB/s, and nothing else reaches the NT meanwhile."
+    )]
+    pub async fn read_sd_file(&self, Parameters(a): Parameters<ReadSdArgs>) -> CallToolResult {
+        let max = self.max_file;
+        self.operate(a.nt.as_deref(), |s| async move {
+            let bytes = crate::ops::read(&s, &a.path, max).await?;
+            let mut out = json!({ "path": a.path, "size": bytes.len() });
+            if a.as_text.unwrap_or(false) {
+                let text = String::from_utf8(bytes)
+                    .map_err(|_| ToolError::new(code::INVALID, "the file is not UTF-8 text"))?;
+                out["text"] = json!(text);
+            } else {
+                out["base64"] = json!(b64().encode(bytes));
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Write a file to the NT's SD card from `text` or `base64`. Refused if the file exists, unless `overwrite`. Confirmed by the size the NT then lists."
+    )]
+    pub async fn write_sd_file(&self, Parameters(a): Parameters<WriteSdArgs>) -> CallToolResult {
+        let max = self.max_file;
+        let bytes = match (a.text, a.base64) {
+            (Some(t), None) => t.into_bytes(),
+            (None, Some(b)) => match b64().decode(b.trim()) {
+                Ok(b) => b,
+                Err(e) => {
+                    return reply(Err(ToolError::new(
+                        code::INVALID,
+                        format!("bad base64: {e}"),
+                    )));
+                }
+            },
+            _ => {
+                return reply(Err(ToolError::new(
+                    code::INVALID,
+                    "give `text` or `base64`",
+                )));
+            }
+        };
+        let overwrite = a.overwrite.unwrap_or(false);
+        self.operate(a.nt.as_deref(), |s| async move {
+            crate::ops::write(&s, &a.path, &bytes, overwrite, max).await
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Delete a file from the NT's SD card. Confirmed by it no longer being listed."
+    )]
+    pub async fn delete_sd_file(&self, Parameters(a): Parameters<SdPathArgs>) -> CallToolResult {
+        self.operate(a.nt.as_deref(), |s| async move {
+            crate::ops::delete(&s, &a.path).await
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Install a plug-in (.o) on the NT: write it to /programs/plug-ins, rescan, and read the algorithm library again. Replies with the plug-ins the file provides. Refused while a slot uses the plug-in being replaced."
+    )]
+    pub async fn install_plugin(
+        &self,
+        Parameters(a): Parameters<InstallPluginArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let bytes = match b64().decode(a.base64.trim()) {
+            Ok(b) => b,
+            Err(e) => {
+                return reply(Err(ToolError::new(
+                    code::INVALID,
+                    format!("bad base64: {e}"),
+                )));
+            }
+        };
+        if bytes.len() > self.max_file {
+            return reply(Err(ToolError::new(
+                "too_large",
+                format!(
+                    "the plug-in is {} bytes; the limit is {}",
+                    bytes.len(),
+                    self.max_file
+                ),
+            )));
+        }
+        self.edit(
+            a.nt.as_deref(),
+            request_name(Some(&ctx)),
+            None,
+            Edit::InstallPlugin {
+                filename: a.filename,
+                bytes,
+                overwrite: a.overwrite.unwrap_or(false),
+            },
+        )
+        .await
     }
 
     #[tool(

@@ -9,6 +9,7 @@ fn cfg(listen: &str, token: Option<&str>) -> ServeConfig {
         listen: listen.parse().unwrap(),
         token: token.map(Into::into),
         max_body: body_limit(8 << 20),
+        max_file: 8 << 20,
     }
 }
 

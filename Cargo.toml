@@ -5,6 +5,8 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+base64 = "0.22"
+png = "0.18"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query", "ws"] }
 rmcp = { version = "=3.12.1", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
 schemars = "1"

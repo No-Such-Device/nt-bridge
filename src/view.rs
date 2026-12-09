@@ -100,7 +100,7 @@ impl Paging {
     }
 
     /// The page of `items`, plus `{total, offset, next_offset?}`.
-    fn apply<T>(&self, items: Vec<T>) -> (Vec<T>, Value) {
+    pub fn apply<T>(&self, items: Vec<T>) -> (Vec<T>, Value) {
         let total = items.len();
         let page: Vec<T> = items
             .into_iter()

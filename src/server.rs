@@ -25,6 +25,8 @@ pub struct ServeConfig {
     pub token: Option<String>,
     /// Largest request body, from the largest file an MCP tool accepts.
     pub max_body: usize,
+    /// Largest file the SD tools read or write.
+    pub max_file: usize,
 }
 
 /// Request body limit for files of up to `max_file` bytes sent as base64.
@@ -134,8 +136,9 @@ pub fn router(registry: Arc<Registry>, cfg: &ServeConfig, cancel: CancellationTo
         mcp_cfg = mcp_cfg.disable_allowed_hosts();
     }
     let reg = registry.clone();
+    let max_file = cfg.max_file;
     let mcp = StreamableHttpService::new(
-        move || Ok(NtMcp::new(reg.clone())),
+        move || Ok(NtMcp::new(reg.clone()).with_max_file(max_file)),
         LocalSessionManager::default().into(),
         mcp_cfg,
     );

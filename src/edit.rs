@@ -207,6 +207,13 @@ pub enum Edit {
     RemoteControl {
         action: Remote,
     },
+    /// Write a plug-in to `/programs/plug-ins/<filename>`, rescan, and read
+    /// the library again.
+    InstallPlugin {
+        filename: String,
+        bytes: Vec<u8>,
+        overwrite: bool,
+    },
 }
 
 impl Edit {

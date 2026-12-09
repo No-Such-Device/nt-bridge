@@ -25,7 +25,7 @@ The stable name the **Bridge** gives an **NT**, which **Remote clients** use to 
 _Avoid_: SysEx ID, device ID (as the client-facing identity)
 
 **NT model**:
-The **Bridge**'s own representation of one **NT**'s state: its identity and settings, its algorithm library and its current preset. It changes only from what the **Bridge** observes of the **NT**, and every **Remote client** of that **NT** shares it.
+The **Bridge**'s own representation of one **NT**'s state: its identity, its algorithm library and its current preset. It changes only from what the **Bridge** observes of the **NT**, and every **Remote client** of that **NT** shares it.
 _Avoid_: mirror, cache, snapshot
 
 **Slot**:

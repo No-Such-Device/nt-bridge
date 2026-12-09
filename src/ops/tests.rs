@@ -83,6 +83,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 type Card = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
+type Dirs = Arc<Mutex<Vec<String>>>;
 
 /// A card with the directories `dirs`; files are kept by full path.
 fn card(dirs: &[&str]) -> (Session, Card) {
@@ -91,9 +92,24 @@ fn card(dirs: &[&str]) -> (Session, Card) {
 
 /// The same, refusing upload chunks from offset `fail_at` on.
 fn card_failing(dirs: &[&str], fail_at: usize) -> (Session, Card) {
+    let (s, files, _) = card_full(dirs, fail_at);
+    (s, files)
+}
+
+/// The parent directory of a path.
+fn parent(path: &str) -> String {
+    match path.rsplit_once('/') {
+        Some(("", _)) | None => "/".into(),
+        Some((d, _)) => d.into(),
+    }
+}
+
+/// A card whose directories can change: listings show them, and make
+/// directory, rename and remount work as on the NT.
+fn card_full(dirs: &[&str], fail_at: usize) -> (Session, Card, Dirs) {
     let files: Card = Arc::default();
-    let dirs: Vec<String> = dirs.iter().map(|d| d.to_string()).collect();
-    let f = files.clone();
+    let dirs: Dirs = Arc::new(Mutex::new(dirs.iter().map(|d| d.to_string()).collect()));
+    let (f, d) = (files.clone(), dirs.clone());
     let (session, _nt) = fake(0, SessionConfig::default(), move |id, cmd, p, _| {
         if cmd != 0x7A {
             return vec![];
@@ -107,6 +123,14 @@ fn card_failing(dirs: &[&str], fail_at: usize) -> (Session, Card) {
         let (op, data) = (p[0], &p[1..p.len() - 1]);
         let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
         let mut files = f.lock().unwrap();
+        let mut dirs = d.lock().unwrap();
+        let exists = |files: &BTreeMap<String, Vec<u8>>, dirs: &[String], path: &str| {
+            let l = path.to_ascii_lowercase();
+            files
+                .keys()
+                .chain(dirs.iter())
+                .any(|k| k.to_ascii_lowercase() == l)
+        };
         match op {
             sd::op::LIST => {
                 let dir = text(data);
@@ -119,6 +143,18 @@ fn card_failing(dirs: &[&str], fail_at: usize) -> (Session, Card) {
                     format!("{dir}/")
                 };
                 let mut body = vec![0, sd::op::LIST];
+                for sub in dirs.iter() {
+                    if let Some(name) = sub.strip_prefix(&prefix)
+                        && !name.is_empty()
+                        && !name.contains('/')
+                    {
+                        body.push(0x10);
+                        body.extend([0; 6]);
+                        body.extend(sd::encode_u64(0));
+                        body.extend(name.as_bytes());
+                        body.push(0);
+                    }
+                }
                 for (path, bytes) in files.iter() {
                     if let Some(name) = path.strip_prefix(&prefix)
                         && !name.contains('/')
@@ -140,10 +176,22 @@ fn card_failing(dirs: &[&str], fail_at: usize) -> (Session, Card) {
                 }
                 None => error("Unable to open file"),
             },
-            sd::op::DELETE => match files.remove(&text(data)) {
-                Some(_) => reply(&[0, sd::op::DELETE]),
-                None => error("Unable to delete"),
-            },
+            sd::op::DELETE => {
+                let path = text(data);
+                let prefix = format!("{path}/");
+                let empty = !files
+                    .keys()
+                    .chain(dirs.iter())
+                    .any(|k| k.starts_with(&prefix));
+                if files.remove(&path).is_some() {
+                    reply(&[0, sd::op::DELETE])
+                } else if empty && let Some(i) = dirs.iter().position(|d| *d == path) {
+                    dirs.remove(i);
+                    reply(&[0, sd::op::DELETE])
+                } else {
+                    error("Unable to delete file")
+                }
+            }
             sd::op::UPLOAD => {
                 let end = data.iter().position(|&b| b == 0).unwrap();
                 let path = text(&data[..end]);
@@ -164,10 +212,46 @@ fn card_failing(dirs: &[&str], fail_at: usize) -> (Session, Card) {
                 file.extend(bytes);
                 reply(&[0, sd::op::UPLOAD])
             }
+            sd::op::MKDIR => {
+                let path = text(data);
+                if exists(&files, &dirs, &path) || !dirs.contains(&parent(&path)) {
+                    return error("Unable to create folder");
+                }
+                dirs.push(path);
+                reply(&[0, sd::op::MKDIR])
+            }
+            sd::op::RENAME => {
+                let mut parts = data.split(|&b| b == 0);
+                let (from, to) = (text(parts.next().unwrap()), text(parts.next().unwrap()));
+                let case_only = from.eq_ignore_ascii_case(&to);
+                if !exists(&files, &dirs, &from)
+                    || (!case_only && exists(&files, &dirs, &to))
+                    || !dirs.contains(&parent(&to))
+                {
+                    return error("Rename error");
+                }
+                let moved = |p: &str| {
+                    (p == from).then(|| to.clone()).or_else(|| {
+                        p.strip_prefix(&format!("{from}/"))
+                            .map(|r| format!("{to}/{r}"))
+                    })
+                };
+                *files = std::mem::take(&mut *files)
+                    .into_iter()
+                    .map(|(k, v)| (moved(&k).unwrap_or(k), v))
+                    .collect();
+                for dir in dirs.iter_mut() {
+                    if let Some(n) = moved(dir) {
+                        *dir = n;
+                    }
+                }
+                reply(&[0, sd::op::RENAME])
+            }
+            sd::op::REMOUNT => reply(&[0, sd::op::REMOUNT]),
             _ => error("Unknown operation"),
         }
     });
-    (session, files)
+    (session, files, dirs)
 }
 
 #[tokio::test]
@@ -213,7 +297,7 @@ async fn files_are_written_read_back_and_deleted() {
         .into_iter()
         .map(|e| e.name)
         .collect();
-    assert_eq!(names, vec!["empty"]);
+    assert_eq!(names, vec!["presets", "empty"]);
 }
 
 #[tokio::test]
@@ -316,4 +400,84 @@ async fn screen_cpu_and_memory() {
     assert_eq!(m["pools"]["dram"]["fits"], true);
     assert!(memory(&s, "clck", &[70000]).await.is_err());
     assert!(memory(&s, "clc", &[]).await.is_err());
+}
+
+#[tokio::test]
+async fn directories_are_made_once_in_a_directory_that_exists() {
+    let (s, files, dirs) = card_full(&["/"], usize::MAX);
+    let r = make_directory(&s, "/scratch").await.unwrap();
+    assert_eq!(r["created"], true);
+    assert!(dirs.lock().unwrap().contains(&"/scratch".to_string()));
+    let r = make_directory(&s, "/scratch").await.unwrap();
+    assert_eq!(r["created"], false, "already there");
+    let e = make_directory(&s, "/no/such").await.unwrap_err();
+    assert_eq!(e.code, code::NOT_FOUND);
+    files.lock().unwrap().insert("/f".into(), vec![1]);
+    let e = make_directory(&s, "/f").await.unwrap_err();
+    assert_eq!(e.code, code::INVALID);
+    let e = make_directory(&s, "/").await.unwrap_err();
+    assert_eq!(e.code, code::INVALID);
+    let listed: Vec<(String, bool)> = list(&s, "/")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.name, e.directory))
+        .collect();
+    assert_eq!(listed, vec![("scratch".into(), true), ("f".into(), false)]);
+}
+
+#[tokio::test]
+async fn files_and_directories_are_renamed_and_moved() {
+    let (s, files, dirs) = card_full(&["/", "/d", "/d/sub"], usize::MAX);
+    {
+        let mut f = files.lock().unwrap();
+        f.insert("/d/a.txt".into(), b"a".to_vec());
+        f.insert("/d/c.txt".into(), b"c".to_vec());
+        f.insert("/d/sub/b.txt".into(), b"b".to_vec());
+    }
+    let r = rename(&s, "/d/a.txt", "/d/b.txt").await.unwrap();
+    assert_eq!(r["directory"], false);
+    // Into another directory.
+    rename(&s, "/d/b.txt", "/d/sub/moved.txt").await.unwrap();
+    // A directory, with what is in it.
+    let r = rename(&s, "/d/sub", "/d/sub2").await.unwrap();
+    assert_eq!(r["directory"], true);
+    // Only the case.
+    rename(&s, "/d/c.txt", "/d/C.TXT").await.unwrap();
+    let f: Vec<String> = files.lock().unwrap().keys().cloned().collect();
+    assert_eq!(f, vec!["/d/C.TXT", "/d/sub2/b.txt", "/d/sub2/moved.txt"]);
+    assert!(dirs.lock().unwrap().contains(&"/d/sub2".to_string()));
+
+    let e = rename(&s, "/d/missing", "/d/x").await.unwrap_err();
+    assert_eq!(e.code, code::NOT_FOUND);
+    let e = rename(&s, "/d/C.TXT", "/d/sub2/b.txt").await.unwrap_err();
+    assert_eq!(e.code, code::INVALID, "the destination exists");
+    let e = rename(&s, "/d/C.TXT", "/nowhere/c.txt").await.unwrap_err();
+    assert_eq!(e.code, code::NOT_FOUND, "no such directory");
+    let e = rename(&s, "/d", "/d/sub2/d").await.unwrap_err();
+    assert_eq!(e.code, code::INVALID, "into itself");
+    for (from, to) in [("/", "/x"), ("/d", "/"), ("/d", "/d")] {
+        let e = rename(&s, from, to).await.unwrap_err();
+        assert_eq!(e.code, code::INVALID, "{from} -> {to}");
+    }
+}
+
+#[tokio::test]
+async fn only_empty_directories_are_deleted() {
+    let (s, files, dirs) = card_full(&["/", "/d", "/d/sub"], usize::MAX);
+    files.lock().unwrap().insert("/d/a".into(), vec![1]);
+    let e = delete(&s, "/d").await.unwrap_err();
+    assert_eq!(e.code, code::INVALID, "not empty");
+    delete(&s, "/d/sub").await.unwrap();
+    delete(&s, "/d/a").await.unwrap();
+    delete(&s, "/d").await.unwrap();
+    assert_eq!(*dirs.lock().unwrap(), vec!["/".to_string()]);
+    let e = delete(&s, "/").await.unwrap_err();
+    assert_eq!(e.code, code::INVALID);
+}
+
+#[tokio::test]
+async fn a_remount_is_confirmed_by_the_card_listing() {
+    let (s, _, _) = card_full(&["/"], usize::MAX);
+    assert_eq!(remount(&s).await.unwrap()["remounted"], true);
 }

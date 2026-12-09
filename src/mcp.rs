@@ -210,6 +210,24 @@ pub struct SdPathArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct SdDirArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    /// Directory path from the root, e.g. "/samples/drums"; its parent must exist.
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RenameSdArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    /// The file or directory, from the root.
+    pub from: String,
+    /// Its new path, from the root. May be in another directory, which must exist.
+    pub to: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ReadSdArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -720,12 +738,43 @@ impl NtMcp {
     }
 
     #[tool(
-        description = "Delete a file from the NT's SD card. Confirmed by it no longer being listed."
+        description = "Delete a file, or an empty directory, from the NT's SD card. Confirmed by it no longer being listed."
     )]
     pub async fn delete_sd_file(&self, Parameters(a): Parameters<SdPathArgs>) -> CallToolResult {
         self.operate(a.nt.as_deref(), |s| async move {
             crate::ops::delete(&s, &a.path).await
         })
+        .await
+    }
+
+    #[tool(
+        description = "Make a directory on the NT's SD card, one level at a time: its parent must exist. A directory already there is not an error (created: false). Confirmed by the listing."
+    )]
+    pub async fn make_sd_directory(&self, Parameters(a): Parameters<SdDirArgs>) -> CallToolResult {
+        self.operate(a.nt.as_deref(), |s| async move {
+            crate::ops::make_directory(&s, &a.path).await
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Rename or move a file or directory on the NT's SD card. `to` may be in another directory that exists. Refused if `to` exists, unless only the case of the name changes. Renaming a preset, sample or plug-in the NT is using is not prevented. Confirmed by the listings."
+    )]
+    pub async fn rename_sd(&self, Parameters(a): Parameters<RenameSdArgs>) -> CallToolResult {
+        self.operate(a.nt.as_deref(), |s| async move {
+            crate::ops::rename(&s, &a.from, &a.to).await
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Remount the NT's SD card, so the NT sees changes made to it elsewhere (as nt_helper's Remount SD Card does). The running preset carries on. Returns once the card answers again: with a preset running that can take over 30 s, and other SD requests wait meanwhile. Plug-ins are not rescanned: install_plugin does that."
+    )]
+    pub async fn remount_sd(&self, Parameters(a): Parameters<NtArgs>) -> CallToolResult {
+        self.operate(
+            a.nt.as_deref(),
+            |s| async move { crate::ops::remount(&s).await },
+        )
         .await
     }
 

@@ -124,8 +124,10 @@ async fn an_sd_error_reaches_the_client_with_its_id() {
             (3, 0x7A, &b"\x01Unable to open file\0"[..]),
             "op {op}"
         );
+        // Op 7 comes after a remount (op 6), and waits out its hold.
+        let hold = if op == 7 { 1000 } else { 0 };
         assert!(
-            t.elapsed() < Duration::from_millis(500),
+            t.elapsed() < Duration::from_millis(hold + 500),
             "op {op}: at once, not at a timeout"
         );
     }

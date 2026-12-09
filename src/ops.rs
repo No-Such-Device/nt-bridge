@@ -337,14 +337,23 @@ pub async fn write(
     Ok(json!({ "path": path, "size": bytes.len() }))
 }
 
-/// `delete_sd_file`: confirmed by the file no longer being listed.
+/// `delete_sd_file`: a file, or an empty directory. Confirmed by it no
+/// longer being listed.
 pub async fn delete(session: &Session, path: &str) -> Result<Value, ToolError> {
     check_path(path)?;
+    if path == "/" {
+        return Err(invalid("the root cannot be deleted"));
+    }
     match stat(session, path).await? {
-        None => return Err(ToolError::new(code::NOT_FOUND, format!("no file {path}"))),
-        Some(e) if e.directory => {
+        None => {
+            return Err(ToolError::new(
+                code::NOT_FOUND,
+                format!("no file or directory {path}"),
+            ));
+        }
+        Some(e) if e.directory && !list(session, path).await?.is_empty() => {
             return Err(invalid(format!(
-                "{path} is a directory; only files are deleted"
+                "{path} is a directory and not empty; delete what is in it first"
             )));
         }
         Some(_) => {}
@@ -357,6 +366,81 @@ pub async fn delete(session: &Session, path: &str) -> Result<Value, ToolError> {
         ));
     }
     Ok(json!({ "path": path, "deleted": true }))
+}
+
+/// `make_sd_directory`: one level, in a directory that exists. A directory
+/// that is already there is not an error. Confirmed by the listing.
+pub async fn make_directory(session: &Session, path: &str) -> Result<Value, ToolError> {
+    check_path(path)?;
+    if path == "/" {
+        return Err(invalid("the root always exists"));
+    }
+    match stat(session, path).await? {
+        Some(e) if e.directory => return Ok(json!({ "path": path, "created": false })),
+        Some(_) => return Err(invalid(format!("{path} is a file"))),
+        None => {}
+    }
+    sd(session, sd::request(sd::op::MKDIR, path.as_bytes())).await?;
+    match stat(session, path).await? {
+        Some(e) if e.directory => Ok(json!({ "path": path, "created": true })),
+        _ => Err(ToolError::new(
+            code::NOT_CONFIRMED,
+            format!("{path} is not listed as a directory"),
+        )),
+    }
+}
+
+/// `rename_sd`: a file or directory, to a new name or into another
+/// directory that exists. Refused if `to` exists, unless only the case of
+/// the name changes. Confirmed by the listings.
+pub async fn rename(session: &Session, from: &str, to: &str) -> Result<Value, ToolError> {
+    check_path(from)?;
+    check_path(to)?;
+    if from == "/" || to == "/" {
+        return Err(invalid("the root cannot be renamed"));
+    }
+    if from == to {
+        return Err(invalid("from and to are the same path"));
+    }
+    let (from_l, to_l) = (from.to_ascii_lowercase(), to.to_ascii_lowercase());
+    if to_l.starts_with(&format!("{from_l}/")) {
+        return Err(invalid("a directory cannot move into itself"));
+    }
+    let case_only = from_l == to_l;
+    let entry = stat(session, from)
+        .await?
+        .ok_or_else(|| ToolError::new(code::NOT_FOUND, format!("no file or directory {from}")))?;
+    if !case_only && stat(session, to).await?.is_some() {
+        return Err(invalid(format!("{to} exists")));
+    }
+    let data = [from.as_bytes(), &[0], to.as_bytes(), &[0]].concat();
+    sd(session, sd::request(sd::op::RENAME, &data)).await?;
+    let (_, name) = split(to)?;
+    let landed = stat(session, to)
+        .await?
+        .is_some_and(|e| e.name == name && e.directory == entry.directory);
+    let left = case_only || stat(session, from).await?.is_none();
+    if !(landed && left) {
+        return Err(ToolError::new(
+            code::NOT_CONFIRMED,
+            format!("the NT does not list {from} as {to}"),
+        ));
+    }
+    Ok(json!({ "from": from, "to": to, "directory": entry.directory }))
+}
+
+/// `remount_sd`: the NT mounts its card again, to see changes made to it
+/// elsewhere. The running preset carries on. Returns once the card lists
+/// its root again, which with a preset running can take over 30 s
+/// (spec §4.3).
+pub async fn remount(session: &Session) -> Result<Value, ToolError> {
+    sd(session, sd::request(sd::op::REMOUNT, &[0])).await?;
+    let t = tokio::time::Instant::now();
+    list(session, "/").await?;
+    Ok(json!({
+        "remounted": true,
+        "card_ready_after_ms": t.elapsed().as_millis() as u64,
+    }))
 }
 
 /// Ask the NT to rescan its plug-ins (fw 1.13+).

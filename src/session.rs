@@ -3,6 +3,7 @@
 //! reply table, timeouts, settling, write pacing, and silence handling.
 
 use crate::codec::{self, Discard, Expect, Framer, MidiMessage, ReplyClass};
+use crate::sd;
 use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -34,11 +35,18 @@ pub struct SessionConfig {
     /// How long a discovery probe waits at one SysEx ID.
     pub probe_timeout: Duration,
     /// Other SD requests (upload chunks, deletes, listings, plug-in rescans)
-    /// may take this long.
+    /// may take this long, and so may a download's first byte. After a
+    /// remount the card can be busy for over 30 s, and a request given up
+    /// on then is answered late or lost (spec §4.3).
     pub sd_timeout: Duration,
-    /// SD download: no bytes for this long is a timeout.
+    /// SD download: no bytes for this long, once they have started, is a
+    /// timeout.
     pub download_idle: Duration,
     pub download_total: Duration,
+    /// After an SD remount, nothing is sent for this long: a write sent
+    /// within about 100 ms of the remount's reply stalls the card for 12 s,
+    /// and one sent while it stalls may be lost (spec §4.3).
+    pub remount_settle: Duration,
 }
 
 impl Default for SessionConfig {
@@ -52,9 +60,10 @@ impl Default for SessionConfig {
             ping_interval: Duration::from_secs(2),
             pings_before_rescan: 3,
             probe_timeout: Duration::from_millis(20),
-            sd_timeout: Duration::from_secs(11),
+            sd_timeout: Duration::from_secs(60),
             download_idle: Duration::from_secs(10),
             download_total: Duration::from_secs(30 * 60),
+            remount_settle: Duration::from_secs(1),
         }
     }
 }
@@ -240,6 +249,7 @@ impl Session {
             other: other.clone(),
             last_write: None,
             long_next: false,
+            hold_until: None,
             last_ping: Instant::now(),
             failed_pings: 0,
         };
@@ -329,8 +339,10 @@ enum Step {
 
 enum Wait {
     Fixed(Duration),
-    /// Deadline moves while bytes keep arriving, up to `total`.
+    /// Up to `first` for the first bytes; then the deadline moves while
+    /// bytes keep arriving, up to `total`.
     Idle {
+        first: Duration,
         idle: Duration,
         total: Duration,
     },
@@ -357,6 +369,8 @@ struct Task {
     other: broadcast::Sender<MidiMessage>,
     last_write: Option<Instant>,
     long_next: bool,
+    /// Nothing is sent before this (after an SD remount).
+    hold_until: Option<Instant>,
     last_ping: Instant,
     failed_pings: u32,
 }
@@ -553,8 +567,13 @@ impl Task {
         loop {
             let deadline = match wait {
                 Wait::Fixed(d) => start + d,
-                Wait::Idle { idle, total } => {
-                    (self.last_sysex_rx.max(start) + idle).min(start + total)
+                Wait::Idle { first, idle, total } => {
+                    let by = if self.last_sysex_rx > start {
+                        self.last_sysex_rx + idle
+                    } else {
+                        start + first
+                    };
+                    by.min(start + total)
                 }
             };
             match self.step(deadline).await {
@@ -614,6 +633,7 @@ impl Task {
         payload: &[u8],
         is_write: bool,
     ) -> Result<(), SessionError> {
+        self.hold().await;
         if is_write && let Some(t) = self.last_write {
             sleep_until(t + self.cfg.write_gap).await;
         }
@@ -629,7 +649,15 @@ impl Task {
         Ok(())
     }
 
+    /// Wait out a hold (after an SD remount).
+    async fn hold(&mut self) {
+        if let Some(t) = self.hold_until.take() {
+            sleep_until(t).await;
+        }
+    }
+
     async fn send_raw(&mut self, bytes: &[u8]) -> Result<(), SessionError> {
+        self.hold().await;
         if let Some(t) = self.last_write {
             sleep_until(t + self.cfg.write_gap).await;
         }
@@ -665,7 +693,13 @@ impl Task {
                 cmd,
                 payload,
                 tunnel,
-            } => self.run_normal(cmd, &payload, tunnel).await,
+            } => {
+                let r = self.run_normal(cmd, &payload, tunnel).await;
+                if cmd == 0x7A && payload.first() == Some(&sd::op::REMOUNT) {
+                    self.hold_until = Some(Instant::now() + self.cfg.remount_settle);
+                }
+                r
+            }
             Kind::Raw(bytes) => self.send_raw(&bytes).await.map(|_| Reply::default()),
         };
         let _ = job.done.send(result);
@@ -717,6 +751,7 @@ impl Task {
                         self.busy_tx
                             .send_replace(Some(std::time::SystemTime::now()));
                         Wait::Idle {
+                            first: self.cfg.sd_timeout,
                             idle: self.cfg.download_idle,
                             total: self.cfg.download_total,
                         }
@@ -1285,12 +1320,14 @@ pub(crate) mod tests {
                 .unwrap_or_else(|e| panic!("{cmd:#x}: {e}"));
             assert!(r.messages.is_empty(), "{cmd:#x}");
             assert_eq!(t.elapsed(), Duration::from_millis(ms), "{cmd:#x}");
-            // The next request is answered straight away.
+            // The next request is answered straight away (after a remount,
+            // once its hold is over).
+            let hold = if cmd == 0x7A { 1000 } else { 0 };
             let t = Instant::now();
             s.request(Request::new(0x22, &[]), Priority::Client)
                 .await
                 .unwrap();
-            assert!(t.elapsed() < Duration::from_millis(5), "after {cmd:#x}");
+            assert_eq!(t.elapsed(), Duration::from_millis(hold), "after {cmd:#x}");
         }
         assert_eq!(s.health(), Health::Responsive);
         // Each sent once: no retries, no pings.
@@ -1300,6 +1337,38 @@ pub(crate) mod tests {
                 0x49, 0x22, 0x4B, 0x22, 0x59, 0x22, 0x61, 0x22, 0x50, 0x22, 0x7A, 0x22
             ]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_sent_for_a_second_after_an_sd_remount() {
+        let (s, nt) = fake(0, SessionConfig::default(), |id, cmd, p, _| {
+            match (cmd, p.first()) {
+                (0x7A, Some(&op)) => now(id, 0x7A, &[0, op]),
+                (0x22, _) => now(id, 0x32, b"v1.21.0\0x\0"),
+                _ => vec![],
+            }
+        });
+        for req in [
+            Request::new(0x7A, &crate::sd::request(sd::op::REMOUNT, &[0])),
+            Request::tunnel(0x7A, &crate::sd::request(sd::op::REMOUNT, &[0])),
+        ] {
+            s.request(req, Priority::Client).await.unwrap();
+            let t = Instant::now();
+            s.request(
+                Request::new(0x7A, &crate::sd::delete("/a")),
+                Priority::Client,
+            )
+            .await
+            .unwrap();
+            assert_eq!(t.elapsed(), Duration::from_secs(1));
+            // Only the request after the remount waits.
+            let t = Instant::now();
+            s.request(Request::new(0x22, &[]), Priority::Client)
+                .await
+                .unwrap();
+            assert_eq!(t.elapsed(), Duration::ZERO);
+        }
+        assert_eq!(nt.cmds(), vec![0x7A, 0x7A, 0x22, 0x7A, 0x7A, 0x22]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1378,15 +1447,60 @@ pub(crate) mod tests {
         clock(&nt);
         let t0 = Instant::now();
         let r = tokio::time::timeout(
-            Duration::from_secs(60),
+            Duration::from_secs(90),
             s.request(Request::new(0x7A, b"\x02/a.json\0"), Priority::Client),
         )
         .await
-        .expect("download wait ignored its idle timeout");
+        .expect("download wait ignored its timeout");
         assert_eq!(r.unwrap_err(), SessionError::Timeout);
-        assert!(t0.elapsed() < Duration::from_secs(12));
+        // No bytes at all: as long as any SD reply may take.
+        assert!(t0.elapsed() < Duration::from_secs(62));
         assert_eq!(nt.cmds(), vec![0x7A], "SD operations are never retried");
         assert_eq!(s.health(), Health::Responsive);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_sd_reply_the_busy_card_sends_late_is_still_its_reply() {
+        // After a remount the NT's card can take over 30 s to answer.
+        use crate::sd::op;
+        let (s, nt) = fake(0, SessionConfig::default(), |id, cmd, p, _| {
+            match (cmd, p[0]) {
+                (0x7A, op::DELETE) => {
+                    vec![(Duration::from_secs(40), codec::build(id, 0x7A, &[0, 3]))]
+                }
+                (0x7A, op::DOWNLOAD) => vec![(
+                    Duration::from_secs(30),
+                    codec::build(
+                        id,
+                        0x7A,
+                        &[
+                            0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                            0, 4, 1,
+                        ],
+                    ),
+                )],
+                _ => vec![],
+            }
+        });
+        let t = Instant::now();
+        let r = s
+            .request(
+                Request::new(0x7A, &crate::sd::delete("/a")),
+                Priority::Client,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.payload(), Some(&[0, 3][..]));
+        assert_eq!(t.elapsed(), Duration::from_secs(40));
+        let r = s
+            .request(
+                Request::new(0x7A, &crate::sd::download("/a")),
+                Priority::Client,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.payload().map(|p| p[1]), Some(2));
+        assert_eq!(nt.cmds(), vec![0x7A, 0x7A]);
     }
 
     #[tokio::test(start_paused = true)]

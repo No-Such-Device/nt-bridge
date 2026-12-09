@@ -9,6 +9,9 @@ pub mod op {
     pub const DOWNLOAD: u8 = 0x02;
     pub const DELETE: u8 = 0x03;
     pub const UPLOAD: u8 = 0x04;
+    pub const RENAME: u8 = 0x05;
+    pub const REMOUNT: u8 = 0x06;
+    pub const MKDIR: u8 = 0x07;
     pub const RESCAN: u8 = 0x08;
 }
 

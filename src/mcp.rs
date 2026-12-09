@@ -1,5 +1,6 @@
-//! The Bridge's MCP tools (spec §8). Milestone 3: the read tools, served
-//! from the NT model, plus `refresh`.
+//! The Bridge's MCP tools (spec §8): reads served from the NT model,
+//! live operations (screen, CPU, memory, SD card), confirmed edits, and
+//! the few requests the NT cannot confirm.
 
 use crate::edit::setting::{SettingInput, SettingRef};
 use crate::edit::{

@@ -14,4 +14,5 @@ pub mod registry;
 pub mod server;
 pub mod session;
 pub mod tracker;
+pub mod tunnel;
 pub mod view;

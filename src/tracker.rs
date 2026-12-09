@@ -11,11 +11,12 @@ use crate::reader::{PROGRAM_PARAMETER, ReadError, Reader, ShapeCache, has_dynami
 use crate::session::{Health, Priority, Session};
 use crate::view::ToolError;
 use serde_json::Value as Json;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep};
+use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, sleep_until};
 use tracing::{debug, info, warn};
 
 #[derive(Debug, Clone)]
@@ -47,6 +48,8 @@ type EditReply = oneshot::Sender<Result<Json, ToolError>>;
 enum Command {
     Refresh(RefreshReply),
     Edit(Box<EditRequest>, EditReply),
+    /// A tunnel client wrote this (spec §10).
+    Tunnel(Scope),
 }
 
 impl Command {
@@ -60,6 +63,7 @@ impl Command {
             Command::Edit(_, r) => {
                 let _ = r.send(Err(ToolError::from_read(&e)));
             }
+            Command::Tunnel(_) => {}
         }
     }
 }
@@ -70,7 +74,8 @@ pub struct ModelHandle {
     model: watch::Receiver<Option<Arc<NtModel>>>,
     log: Arc<Mutex<EventLog>>,
     commands: mpsc::UnboundedSender<Command>,
-    /// Edits sent but not yet started; background sweeps give way to them.
+    /// Edits and tunnel writes sent but not yet taken; background sweeps
+    /// give way to them.
     edits_waiting: Arc<AtomicUsize>,
 }
 
@@ -123,6 +128,17 @@ impl ModelHandle {
         }
     }
 
+    /// A tunnel client sent this request: if it is a write, what it can
+    /// have changed is read back once the client's burst is over.
+    pub fn tunnel_wrote(&self, cmd: u8, payload: &[u8]) {
+        if let Some(s) = readback::scope(cmd, payload) {
+            self.edits_waiting.fetch_add(1, Ordering::SeqCst);
+            if self.commands.send(Command::Tunnel(s)).is_err() {
+                self.edits_waiting.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+
     /// Re-read everything now. Returns the revision afterwards.
     pub async fn refresh(&self) -> Result<u64, ReadError> {
         let (tx, rx) = oneshot::channel();
@@ -169,6 +185,8 @@ pub fn spawn(session: Session, info: NtInfo, cfg: TrackerConfig) -> ModelHandle 
         model_tx,
         log: log.clone(),
         needs_full_read: false,
+        tunnel: BTreeSet::new(),
+        tunnel_due: None,
     };
     tokio::spawn(tracker.run(commands_rx));
     ModelHandle {
@@ -192,6 +210,9 @@ struct Tracker {
     edits_waiting: Arc<AtomicUsize>,
     /// A structure check gave way to an edit; the next sweep does it.
     structure_due: bool,
+    /// What tunnel writes can have changed, read back at `tunnel_due`.
+    tunnel: BTreeSet<Scope>,
+    tunnel_due: Option<Instant>,
 }
 
 /// How a sweep ended.
@@ -268,6 +289,8 @@ impl Tracker {
                     Some(c) => self.command(c).await,
                     None => return,
                 },
+                () = sleep_until(self.tunnel_due.unwrap_or_else(Instant::now)),
+                    if self.tunnel_due.is_some() => self.tunnel_readback().await,
                 _ = sweep.tick() => {
                     let due = std::mem::take(&mut self.structure_due);
                     self.sweep_logged(due).await;
@@ -319,6 +342,10 @@ impl Tracker {
                     .await
                     .map(|_| self.revision());
                 let _ = reply.send(r);
+            }
+            Command::Tunnel(s) => {
+                self.edits_waiting.fetch_sub(1, Ordering::SeqCst);
+                self.tunnel_wrote(s);
             }
             Command::Edit(req, reply) => {
                 self.edits_waiting.fetch_sub(1, Ordering::SeqCst);
@@ -379,6 +406,12 @@ impl Tracker {
 
     async fn sweep_logged(&mut self, structure: bool) {
         if self.session.health() != Health::Responsive {
+            return;
+        }
+        // A tunnel write is waiting to be read back: a sweep now would put
+        // its change down to `outside`.
+        if self.tunnel_due.is_some() {
+            self.structure_due |= structure;
             return;
         }
         match self
@@ -606,6 +639,9 @@ impl Tracker {
 }
 
 mod edits;
+mod readback;
+
+pub use readback::{Scope, scope as tunnel_scope};
 
 #[cfg(test)]
 mod tests;

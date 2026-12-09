@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query", "ws"] }
 rmcp = { version = "=3.12.1", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
 schemars = "1"
 tokio-util = "0.7"
@@ -25,4 +25,6 @@ coremidi-sys = "3"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+tokio-tungstenite = "0.29"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 tokio = { version = "1.54.1", features = ["test-util", "rt", "macros"] }

@@ -1,0 +1,173 @@
+//! Read-back after tunnel writes (spec §10): what a tunnel client's write
+//! can have changed is read again once its burst ends, and the differences
+//! are recorded as the tunnel's.
+
+use super::Tracker;
+use crate::codec::{self, ReplyClass};
+use crate::model::Source;
+use crate::reader::{ReadError, Reader};
+use crate::session::{Health, Priority};
+use std::collections::BTreeSet;
+use std::time::Duration;
+use tracing::{debug, warn};
+
+/// Quiet time after a tunnel write before reading back.
+pub(super) const QUIET: Duration = Duration::from_millis(50);
+/// The same after a structural write, which the NT applies late (a preset
+/// load takes about 250 ms, spec §6).
+pub(super) const QUIET_STRUCTURAL: Duration = Duration::from_millis(500);
+
+/// What a write can have changed (the scope table of spec §6).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Scope {
+    /// One slot's values and value strings.
+    Values(u8),
+    Mapping(u8, u16),
+    Perf(u8),
+    /// One slot's name and visual style.
+    Header(u8),
+    PresetName,
+    Buses,
+    /// Algorithms added, removed, moved or re-specified; a preset loaded.
+    Structure,
+    /// A write the Bridge cannot classify: a full value sweep.
+    Unknown,
+}
+
+/// The scope of a request sent through the tunnel; `None` for a read, or a
+/// write that changes nothing the model holds (save, display mode).
+pub fn scope(cmd: u8, payload: &[u8]) -> Option<Scope> {
+    let slot = payload.first().copied().unwrap_or(0);
+    let param = || payload.get(1..4).and_then(codec::decode_u21).unwrap_or(0) as u16;
+    match cmd {
+        0x46 | 0x53 => Some(Scope::Values(slot)),
+        0x4D..=0x4F => Some(Scope::Mapping(slot, param())),
+        0x58 => Some(Scope::Perf(payload.get(1).copied().unwrap_or(0))),
+        0x51 | 0x54 => Some(Scope::Header(slot)),
+        0x47 => Some(Scope::PresetName),
+        0x5A => Some(Scope::Buses),
+        0x32..=0x35 | 0x37 | 0x38 | 0x3A => Some(Scope::Structure),
+        0x36 | 0x20 | 0x7F => None,
+        _ => match codec::reply_class(cmd, payload) {
+            ReplyClass::None | ReplyClass::Unknown { .. } | ReplyClass::Optional { .. } => {
+                Some(Scope::Unknown)
+            }
+            ReplyClass::Single(_) | ReplyClass::Maybe { .. } => None,
+        },
+    }
+}
+
+impl Tracker {
+    /// Note a tunnel write; the read-back waits until the burst is over.
+    pub(super) fn tunnel_wrote(&mut self, s: Scope) {
+        let quiet = if s == Scope::Structure || self.tunnel.contains(&Scope::Structure) {
+            QUIET_STRUCTURAL
+        } else {
+            QUIET
+        };
+        self.tunnel.insert(s);
+        self.tunnel_due = Some(tokio::time::Instant::now() + quiet);
+    }
+
+    pub(super) async fn tunnel_readback(&mut self) {
+        let scopes = std::mem::take(&mut self.tunnel);
+        self.tunnel_due = None;
+        if self.session.health() != Health::Responsive || self.model.is_none() {
+            return;
+        }
+        if let Err(e) = self.read_scopes(scopes).await {
+            // Most often a slot went meanwhile; the structure check reads
+            // the preset as it now is.
+            warn!(error = %e, "read-back after a tunnel write failed");
+            self.structure_due = true;
+        }
+    }
+
+    async fn read_scopes(&mut self, scopes: BTreeSet<Scope>) -> Result<(), ReadError> {
+        debug!(?scopes, "read-back after tunnel writes");
+        if scopes.contains(&Scope::Structure) {
+            self.sweep_as(true, Source::Tunnel, Priority::Background, false)
+                .await?;
+            return Ok(());
+        }
+        let swept = scopes.contains(&Scope::Unknown);
+        if swept {
+            // Values, value strings, names and styles of every slot.
+            self.sweep_as(false, Source::Tunnel, Priority::Background, false)
+                .await?;
+        }
+        let session = self.session.clone();
+        let reader = Reader::new(&session, Priority::Background);
+        let Some(model) = self.model.as_ref() else {
+            return Ok(());
+        };
+        let mut new = model.preset.clone();
+        for s in &scopes {
+            match *s {
+                Scope::Values(slot) if !swept => {
+                    let Some(sl) = new.slots.get_mut(slot as usize) else {
+                        continue;
+                    };
+                    let values = reader.values(slot).await?;
+                    if values.len() != sl.shape.parameters.len() {
+                        // A new program brought new parameters.
+                        self.structure_due = true;
+                        continue;
+                    }
+                    sl.value_strings = reader.value_strings(slot, &sl.shape).await?;
+                    sl.values = values;
+                }
+                Scope::Header(slot) if !swept => {
+                    let Some(sl) = new.slots.get_mut(slot as usize) else {
+                        continue;
+                    };
+                    let h = reader.slot_header(slot).await?;
+                    if h.guid != sl.guid
+                        || h.specifications.as_deref().unwrap_or(&[]) != sl.specifications
+                    {
+                        self.structure_due = true;
+                        continue;
+                    }
+                    sl.name = h.name;
+                    sl.style = h.style;
+                }
+                Scope::Mapping(slot, p) => {
+                    let Some(sl) = new.slots.get_mut(slot as usize) else {
+                        continue;
+                    };
+                    if p as usize >= sl.shape.parameters.len() {
+                        continue;
+                    }
+                    let m = reader.mapping(slot, p).await?;
+                    if m.is_active() {
+                        sl.mappings.insert(p, m);
+                    } else {
+                        sl.mappings.remove(&p);
+                    }
+                }
+                Scope::Perf(item) => {
+                    if item >= crate::protocol::PERF_ITEMS {
+                        continue;
+                    }
+                    let back = reader.perf_item(item).await?;
+                    new.perf_items.retain(|i| i.index != item);
+                    if let Some(b) = back {
+                        new.perf_items.push(b);
+                        new.perf_items.sort_by_key(|i| i.index);
+                    }
+                }
+                Scope::PresetName => new.name = reader.preset_name().await?,
+                Scope::Buses => {
+                    let names = reader.bus_names().await?;
+                    if names != new.bus_names {
+                        self.refresh_bus_enums(&reader, &mut new.slots).await?;
+                        new.bus_names = names;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.commit(new, &Source::Tunnel);
+        Ok(())
+    }
+}

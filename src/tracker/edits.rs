@@ -148,7 +148,7 @@ impl Tracker {
     }
 
     /// Put `new` in the model and record the difference as the client's.
-    fn commit(&mut self, new: Preset, source: &Source) -> Vec<Change> {
+    pub(super) fn commit(&mut self, new: Preset, source: &Source) -> Vec<Change> {
         let Some(m) = self.model.as_mut() else {
             return vec![];
         };

@@ -141,6 +141,7 @@ pub fn router(registry: Arc<Registry>, cfg: &ServeConfig, cancel: CancellationTo
     );
     let mut app = Router::new()
         .route("/nts", get(nts))
+        .route("/nts/{name}/midi", get(crate::tunnel::handler))
         .with_state(registry)
         .route_service("/mcp", mcp);
     if cfg.listen.ip().is_loopback() {

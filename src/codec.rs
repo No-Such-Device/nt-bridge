@@ -156,7 +156,8 @@ impl Default for Framer {
     }
 }
 
-fn short_len(status: u8) -> usize {
+/// Bytes in a short message that starts with this status byte.
+pub fn short_len(status: u8) -> usize {
     match status {
         0x80..=0xBF | 0xE0..=0xEF | 0xF2 => 3,
         0xC0..=0xDF | 0xF1 | 0xF3 => 2,

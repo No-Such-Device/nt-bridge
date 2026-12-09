@@ -1707,3 +1707,154 @@ async fn an_edit_whose_client_went_away_is_not_made() {
     assert!(!nt.cmds().contains(&0x46));
     assert_eq!(h.edits_waiting.load(Ordering::SeqCst), 0);
 }
+
+// ---------------------------------------------------------------------------
+// Read-back after tunnel writes (spec §10)
+
+fn p16(slot: u8, p: i32) -> Vec<u8> {
+    let mut v = vec![slot];
+    v.extend(encode16(p));
+    v
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tunnel_burst_is_read_back_once_and_put_down_to_the_tunnel() {
+    let sim = sim_with(vec![clock_slot(), attn_slot()]);
+    let (h, nt) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let reads_before = nt.cmds().iter().filter(|c| **c == 0x44).count();
+    // The tunnel client's writes went straight to the NT.
+    for v in [1300, 1400, 1500] {
+        sim.lock().unwrap().slots[0].values[0] = v;
+        let mut w = p16(0, 0);
+        w.extend(encode16(v));
+        h.tunnel_wrote(0x46, &w);
+        sleep(Duration::from_millis(10)).await;
+    }
+    // Reads change nothing and are not read back.
+    h.tunnel_wrote(0x44, &[0]);
+    sleep(Duration::from_millis(100)).await;
+    let reads = nt.cmds().iter().filter(|c| **c == 0x44).count() - reads_before;
+    assert_eq!(reads, 1, "one read-back for the burst, of that slot only");
+    let events = h.changes_since(0).events;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].source, Source::Tunnel);
+    assert_eq!(h.current().unwrap().preset.slots[0].values[0].raw, 1500);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tunnel_mapping_name_and_bus_writes_are_read_back() {
+    let mut slot = attn_slot();
+    slot.params.push(SimParam {
+        name: "Input",
+        max: 2,
+        unit: 1,
+        enums: vec![BUSES],
+    });
+    slot.values.push(1);
+    let sim = sim_with(vec![clock_slot(), slot]);
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    {
+        let mut s = sim.lock().unwrap();
+        let mut d = vec![0u8; 25];
+        d[1] = 4;
+        s.slots[0].extra.maps.insert(1, d);
+        s.slots[1].extra.custom_name = Some("Kick trim".into());
+        s.buses[0] = "Kick".into();
+        s.name = "Tunnelled".into();
+    }
+    h.tunnel_wrote(0x4D, &p16(0, 1));
+    h.tunnel_wrote(0x51, b"\x01Kick trim\0");
+    h.tunnel_wrote(0x5A, b"\x01\x01\x01Kick\0");
+    h.tunnel_wrote(0x47, b"Tunnelled\0");
+    sleep(Duration::from_millis(100)).await;
+    let m = h.current().unwrap();
+    assert!(m.preset.slots[0].mappings.contains_key(&1));
+    assert_eq!(m.preset.slots[1].name, "Kick trim");
+    assert_eq!(m.preset.slots[1].shape.parameters[1].enums[0], "Kick");
+    assert_eq!(m.preset.name, "Tunnelled");
+    assert!(
+        h.changes_since(0)
+            .events
+            .iter()
+            .all(|e| e.source == Source::Tunnel)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tunnel_structural_write_waits_longer_then_reads_the_structure() {
+    let sim = sim_with(vec![clock_slot(), attn_slot()]);
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    sim.lock().unwrap().slots.remove(0);
+    h.tunnel_wrote(0x33, &[0]);
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        h.current().unwrap().preset.slots.len(),
+        2,
+        "not yet: the NT applies it late"
+    );
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(h.current().unwrap().preset.slots.len(), 1);
+    let events = h.changes_since(0).events;
+    assert!(
+        events.iter().all(|e| e.source == Source::Tunnel),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn tunnel_write_scopes() {
+    use super::Scope;
+    let s = super::tunnel_scope;
+    assert_eq!(s(0x46, &[2, 0, 0, 5, 0, 0, 1]), Some(Scope::Values(2)));
+    assert_eq!(s(0x4E, &[1, 0, 1, 2, 8]), Some(Scope::Mapping(1, 130)));
+    assert_eq!(s(0x58, &[1, 7, 0]), Some(Scope::Perf(7)));
+    assert_eq!(s(0x54, &[3, 1, 0, 0, 0, 0, 0]), Some(Scope::Header(3)));
+    assert_eq!(s(0x37, &[0, 1]), Some(Scope::Structure));
+    assert_eq!(s(0x78, &[1, 2]), Some(Scope::Unknown));
+    assert_eq!(
+        s(0x6E, &[]),
+        Some(Scope::Unknown),
+        "unknown commands may write"
+    );
+    for (cmd, p) in [
+        (0x44, &[0u8][..]),
+        (0x22, &[]),
+        (0x36, &[1]),
+        (0x20, &[2]),
+        (0x50, &[0, 0, 0, 1]),
+    ] {
+        assert_eq!(s(cmd, p), None, "{cmd:#x}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_structure_check_gives_way_to_a_tunnel_write() {
+    let mut big = attn_slot();
+    big.params = vec![big.params[0].clone(); 120];
+    big.values = vec![50; 120];
+    let sim = sim_with(vec![big, clock_slot()]);
+    sim.lock().unwrap().reply_delay = Duration::from_millis(1);
+    let cfg = TrackerConfig {
+        structure_interval: Duration::from_millis(1500),
+        ..TrackerConfig::default()
+    };
+    let (h, _) = start(sim.clone(), cfg);
+    h.ready().await.unwrap();
+    let t0 = Instant::now();
+    // The structure check (120 mapping reads at 1 ms) is under way.
+    tokio::time::sleep_until(t0 + Duration::from_millis(1520)).await;
+    sim.lock().unwrap().name = "Renamed".into();
+    h.tunnel_wrote(0x47, b"Renamed\0");
+    sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        h.current().unwrap().preset.name,
+        "Renamed",
+        "read back without waiting"
+    );
+    let events = h.changes_since(0).events;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].source, Source::Tunnel);
+}

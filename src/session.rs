@@ -73,6 +73,9 @@ enum Kind {
         timeout: Option<Duration>,
     },
     SetId(u8),
+    /// Bytes sent as they are, with no reply expected: short messages and
+    /// SysEx not for the NT, from tunnel clients.
+    Raw(Vec<u8>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +98,13 @@ impl Request {
     pub fn probe(id: u8, timeout: Option<Duration>) -> Request {
         Request {
             kind: Kind::Probe { id, timeout },
+        }
+    }
+
+    /// Send `bytes` as they are (spec §10): paced like a write, no reply.
+    pub fn raw(bytes: &[u8]) -> Request {
+        Request {
+            kind: Kind::Raw(bytes.to_vec()),
         }
     }
 
@@ -207,11 +217,24 @@ impl Session {
     }
 
     pub async fn request(&self, req: Request, prio: Priority) -> Result<Reply, SessionError> {
+        self.submit(req, prio)
+            .await
+            .unwrap_or(Err(SessionError::Closed))
+    }
+
+    /// Queue a request now and wait for its reply later: requests submitted
+    /// one after another are sent in that order. Dropping the receiver
+    /// before the request is sent cancels it.
+    pub fn submit(
+        &self,
+        req: Request,
+        prio: Priority,
+    ) -> oneshot::Receiver<Result<Reply, SessionError>> {
         let (done, rx) = oneshot::channel();
-        self.jobs
-            .send(Job { req, prio, done })
-            .map_err(|_| SessionError::Closed)?;
-        rx.await.unwrap_or(Err(SessionError::Closed))
+        if let Err(e) = self.jobs.send(Job { req, prio, done }) {
+            let _ = e.0.done.send(Err(SessionError::Closed));
+        }
+        rx
     }
 
     /// Change the SysEx ID the session addresses (after discovery).
@@ -512,6 +535,19 @@ impl Task {
         Ok(())
     }
 
+    async fn send_raw(&mut self, bytes: &[u8]) -> Result<(), SessionError> {
+        if let Some(t) = self.last_write {
+            sleep_until(t + self.cfg.write_gap).await;
+        }
+        self.flush();
+        if self.input_closed {
+            return Err(SessionError::Closed);
+        }
+        self.out.send(bytes).map_err(SessionError::Send)?;
+        self.last_write = Some(Instant::now());
+        Ok(())
+    }
+
     async fn run_job(&mut self, job: Job) {
         if job.done.is_closed() {
             debug!("request dropped by its client before it was sent");
@@ -532,6 +568,7 @@ impl Task {
                 }
             }
             Kind::Normal { cmd, payload } => self.run_normal(cmd, &payload).await,
+            Kind::Raw(bytes) => self.send_raw(&bytes).await.map(|_| Reply::default()),
         };
         let _ = job.done.send(result);
     }
@@ -768,14 +805,16 @@ pub(crate) mod tests {
         let inject = from_nt.clone();
         tokio::spawn(async move {
             while let Some(m) = nt_rx.recv().await {
-                let p = codec::parse(&m).expect("session sent a non-NT message");
+                log2.lock().unwrap().push((Instant::now(), m.clone()));
+                // Raw messages (tunnel pass-through) answer nothing.
+                let Some(p) = codec::parse(&m) else { continue };
                 let n = log2
                     .lock()
                     .unwrap()
                     .iter()
-                    .filter(|e| e.1[6] == p.cmd)
-                    .count();
-                log2.lock().unwrap().push((Instant::now(), m.clone()));
+                    .filter(|e| codec::parse(&e.1).is_some_and(|q| q.cmd == p.cmd))
+                    .count()
+                    - 1;
                 if nt_id != ANY_ID && p.id != nt_id {
                     continue;
                 }
@@ -797,8 +836,24 @@ pub(crate) mod tests {
     }
 
     impl FakeNt {
+        /// Commands of the NT SysEx sent, in order.
         pub fn cmds(&self) -> Vec<u8> {
-            self.log.lock().unwrap().iter().map(|(_, m)| m[6]).collect()
+            self.log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|(_, m)| codec::parse(m).map(|p| p.cmd))
+                .collect()
+        }
+
+        /// Everything sent, as sent.
+        pub fn sent(&self) -> Vec<Vec<u8>> {
+            self.log
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, m)| m.clone())
+                .collect()
         }
     }
 

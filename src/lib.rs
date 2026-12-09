@@ -3,5 +3,9 @@
 
 pub mod codec;
 pub mod discovery;
+pub mod model;
 pub mod platform;
+pub mod protocol;
+pub mod reader;
 pub mod session;
+pub mod tracker;

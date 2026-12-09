@@ -1,0 +1,670 @@
+//! Typed decoders for NT reply payloads (the bytes after the command byte).
+//! Pure functions: `None` means the payload could not be read. Layouts follow
+//! nt_helper's parsers and the 1.20 manual, checked on fw 1.21.0beta.
+
+use crate::codec::{cstr, decode_i16, decode_u21};
+use serde::Serialize;
+
+fn u16_at(p: &[u8], at: usize) -> Option<u16> {
+    decode_u21(p.get(at..)?).map(|v| v as u16)
+}
+
+fn i16_at(p: &[u8], at: usize) -> Option<i32> {
+    decode_i16(p.get(at..)?)
+}
+
+/// Read `n` null-terminated strings from `at`.
+fn strings(p: &[u8], mut at: usize, n: usize) -> Option<(Vec<String>, usize)> {
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (s, used) = cstr(p.get(at..)?);
+        if used == 0 {
+            return None;
+        }
+        v.push(s);
+        at += used;
+    }
+    Some((v, at))
+}
+
+/// `0x60`: slot count, plus the I/O layout this firmware appends
+/// (seen on 1.21: 12 inputs, 8 outputs, 44 aux).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SlotCount {
+    pub slots: u8,
+    pub io: Option<IoLayout>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct IoLayout {
+    pub inputs: u8,
+    pub outputs: u8,
+    pub aux: u8,
+}
+
+pub fn slot_count(p: &[u8]) -> Option<SlotCount> {
+    let slots = *p.first()?;
+    let io = match p.get(1..4) {
+        Some(&[inputs, outputs, aux]) => Some(IoLayout {
+            inputs,
+            outputs,
+            aux,
+        }),
+        _ => None,
+    };
+    Some(SlotCount { slots, io })
+}
+
+/// `0x41`.
+pub fn preset_name(p: &[u8]) -> Option<String> {
+    Some(cstr(p).0.trim_end().to_string())
+}
+
+/// `0x30`.
+pub fn algorithm_count(p: &[u8]) -> Option<u32> {
+    decode_u21(p)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SpecificationInfo {
+    pub name: String,
+    pub min: i32,
+    pub max: i32,
+    pub default: i32,
+    pub kind: u8,
+}
+
+/// An algorithm that can be added (`0x31`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LibraryEntry {
+    pub index: u32,
+    pub guid: String,
+    pub name: String,
+    pub specifications: Vec<SpecificationInfo>,
+    pub is_plugin: bool,
+    pub is_loaded: bool,
+    pub filename: Option<String>,
+}
+
+pub fn algorithm_info(p: &[u8]) -> Option<LibraryEntry> {
+    let index = decode_u21(p)?;
+    let guid = String::from_utf8_lossy(p.get(3..7)?).into_owned();
+    let n = *p.get(7)? as usize;
+    let mut at = 8;
+    let mut specs = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (min, max, default) = (i16_at(p, at)?, i16_at(p, at + 3)?, i16_at(p, at + 6)?);
+        let kind = *p.get(at + 9)?;
+        specs.push(SpecificationInfo {
+            name: String::new(),
+            min,
+            max,
+            default,
+            kind,
+        });
+        at += 10;
+    }
+    let (names, mut at) = strings(p, at, n + 1)?;
+    let name = names[0].clone();
+    for (s, n) in specs.iter_mut().zip(names.into_iter().skip(1)) {
+        s.name = n;
+    }
+    let is_plugin = p.get(at).is_some_and(|&b| b != 0);
+    at += 1;
+    let is_loaded = p.get(at).is_none_or(|&b| b != 0);
+    at += 1;
+    let filename = p.get(at..).map(|r| cstr(r).0).filter(|f| !f.is_empty());
+    Some(LibraryEntry {
+        index,
+        guid,
+        name,
+        specifications: specs,
+        is_plugin,
+        is_loaded,
+        filename,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct VisualStyle {
+    pub left_indent: u8,
+    pub right_indent: u8,
+    pub line_above: bool,
+    pub line_below: bool,
+    pub bracket: u8,
+}
+
+/// The algorithm in a slot (`0x40`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SlotHeader {
+    pub slot: u8,
+    pub guid: String,
+    pub name: String,
+    pub style: Option<VisualStyle>,
+    /// Present on fw 1.21+.
+    pub specifications: Option<Vec<i32>>,
+}
+
+const NAME_AT: usize = 5;
+const NAME_MAX: usize = 24;
+
+pub fn slot_header(p: &[u8]) -> Option<SlotHeader> {
+    let slot = *p.first()?;
+    let guid = String::from_utf8_lossy(p.get(1..5)?).into_owned();
+    let limit = p.len().min(NAME_AT + NAME_MAX);
+    let end = (NAME_AT..limit).find(|&i| p[i] == 0).unwrap_or(limit);
+    let name = String::from_utf8_lossy(p.get(NAME_AT..end)?)
+        .trim()
+        .to_string();
+    let style_at = if end < limit { end + 1 } else { limit };
+    let style = p.get(style_at..style_at + 6).and_then(|b| {
+        (b[0] == 1 && b[1] <= 15 && b[2] <= 15).then_some(VisualStyle {
+            left_indent: b[1],
+            right_indent: b[2],
+            line_above: b[3] != 0,
+            line_below: b[4] != 0,
+            bracket: b[5],
+        })
+    });
+    let specifications = style.and_then(|_| {
+        let at = style_at + 6;
+        let n = *p.get(at)? as usize;
+        if p.len() != at + 1 + n * 3 {
+            return None;
+        }
+        (0..n)
+            .map(|i| i16_at(p, at + 1 + i * 3))
+            .collect::<Option<Vec<_>>>()
+    });
+    Some(SlotHeader {
+        slot,
+        guid,
+        name,
+        style,
+        specifications,
+    })
+}
+
+/// `0x42`.
+pub fn parameter_count(p: &[u8]) -> Option<u16> {
+    u16_at(p, 1)
+}
+
+/// I/O role bits of a parameter (`0x43` flags byte, bits 2–5).
+pub mod io {
+    pub const INPUT: u8 = 1;
+    pub const OUTPUT: u8 = 2;
+    pub const AUDIO: u8 = 4;
+    pub const OUTPUT_MODE: u8 = 8;
+}
+
+/// Units with a special meaning (modern scheme, fw 1.13+).
+pub mod unit {
+    pub const ENUM: u8 = 1;
+    pub const HAS_STRINGS: u8 = 16;
+    pub const CONFIRM: u8 = 17;
+    pub const TEXT_INPUT: u8 = 18;
+
+    /// Parameters whose display text comes from `0x50`.
+    pub fn is_string_valued(u: u8) -> bool {
+        matches!(u, HAS_STRINGS | CONFIRM | TEXT_INPUT)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ParamInfo {
+    pub number: u16,
+    pub name: String,
+    pub min: i32,
+    pub max: i32,
+    pub default: i32,
+    pub unit: u8,
+    /// Display value = raw / 10^power_of_ten.
+    pub power_of_ten: u8,
+    pub io_flags: u8,
+}
+
+/// `0x43`.
+pub fn param_info(p: &[u8]) -> Option<ParamInfo> {
+    let (name, used) = cstr(p.get(14..)?);
+    let flags = p.get(14 + used).copied().unwrap_or(0);
+    Some(ParamInfo {
+        number: u16_at(p, 1)?,
+        name,
+        min: i16_at(p, 4)?,
+        max: i16_at(p, 7)?,
+        default: i16_at(p, 10)?,
+        unit: *p.get(13)?,
+        power_of_ten: flags & 0x03,
+        io_flags: (flags >> 2) & 0x0F,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Value {
+    pub raw: i32,
+    pub disabled: bool,
+}
+
+fn value_at(p: &[u8], at: usize) -> Option<Value> {
+    let b = p.get(at..at + 3)?;
+    Some(Value {
+        raw: decode_i16(b)?,
+        disabled: (b[0] >> 2) & 0x1F == 1,
+    })
+}
+
+/// `0x44`: every value in a slot.
+pub fn all_values(p: &[u8]) -> Option<(u8, Vec<Value>)> {
+    let slot = *p.first()?;
+    let body = &p[1..];
+    if !body.len().is_multiple_of(3) {
+        return None;
+    }
+    let values = (0..body.len() / 3)
+        .map(|i| value_at(body, i * 3))
+        .collect::<Option<Vec<_>>>()?;
+    Some((slot, values))
+}
+
+/// `0x45`: one value.
+pub fn param_value(p: &[u8]) -> Option<(u8, u16, Value)> {
+    Some((*p.first()?, u16_at(p, 1)?, value_at(p, 4)?))
+}
+
+/// `0x49`.
+pub fn enum_strings(p: &[u8]) -> Option<(u16, Vec<String>)> {
+    let n = *p.get(4)? as usize;
+    Some((u16_at(p, 1)?, strings(p, 5, n)?.0))
+}
+
+/// `0x50`.
+pub fn value_string(p: &[u8]) -> Option<(u16, String)> {
+    Some((u16_at(p, 1)?, cstr(p.get(4..)?).0))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Page {
+    pub name: String,
+    pub parameters: Vec<u16>,
+}
+
+/// `0x52` with a slot.
+pub fn pages(p: &[u8]) -> Option<Vec<Page>> {
+    let n = *p.get(1)? as usize;
+    let mut at = 2;
+    let mut pages = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (name, used) = cstr(p.get(at..)?);
+        at += used;
+        let count = *p.get(at)? as usize;
+        at += 1;
+        let mut parameters = Vec::with_capacity(count);
+        for _ in 0..count {
+            let b = p.get(at..at + 2)?;
+            parameters.push(((b[0] as u16) << 7) | b[1] as u16);
+            at += 2;
+        }
+        pages.push(Page { name, parameters });
+    }
+    Some(pages)
+}
+
+/// `0x55`: the output-mode parameter and the outputs it governs.
+pub fn output_mode_usage(p: &[u8]) -> Option<(u16, Vec<u16>)> {
+    let n = *p.get(4)? as usize;
+    let used = (0..n)
+        .map(|i| u16_at(p, 5 + i * 3))
+        .collect::<Option<Vec<_>>>()?;
+    Some((u16_at(p, 1)?, used))
+}
+
+/// A parameter's CV, MIDI and I2C mappings (`0x4B`). Decoded for the mapping
+/// versions fw 1.21 sends (6+); the raw bytes are kept either way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Mapping {
+    pub version: u8,
+    pub raw: Vec<u8>,
+    pub cv: Option<CvMapping>,
+    pub midi: Option<MidiMapping>,
+    pub i2c: Option<I2cMapping>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CvMapping {
+    pub source: u8,
+    pub input: u8,
+    pub unipolar: bool,
+    pub gate: bool,
+    pub volts: u8,
+    pub delta: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct MidiMapping {
+    pub cc: u8,
+    pub channel: u8,
+    pub kind: u8,
+    pub enabled: bool,
+    pub symmetric: bool,
+    pub relative: bool,
+    pub min: i32,
+    pub max: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct I2cMapping {
+    pub cc: u8,
+    pub enabled: bool,
+    pub symmetric: bool,
+    pub min: i32,
+    pub max: i32,
+}
+
+impl Mapping {
+    /// Whether any mapping is set up.
+    pub fn is_active(&self) -> bool {
+        self.cv.is_some_and(|c| c.input != 0)
+            || self.midi.is_some_and(|m| m.enabled)
+            || self.i2c.is_some_and(|i| i.enabled)
+    }
+}
+
+pub fn mapping(p: &[u8]) -> Option<(u16, Mapping)> {
+    let number = u16_at(p, 1)?;
+    let version = *p.get(4)?;
+    let d = p.get(5..)?;
+    let mut m = Mapping {
+        version,
+        raw: d.to_vec(),
+        cv: None,
+        midi: None,
+        i2c: None,
+    };
+    if version >= 6 && d.len() >= 25 {
+        m.cv = Some(CvMapping {
+            source: d[0],
+            input: d[1],
+            unipolar: d[2] & 1 != 0,
+            gate: d[2] & 2 != 0,
+            volts: d[3],
+            delta: u16_at(d, 4)?,
+        });
+        let (flags, flags2) = (d[8], d[9]);
+        m.midi = Some(MidiMapping {
+            cc: d[7],
+            channel: (flags >> 3) & 0x0F,
+            kind: flags2 >> 2,
+            enabled: flags & 1 != 0,
+            symmetric: flags & 2 != 0,
+            relative: flags2 & 1 != 0,
+            min: i16_at(d, 10)?,
+            max: i16_at(d, 13)?,
+        });
+        m.i2c = Some(I2cMapping {
+            cc: d[16] | ((d[17] & 1) << 7),
+            enabled: d[18] & 1 != 0,
+            symmetric: d[18] & 2 != 0,
+            min: i16_at(d, 19)?,
+            max: i16_at(d, 22)?,
+        });
+    }
+    Some((number, m))
+}
+
+/// The number of performance page items.
+pub const PERF_ITEMS: u8 = 30;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PerfItem {
+    pub index: u8,
+    pub used: bool,
+    pub slot: u8,
+    pub parameter: u16,
+    pub min: i32,
+    pub max: i32,
+    pub upper_label: String,
+    pub lower_label: String,
+}
+
+/// `0x57`: `<version> <index> <flags> [<slot> <param> <min> <max> <s> <s>]`.
+pub fn perf_item(p: &[u8]) -> Option<PerfItem> {
+    let index = *p.get(1)?;
+    let used = p.get(2)? & 1 != 0;
+    if !used {
+        return Some(PerfItem {
+            index,
+            used,
+            slot: 0,
+            parameter: 0,
+            min: 0,
+            max: 0,
+            upper_label: String::new(),
+            lower_label: String::new(),
+        });
+    }
+    let (labels, _) = strings(p, 13, 2)?;
+    Some(PerfItem {
+        index,
+        used,
+        slot: *p.get(3)?,
+        parameter: u16_at(p, 4)?,
+        min: i16_at(p, 7)?,
+        max: i16_at(p, 10)?,
+        upper_label: labels[0].clone(),
+        lower_label: labels[1].clone(),
+    })
+}
+
+/// `0x59 01`: bus names, bus 1 first.
+pub fn bus_names(p: &[u8]) -> Option<Vec<String>> {
+    if p.first() != Some(&1) || p.get(1) != Some(&1) {
+        return None;
+    }
+    let n = *p.get(2)? as usize;
+    Some(strings(p, 3, n)?.0)
+}
+
+/// `0x48`: the unit strings that parameter units index into.
+pub fn unit_strings(p: &[u8]) -> Option<Vec<String>> {
+    let n = *p.first()? as usize;
+    Some(strings(p, 1, n)?.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::encode16;
+
+    #[test]
+    fn slot_header_with_style_and_specs() {
+        // Slot 0 as the probe saw it on fw 1.21.0beta.
+        let mut p = vec![0x00];
+        p.extend(b"clck");
+        p.extend(b"Carol Clock            ");
+        p.push(0);
+        p.extend([1, 0, 0, 0, 0, 0]);
+        p.extend([1, 0, 0, 1]);
+        let h = slot_header(&p).unwrap();
+        assert_eq!((h.guid.as_str(), h.name.as_str()), ("clck", "Carol Clock"));
+        assert_eq!(h.specifications, Some(vec![1]));
+        assert!(h.style.is_some());
+    }
+
+    #[test]
+    fn slot_header_without_specs() {
+        let mut p = vec![2];
+        p.extend(b"xaoc");
+        p.extend(b"Weather");
+        p.push(0);
+        let h = slot_header(&p).unwrap();
+        assert_eq!(h.name, "Weather");
+        assert_eq!(h.specifications, None);
+    }
+
+    #[test]
+    fn values_with_disabled_flag() {
+        let mut p = vec![3];
+        p.extend(encode16(1300));
+        let mut d = encode16(-5);
+        d[0] |= 1 << 2;
+        p.extend(d);
+        let (slot, v) = all_values(&p).unwrap();
+        assert_eq!(slot, 3);
+        assert_eq!(
+            v,
+            vec![
+                Value {
+                    raw: 1300,
+                    disabled: false
+                },
+                Value {
+                    raw: -5,
+                    disabled: true
+                }
+            ]
+        );
+        assert!(all_values(&[3, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn param_info_flags() {
+        let mut p = vec![0];
+        p.extend(encode16(7));
+        p.extend(encode16(-100));
+        p.extend(encode16(100));
+        p.extend(encode16(0));
+        p.push(1);
+        p.extend(b"Output\0");
+        p.push((io::OUTPUT | io::OUTPUT_MODE) << 2 | 2);
+        let i = param_info(&p).unwrap();
+        assert_eq!(
+            (i.number, i.min, i.max, i.unit, i.name.as_str()),
+            (7, -100, 100, 1, "Output")
+        );
+        assert_eq!(
+            (i.power_of_ten, i.io_flags),
+            (2, io::OUTPUT | io::OUTPUT_MODE)
+        );
+    }
+
+    #[test]
+    fn enums_pages_outputs() {
+        let mut p = vec![0];
+        p.extend(encode16(0));
+        p.push(2);
+        p.extend(b"Off \0On\0");
+        assert_eq!(
+            enum_strings(&p).unwrap().1,
+            vec!["Off ".to_string(), "On".to_string()]
+        );
+
+        let mut p = vec![0, 2];
+        p.extend(b"Common\0");
+        p.extend([2, 0, 1, 1, 0]);
+        p.extend(b"Out\0");
+        p.extend([0]);
+        let pg = pages(&p).unwrap();
+        assert_eq!(pg[0].parameters, vec![1, 128]);
+        assert!(pg[1].parameters.is_empty());
+
+        let mut p = vec![0];
+        p.extend(encode16(19));
+        p.push(1);
+        p.extend(encode16(18));
+        assert_eq!(output_mode_usage(&p).unwrap(), (19, vec![18]));
+    }
+
+    #[test]
+    fn algorithm_info_with_spec() {
+        let mut p = encode16(5).to_vec();
+        p.extend(b"clck");
+        p.push(1);
+        p.extend(encode16(1));
+        p.extend(encode16(8));
+        p.extend(encode16(1));
+        p.push(0);
+        p.extend(b"Clock\0Outputs\0");
+        p.extend([1, 0]);
+        p.extend(b"/programs/plug-ins/x.o\0");
+        let e = algorithm_info(&p).unwrap();
+        assert_eq!(
+            (e.index, e.guid.as_str(), e.name.as_str()),
+            (5, "clck", "Clock")
+        );
+        assert_eq!(e.specifications[0].name, "Outputs");
+        assert_eq!(e.specifications[0].max, 8);
+        assert!(e.is_plugin && !e.is_loaded);
+        assert_eq!(e.filename.as_deref(), Some("/programs/plug-ins/x.o"));
+    }
+
+    #[test]
+    fn perf_items_bus_names_units_slot_count() {
+        assert!(!perf_item(&[1, 0, 0]).unwrap().used);
+        let mut p = vec![1, 4, 1, 13];
+        p.extend(encode16(2));
+        p.extend(encode16(300));
+        p.extend(encode16(2400));
+        p.extend(b"Tempo\0clck\0");
+        let it = perf_item(&p).unwrap();
+        assert_eq!((it.index, it.slot, it.parameter, it.max), (4, 13, 2, 2400));
+        assert_eq!(it.lower_label, "clck");
+
+        let mut p = vec![1, 1, 2];
+        p.extend(b"Input 1\0Aux 44\0");
+        assert_eq!(bus_names(&p).unwrap(), vec!["Input 1", "Aux 44"]);
+        assert!(bus_names(&[0, 1, 1, 1, 1]).is_none());
+
+        assert_eq!(unit_strings(b"\x02\0dB\0").unwrap(), vec!["", "dB"]);
+        let c = slot_count(&[13, 12, 8, 44]).unwrap();
+        assert_eq!((c.slots, c.io.unwrap().aux), (13, 44));
+    }
+
+    #[test]
+    fn mapping_v8_midi() {
+        let mut d = vec![0u8, 0, 0, 0];
+        d.extend(encode16(0));
+        d.push(117);
+        d.push((15 << 3) | 1);
+        d.push(0);
+        d.extend(encode16(300));
+        d.extend(encode16(2400));
+        d.extend([0, 0, 0]);
+        d.extend(encode16(0));
+        d.extend(encode16(0));
+        let mut p = vec![13];
+        p.extend(encode16(2));
+        p.push(8);
+        p.extend(&d);
+        let (n, m) = mapping(&p).unwrap();
+        assert_eq!(n, 2);
+        let midi = m.midi.unwrap();
+        assert_eq!(
+            (midi.cc, midi.channel, midi.enabled, midi.max),
+            (117, 15, true, 2400)
+        );
+        assert!(m.is_active());
+    }
+
+    #[test]
+    fn short_payloads_never_panic() {
+        for len in 0..40 {
+            let p = vec![1u8; len];
+            let _ = (
+                slot_header(&p),
+                param_info(&p),
+                all_values(&p),
+                enum_strings(&p),
+                pages(&p),
+                output_mode_usage(&p),
+                mapping(&p),
+                perf_item(&p),
+                bus_names(&p),
+                unit_strings(&p),
+                algorithm_info(&p),
+                value_string(&p),
+                param_value(&p),
+            );
+        }
+    }
+}

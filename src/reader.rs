@@ -1,0 +1,260 @@
+//! Reading the NT into model parts through its session. Read-only.
+
+use crate::model::{AlgorithmShape, Parameter, Preset, Slot};
+use crate::protocol::{self, LibraryEntry, PerfItem, SlotCount, SlotHeader, Value, io, unit};
+use crate::session::{Priority, Request, Session, SessionError};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ReadError {
+    #[error(transparent)]
+    Session(#[from] SessionError),
+    #[error("could not read the NT's reply to command {0:#04x}")]
+    Malformed(u8),
+}
+
+/// Shapes already read, by algorithm guid and specifications.
+pub type ShapeCache = HashMap<(String, Vec<i32>), Arc<AlgorithmShape>>;
+
+pub struct Reader<'a> {
+    session: &'a Session,
+    prio: Priority,
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(session: &'a Session, prio: Priority) -> Reader<'a> {
+        Reader { session, prio }
+    }
+
+    async fn ask(&self, cmd: u8, payload: &[u8]) -> Result<Vec<u8>, ReadError> {
+        let reply = self
+            .session
+            .request(Request::new(cmd, payload), self.prio)
+            .await?;
+        reply
+            .payload()
+            .map(<[u8]>::to_vec)
+            .ok_or(ReadError::Malformed(cmd))
+    }
+
+    /// A reply that may be absent (`0x50`, `0x55`).
+    async fn maybe(&self, cmd: u8, payload: &[u8]) -> Result<Option<Vec<u8>>, ReadError> {
+        let reply = self
+            .session
+            .request(Request::new(cmd, payload), self.prio)
+            .await?;
+        Ok(reply.payload().map(<[u8]>::to_vec))
+    }
+
+    async fn decode<T>(
+        &self,
+        cmd: u8,
+        payload: &[u8],
+        f: impl Fn(&[u8]) -> Option<T>,
+    ) -> Result<T, ReadError> {
+        f(&self.ask(cmd, payload).await?).ok_or(ReadError::Malformed(cmd))
+    }
+
+    fn slot_param(slot: u8, p: u16) -> Vec<u8> {
+        let mut v = vec![slot];
+        v.extend(crate::codec::encode16(p as i32));
+        v
+    }
+
+    pub async fn slot_count(&self) -> Result<SlotCount, ReadError> {
+        self.decode(0x60, &[], protocol::slot_count).await
+    }
+
+    pub async fn preset_name(&self) -> Result<String, ReadError> {
+        self.decode(0x41, &[], protocol::preset_name).await
+    }
+
+    pub async fn unit_strings(&self) -> Result<Vec<String>, ReadError> {
+        self.decode(0x48, &[], protocol::unit_strings).await
+    }
+
+    pub async fn library(&self) -> Result<Vec<LibraryEntry>, ReadError> {
+        let n = self.decode(0x30, &[], protocol::algorithm_count).await?;
+        let mut out = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            out.push(
+                self.decode(
+                    0x31,
+                    &crate::codec::encode16(i as i32),
+                    protocol::algorithm_info,
+                )
+                .await?,
+            );
+        }
+        Ok(out)
+    }
+
+    pub async fn bus_names(&self) -> Result<Vec<String>, ReadError> {
+        self.decode(0x59, &[1], protocol::bus_names).await
+    }
+
+    pub async fn perf_items(&self) -> Result<Vec<PerfItem>, ReadError> {
+        let mut out = Vec::new();
+        for i in 0..protocol::PERF_ITEMS {
+            let item = self.decode(0x57, &[i], protocol::perf_item).await?;
+            if item.used {
+                out.push(item);
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn slot_header(&self, slot: u8) -> Result<SlotHeader, ReadError> {
+        self.decode(0x40, &[slot], protocol::slot_header).await
+    }
+
+    pub async fn values(&self, slot: u8) -> Result<Vec<Value>, ReadError> {
+        Ok(self.decode(0x44, &[slot], protocol::all_values).await?.1)
+    }
+
+    /// Display text of the slot's string-valued parameters.
+    pub async fn value_strings(
+        &self,
+        slot: u8,
+        shape: &AlgorithmShape,
+    ) -> Result<BTreeMap<u16, String>, ReadError> {
+        let mut out = BTreeMap::new();
+        for p in shape
+            .parameters
+            .iter()
+            .filter(|p| unit::is_string_valued(p.info.unit))
+        {
+            if let Some(r) = self
+                .maybe(0x50, &Self::slot_param(slot, p.info.number))
+                .await?
+                && let Some((n, s)) = protocol::value_string(&r)
+            {
+                out.insert(n, s);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Active mappings of every parameter in the slot.
+    pub async fn mappings(
+        &self,
+        slot: u8,
+        params: u16,
+    ) -> Result<BTreeMap<u16, protocol::Mapping>, ReadError> {
+        let mut out = BTreeMap::new();
+        for p in 0..params {
+            let (n, m) = self
+                .decode(0x4B, &Self::slot_param(slot, p), protocol::mapping)
+                .await?;
+            if m.is_active() {
+                out.insert(n, m);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The slot's algorithm shape, from the cache when its algorithm and
+    /// specifications have been read before.
+    pub async fn shape(
+        &self,
+        slot: u8,
+        header: &SlotHeader,
+        cache: &mut ShapeCache,
+    ) -> Result<Arc<AlgorithmShape>, ReadError> {
+        let key = (
+            header.guid.clone(),
+            header.specifications.clone().unwrap_or_default(),
+        );
+        if let Some(s) = cache.get(&key) {
+            return Ok(s.clone());
+        }
+        let n = self
+            .decode(0x42, &[slot], protocol::parameter_count)
+            .await?;
+        let mut parameters = Vec::with_capacity(n as usize);
+        for p in 0..n {
+            let info = self
+                .decode(0x43, &Self::slot_param(slot, p), protocol::param_info)
+                .await?;
+            let enums = if info.unit == unit::ENUM {
+                self.decode(0x49, &Self::slot_param(slot, p), protocol::enum_strings)
+                    .await?
+                    .1
+            } else {
+                Vec::new()
+            };
+            parameters.push(Parameter { info, enums });
+        }
+        let pages = self.decode(0x52, &[slot], protocol::pages).await?;
+        let mut output_mode_links = BTreeMap::new();
+        for p in parameters
+            .iter()
+            .filter(|p| p.info.io_flags & io::OUTPUT_MODE != 0)
+        {
+            if let Some(r) = self
+                .maybe(0x55, &Self::slot_param(slot, p.info.number))
+                .await?
+                && let Some((n, used)) = protocol::output_mode_usage(&r)
+            {
+                output_mode_links.insert(n, used);
+            }
+        }
+        let shape = Arc::new(AlgorithmShape {
+            parameters,
+            pages,
+            output_mode_links,
+        });
+        cache.insert(key, shape.clone());
+        Ok(shape)
+    }
+
+    /// Everything about one slot. `mappings: false` keeps the previous ones.
+    pub async fn slot(
+        &self,
+        slot: u8,
+        cache: &mut ShapeCache,
+        previous: Option<&Slot>,
+        mappings: bool,
+    ) -> Result<Slot, ReadError> {
+        let header = self.slot_header(slot).await?;
+        let shape = self.shape(slot, &header, cache).await?;
+        let values = self.values(slot).await?;
+        let value_strings = self.value_strings(slot, &shape).await?;
+        let mappings = match (mappings, previous) {
+            (false, Some(prev)) if prev.guid == header.guid => prev.mappings.clone(),
+            _ => self.mappings(slot, shape.parameters.len() as u16).await?,
+        };
+        Ok(Slot {
+            guid: header.guid,
+            name: header.name,
+            specifications: header.specifications.unwrap_or_default(),
+            style: header.style,
+            shape,
+            values,
+            value_strings,
+            mappings,
+        })
+    }
+
+    /// The whole preset.
+    pub async fn preset(&self, cache: &mut ShapeCache) -> Result<(Preset, SlotCount), ReadError> {
+        let count = self.slot_count().await?;
+        let name = self.preset_name().await?;
+        let mut slots = Vec::with_capacity(count.slots as usize);
+        for s in 0..count.slots {
+            slots.push(self.slot(s, cache, None, true).await?);
+        }
+        let bus_names = self.bus_names().await?;
+        let perf_items = self.perf_items().await?;
+        Ok((
+            Preset {
+                name,
+                bus_names,
+                slots,
+                perf_items,
+            },
+            count,
+        ))
+    }
+}

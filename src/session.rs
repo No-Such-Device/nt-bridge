@@ -1355,4 +1355,32 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(nt.cmds(), vec![0x60, 0x41]);
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_download_marks_the_session_busy_until_it_ends() {
+        let (session, _nt) = fake(0, SessionConfig::default(), |id, cmd, p, _| {
+            if cmd == 0x7A && p.first() == Some(&0x02) {
+                let body = [0x00, 0x02, 0x04, 0x01];
+                vec![(Duration::from_secs(3), codec::build(id, 0x7A, &body))]
+            } else {
+                vec![]
+            }
+        });
+        assert!(session.busy_since().is_none());
+        let rx = session.submit(
+            Request::new(0x7A, &crate::sd::download("/a")),
+            Priority::Client,
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            session.busy_since().is_some(),
+            "busy while the file arrives"
+        );
+        let r = rx.await.unwrap().unwrap();
+        assert_eq!(
+            crate::sd::parse_download(r.payload().unwrap()).unwrap(),
+            vec![0x41]
+        );
+        assert!(session.busy_since().is_none(), "and free after");
+    }
 }

@@ -468,7 +468,12 @@ impl NtMcp {
             Ok(s) => s,
             Err(e) => return reply(Err(e)),
         };
-        reply(f(session).await.map(|v| with_status(entry, v)))
+        reply(f(session).await.map(|mut v| {
+            if let Some(m) = entry.model.as_ref().and_then(|h| h.current()) {
+                v["revision"] = json!(m.revision);
+            }
+            with_status(entry, v)
+        }))
     }
 
     /// Run `f` on the named NT's model.

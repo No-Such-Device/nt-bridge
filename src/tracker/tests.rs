@@ -48,6 +48,13 @@ struct Sim {
     buses: Vec<String>,
     silent: AtomicBool,
     plugin_loaded: bool,
+    /// SD files by full path.
+    sd: BTreeMap<String, Vec<u8>>,
+    /// Plug-ins the last rescan found: (GUID, filename). A plug-in file's
+    /// first four bytes are its GUID.
+    installed: Vec<(String, String)>,
+    /// Answer a rescan with an error.
+    rescan_fails: bool,
     /// Take writes without doing anything (to test unconfirmed edits).
     ignore_writes: bool,
     /// Perf page items as `0x58` wrote them.
@@ -302,6 +309,9 @@ fn sim_with(slots: Vec<SimSlot>) -> SharedSim {
         buses: DEFAULT_BUSES.iter().map(|b| b.to_string()).collect(),
         silent: AtomicBool::new(false),
         plugin_loaded: false,
+        sd: BTreeMap::new(),
+        installed: vec![],
+        rescan_fails: false,
         ignore_writes: false,
         perf: BTreeMap::new(),
         reply_delay: Duration::ZERO,
@@ -324,7 +334,19 @@ fn reply(sim: &Sim, cmd: u8, p: &[u8]) -> Option<Vec<u8>> {
             out.push(0);
         }
         0x48 => out.extend(b"\x02\0Hz\0"),
-        0x30 => out.extend([0, 0, LIBRARY.len() as u8]),
+        0x30 => out.extend([0, 0, (LIBRARY.len() + sim.installed.len()) as u8]),
+        0x31 if codec::decode_u21(p)? as usize >= LIBRARY.len() => {
+            let (guid, file) = sim
+                .installed
+                .get(codec::decode_u21(p)? as usize - LIBRARY.len())?;
+            out.extend(&p[..3]);
+            out.extend(guid.as_bytes());
+            out.push(0);
+            out.extend(b"Installed\0");
+            out.extend([1, 0]);
+            out.extend(file.as_bytes());
+            out.push(0);
+        }
         0x31 => {
             let (guid, name, spec, plugin) = LIBRARY.get(codec::decode_u21(p)? as usize)?;
             out.extend(&p[..3]);
@@ -343,6 +365,9 @@ fn reply(sim: &Sim, cmd: u8, p: &[u8]) -> Option<Vec<u8>> {
             }
             out.push(u8::from(*plugin));
             out.push(u8::from(!plugin || sim.plugin_loaded));
+            if *plugin {
+                out.extend(b"plug.o");
+            }
             out.push(0);
         }
         0x59 => {
@@ -444,6 +469,58 @@ fn reply(sim: &Sim, cmd: u8, p: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The SD card: listings of / and /programs/plug-ins, uploads, rescans.
+fn sd_card(sim: &mut Sim, p: &[u8]) -> Vec<u8> {
+    let error = |m: &str| [&[1u8][..], m.as_bytes(), &[0]].concat();
+    let (op, data) = (p[0], &p[1..p.len() - 1]);
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    match op {
+        crate::sd::op::LIST => {
+            let dir = text(data);
+            if dir != "/" && dir != "/programs/plug-ins" {
+                return error("Unable to open directory");
+            }
+            let mut out = vec![0, op];
+            for (path, bytes) in &sim.sd {
+                if let Some(name) = path.strip_prefix(&format!("{dir}/")) {
+                    out.push(0x20);
+                    out.extend([0; 6]);
+                    out.extend(crate::sd::encode_u64(bytes.len() as u64));
+                    out.extend(name.as_bytes());
+                    out.push(0);
+                }
+            }
+            out
+        }
+        crate::sd::op::UPLOAD => {
+            let end = data.iter().position(|&b| b == 0).unwrap();
+            let path = text(&data[..end]);
+            let file = sim.sd.entry(path).or_default();
+            if data[end + 1] == 1 {
+                file.clear();
+            }
+            file.extend(data[end + 22..].chunks(2).map(|c| (c[0] << 4) | c[1]));
+            vec![0, op]
+        }
+        crate::sd::op::RESCAN if sim.rescan_fails => error("Error attempting rescan"),
+        crate::sd::op::RESCAN => {
+            sim.installed = sim
+                .sd
+                .iter()
+                .filter_map(|(path, b)| {
+                    let name = path.strip_prefix("/programs/plug-ins/")?;
+                    Some((
+                        String::from_utf8_lossy(b.get(..4)?).into_owned(),
+                        name.to_string(),
+                    ))
+                })
+                .collect();
+            vec![0, op]
+        }
+        _ => error("Unknown operation"),
+    }
+}
+
 fn start(sim: SharedSim, cfg: TrackerConfig) -> (ModelHandle, FakeNt) {
     let s2 = sim.clone();
     let (session, nt) = fake(0, SessionConfig::default(), move |id, cmd, p, _| {
@@ -454,6 +531,10 @@ fn start(sim: SharedSim, cfg: TrackerConfig) -> (ModelHandle, FakeNt) {
         if sim.lag && codec::is_structural_write(cmd) {
             sim.deferred.push((cmd, p.to_vec()));
             return vec![];
+        }
+        if cmd == 0x7A {
+            let body = sd_card(&mut sim, p);
+            return vec![(sim.reply_delay, codec::build(id, 0x7A, &body))];
         }
         write(&mut sim, cmd, p);
         let reply_cmd = if cmd == 0x22 { 0x32 } else { cmd };
@@ -2018,4 +2099,76 @@ async fn plugin_installs_are_refused_before_anything_is_written() {
         !nt.cmds().contains(&0x7A),
         "nothing was sent to the SD card"
     );
+}
+
+fn install(filename: &str, guid: &str) -> Edit {
+    let mut bytes = guid.as_bytes().to_vec();
+    bytes.extend(vec![0x11; 1500]);
+    Edit::InstallPlugin {
+        filename: filename.into(),
+        bytes,
+        overwrite: false,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plugin_is_installed_rescanned_and_found_in_the_library() {
+    let sim = sim_with(vec![clock_slot()]);
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let r = edit(&h, None, install("Grain.o", "GrNt")).await.unwrap();
+    assert_eq!(r["path"], "/programs/plug-ins/Grain.o");
+    assert_eq!(r["plugins"][0]["guid"], "GrNt", "{r}");
+    assert_eq!(r["plugins"][0]["new"], true);
+    assert_eq!(
+        sim.lock().unwrap().sd["/programs/plug-ins/Grain.o"].len(),
+        1504
+    );
+    let lib = &h.current().unwrap().library;
+    assert!(
+        lib.iter().any(|a| a.guid == "GrNt"),
+        "the model's library has it"
+    );
+    // The same name in another case is the same file on the card.
+    let e = edit(&h, None, install("grain.o", "GrNt"))
+        .await
+        .unwrap_err();
+    assert!(e.message.contains("overwrite"), "{e:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_rescan_or_a_missing_plugin_says_the_file_was_written() {
+    let sim = sim_with(vec![clock_slot()]);
+    sim.lock().unwrap().rescan_fails = true;
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let e = edit(&h, None, install("a.o", "AAAA")).await.unwrap_err();
+    assert_eq!(e.code, "nt_error");
+    assert_eq!(e.current.unwrap()["written"], true);
+    assert!(e.message.contains("Error attempting rescan"));
+    // A file the rescan finds nothing in (here: too short to hold a GUID).
+    sim.lock().unwrap().rescan_fails = false;
+    let e = edit(
+        &h,
+        None,
+        Edit::InstallPlugin {
+            filename: "b.o".into(),
+            bytes: vec![1, 2],
+            overwrite: false,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "not_confirmed");
+    assert_eq!(e.current.unwrap()["written"], true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn replacing_the_file_of_a_plugin_in_use_is_refused() {
+    let sim = sim_with(vec![template("plug", &[]).unwrap()]);
+    sim.lock().unwrap().plugin_loaded = true;
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let e = edit(&h, None, install("PLUG.o", "plug")).await.unwrap_err();
+    assert!(e.message.contains("in use by slot(s) [0]"), "{e:?}");
 }

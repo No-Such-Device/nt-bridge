@@ -424,6 +424,11 @@ impl Tracker {
             self.structure_due |= structure;
             return;
         }
+        // An SD download holds the NT: a sweep would only wait behind it.
+        if self.session.busy_since().is_some() {
+            self.structure_due |= structure;
+            return;
+        }
         match self
             .sweep_as(structure, Source::Outside, Priority::Background, true)
             .await

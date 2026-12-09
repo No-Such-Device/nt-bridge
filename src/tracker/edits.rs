@@ -353,20 +353,28 @@ impl Tracker {
         bytes: &[u8],
         overwrite: bool,
     ) -> Result<Value, ToolError> {
-        if !filename.ends_with(".o") || filename.starts_with('/') {
+        let base = filename.rsplit('/').next().unwrap_or(filename);
+        if !base.ends_with(".o") || base.len() < 3 || filename.starts_with('/') {
             return Err(invalid(
                 "a plug-in filename ends in .o and is relative to /programs/plug-ins",
             ));
         }
         let path = format!("{PLUGIN_DIR}/{filename}");
         crate::ops::check_path(&path)?;
+        // The card ignores case, and so does this.
+        let same_file = |a: &crate::protocol::LibraryEntry| {
+            a.is_plugin
+                && a.filename
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case(filename))
+        };
         // Replacing a plug-in a slot uses would pull it from under the
         // preset; the agent decides what to do with that preset.
         let model = self.model_ref()?;
         let guids: Vec<&str> = model
             .library
             .iter()
-            .filter(|a| a.is_plugin && a.filename.as_deref() == Some(filename))
+            .filter(|a| same_file(a))
             .map(|a| a.guid.as_str())
             .collect();
         let using: Vec<usize> = (0..model.preset.slots.len())
@@ -392,27 +400,36 @@ impl Tracker {
         let before: std::collections::BTreeSet<String> =
             model.library.iter().map(|a| a.guid.clone()).collect();
         crate::ops::write(&self.session, &path, bytes, overwrite, usize::MAX).await?;
-        crate::ops::rescan(&self.session)
-            .await
-            .map_err(|e| ToolError {
-                current: Some(json!({ "path": path, "size": bytes.len(), "written": true })),
-                message: format!("{path} was written, but the rescan failed: {}", e.message),
-                ..e
-            })?;
+        // From here on the file is on the card: every error says so.
+        let written = |e: ToolError| ToolError {
+            current: Some(json!({ "path": path, "size": bytes.len(), "written": true })),
+            message: format!("{path} was written, but {}", e.message),
+            ..e
+        };
+        crate::ops::rescan(&self.session).await.map_err(written)?;
         // The rescan's answer does not mean the library is ready: read it
         // until two readings agree.
         let reader = Reader::new(&self.session, Priority::Client);
-        let mut library = reader.library().await.map_err(read_err)?;
-        for _ in 0..2 {
-            let again = reader.library().await.map_err(read_err)?;
-            if again == library {
+        let read = || async { reader.library().await.map_err(read_err).map_err(written) };
+        let mut library = read().await?;
+        let mut settled = false;
+        for _ in 0..3 {
+            let again = read().await?;
+            settled = again == library;
+            library = again;
+            if settled {
                 break;
             }
-            library = again;
+        }
+        if !settled {
+            return Err(written(ToolError::new(
+                code::NOT_CONFIRMED,
+                "the library kept changing after the rescan; read it later with list_algorithms",
+            )));
         }
         let found: Vec<Value> = library
             .iter()
-            .filter(|a| a.is_plugin && a.filename.as_deref() == Some(filename))
+            .filter(|a| same_file(a))
             .map(|a| {
                 json!({
                     "guid": a.guid, "name": a.name, "loaded": a.is_loaded,
@@ -425,15 +442,10 @@ impl Tracker {
         }
         self.publish();
         if found.is_empty() {
-            return Err(ToolError {
-                current: Some(json!({ "path": path, "size": bytes.len() })),
-                ..ToolError::new(
-                    code::NOT_CONFIRMED,
-                    format!(
-                        "{path} was written, but after a rescan the library has no plug-in from it"
-                    ),
-                )
-            });
+            return Err(written(ToolError::new(
+                code::NOT_CONFIRMED,
+                "after a rescan the library has no plug-in from it",
+            )));
         }
         Ok(json!({ "path": path, "size": bytes.len(), "plugins": found }))
     }

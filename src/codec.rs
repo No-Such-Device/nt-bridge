@@ -9,8 +9,9 @@ use std::time::Duration;
 /// Expert Sleepers manufacturer ID plus the disting NT product byte.
 pub const NT_PREFIX: [u8; 4] = [0x00, 0x21, 0x27, 0x6D];
 
-/// The largest SysEx message the framer keeps (nt_helper's limit).
-pub const MAX_SYSEX: usize = 100 * 1024 * 1024;
+/// The largest SysEx message the framer keeps: nt_helper's 100 MiB, plus
+/// room for the framing of the largest file download (50 MiB as nibbles).
+pub const MAX_SYSEX: usize = (100 << 20) + 1024;
 
 /// A disting NT SysEx message, borrowed from the framed bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

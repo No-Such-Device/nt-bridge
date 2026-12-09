@@ -59,7 +59,9 @@ fn memory_replies_parse() {
 #[test]
 fn paths() {
     assert!(check_path("/presets/a.json").is_ok());
-    for bad in ["presets", "/a/../b", "/é", "/a\0b"] {
+    for bad in [
+        "presets", "/a/../b", "/é", "/a\0b", "/a\\b", "/a//b", "/a/", "/./a",
+    ] {
         assert!(check_path(bad).is_err(), "{bad}");
     }
     assert_eq!(split("/a.json").unwrap(), ("/", "a.json"));
@@ -68,6 +70,7 @@ fn paths() {
         ("/programs/plug-ins", "x.o")
     );
     assert!(split("/").is_err());
+    assert!(check_path("/").is_ok());
 }
 
 // ---------------------------------------------------------------------------
@@ -83,6 +86,11 @@ type Card = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
 
 /// A card with the directories `dirs`; files are kept by full path.
 fn card(dirs: &[&str]) -> (Session, Card) {
+    card_failing(dirs, usize::MAX)
+}
+
+/// The same, refusing upload chunks from offset `fail_at` on.
+fn card_failing(dirs: &[&str], fail_at: usize) -> (Session, Card) {
     let files: Card = Arc::default();
     let dirs: Vec<String> = dirs.iter().map(|d| d.to_string()).collect();
     let f = files.clone();
@@ -142,6 +150,9 @@ fn card(dirs: &[&str]) -> (Session, Card) {
                 let create = data[end + 1] == 1;
                 let off = sd::decode_u64(&data[end + 2..]).unwrap() as usize;
                 let n = sd::decode_u64(&data[end + 12..]).unwrap() as usize;
+                if off >= fail_at {
+                    return error("Disk full");
+                }
                 let nib = &data[end + 22..];
                 let bytes: Vec<u8> = nib.chunks(2).map(|c| (c[0] << 4) | c[1]).collect();
                 assert_eq!(bytes.len(), n);
@@ -203,4 +214,106 @@ async fn files_are_written_read_back_and_deleted() {
         .map(|e| e.name)
         .collect();
     assert_eq!(names, vec!["empty"]);
+}
+
+#[tokio::test]
+async fn names_compare_without_case_as_on_the_card() {
+    let (s, files) = card(&["/", "/presets"]);
+    write(&s, "/presets/MyPreset.json", b"keep", false, 1 << 20)
+        .await
+        .unwrap();
+    let e = write(&s, "/presets/mypreset.json", b"x", false, 1 << 20)
+        .await
+        .unwrap_err();
+    assert!(e.message.contains("overwrite"), "{e:?}");
+    assert_eq!(files.lock().unwrap()["/presets/MyPreset.json"], b"keep");
+}
+
+#[tokio::test]
+async fn a_failed_upload_removes_a_new_file_and_reports_a_damaged_old_one() {
+    let (s, files) = card_failing(&["/"], 1024);
+    let data = vec![7u8; 2000];
+    let e = write(&s, "/new.bin", &data, false, 1 << 20)
+        .await
+        .unwrap_err();
+    let c = e.current.clone().unwrap();
+    assert_eq!(c["bytes_written"], 1024, "{e:?}");
+    assert_eq!(c["partial_file_left"], false);
+    assert!(
+        !files.lock().unwrap().contains_key("/new.bin"),
+        "cleaned up"
+    );
+    assert!(e.message.contains("Disk full"));
+
+    files.lock().unwrap().insert("/old.bin".into(), vec![1; 10]);
+    let e = write(&s, "/old.bin", &data, true, 1 << 20)
+        .await
+        .unwrap_err();
+    let c = e.current.unwrap();
+    assert_eq!(c["replaced_file_damaged"], true);
+    assert_eq!(c["partial_file_left"], true);
+}
+
+#[test]
+fn bad_listings_and_downloads_are_caught() {
+    let mut p = vec![0x00, sd::op::LIST, 0x20];
+    p.extend([0; 6]);
+    p.extend(sd::encode_u64(3));
+    p.extend(b"a\0");
+    p.push(0x20);
+    p.extend([0; 16]);
+    p.push(0);
+    assert_eq!(
+        sd::parse_list(&p).unwrap().len(),
+        1,
+        "an empty name ends it"
+    );
+    assert!(sd::parse_download(&[0x00, sd::op::DOWNLOAD, 0x10, 0x01]).is_none());
+}
+
+/// A session answering screen, CPU and memory requests.
+fn panel() -> Session {
+    let (session, _nt) = fake(0, SessionConfig::default(), |id, cmd, p, _| {
+        let body = match cmd {
+            0x01 => {
+                assert_eq!(p, &[0x01], "the run-length form");
+                let mut b = vec![1];
+                let mut left = SCREEN_WIDTH * SCREEN_HEIGHT;
+                while left > 0 {
+                    let len = left.min(135);
+                    b.extend([0x7F, (len - 8) as u8]);
+                    left -= len;
+                }
+                return vec![(Duration::ZERO, codec::build(id, 0x33, &b))];
+            }
+            0x62 => vec![40, 60, 3, 0, 12],
+            0x39 => {
+                assert_eq!(&p[..4], b"clck");
+                assert_eq!(p.len(), 13);
+                let mut b = vec![3];
+                for v in [100u32, 100, 100, 100, 90, 10, 0, 0, 20, 5, 0, 0] {
+                    b.extend([0, 0, 0, (v >> 7) as u8, (v & 0x7F) as u8]);
+                }
+                b
+            }
+            _ => return vec![],
+        };
+        vec![(Duration::ZERO, codec::build(id, cmd, &body))]
+    });
+    session
+}
+
+#[tokio::test]
+async fn screen_cpu_and_memory() {
+    let s = panel();
+    let png = screen(&s, 1).await.unwrap();
+    assert_eq!(&png[1..4], b"PNG");
+    let c = cpu(&s).await.unwrap();
+    assert_eq!(c["cores"], json!([40, 60]));
+    assert_eq!(c["slots"], json!([3, 0, 12]));
+    let m = memory(&s, "clck", &[1]).await.unwrap();
+    assert_eq!(m["fits"], false, "SRAM has 10 free, 20 needed");
+    assert_eq!(m["pools"]["dram"]["fits"], true);
+    assert!(memory(&s, "clck", &[70000]).await.is_err());
+    assert!(memory(&s, "clc", &[]).await.is_err());
 }

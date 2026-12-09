@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 /// The largest message a client may send or be sent.
-pub const MAX_MESSAGE: usize = 100 << 20;
+pub const MAX_MESSAGE: usize = codec::MAX_SYSEX;
 /// What may wait to be sent to one client before it is closed as too slow.
 /// A single message may be larger (an SD download).
 pub const QUEUE_MESSAGES: usize = 1000;

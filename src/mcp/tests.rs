@@ -347,3 +347,53 @@ fn remote_control_arguments() {
         "invalid_argument"
     );
 }
+
+#[tokio::test]
+async fn file_tools_check_their_arguments_before_the_nt() {
+    let mcp = NtMcp::new(registry(true)).with_max_file(10);
+    let v = err(mcp
+        .list_sd(Parameters(ListSdArgs {
+            nt: None,
+            path: Some("presets".into()),
+            offset: None,
+            limit: None,
+        }))
+        .await);
+    assert_eq!(v["code"], "invalid_argument");
+    let write = |text: Option<&str>, base64: Option<&str>| WriteSdArgs {
+        nt: None,
+        path: "/a.txt".into(),
+        text: text.map(Into::into),
+        base64: base64.map(Into::into),
+        overwrite: None,
+    };
+    let v = err(mcp
+        .write_sd_file(Parameters(write(Some("x"), Some("eA=="))))
+        .await);
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("`text` or `base64`")
+    );
+    let v = err(mcp.write_sd_file(Parameters(write(None, Some("!!")))).await);
+    assert!(v["message"].as_str().unwrap().contains("base64"));
+    let v = err(mcp
+        .write_sd_file(Parameters(write(Some("more than ten bytes"), None)))
+        .await);
+    assert_eq!(v["code"], "too_large");
+    let v = err(mcp
+        .show_screen(Parameters(ScreenArgs {
+            nt: None,
+            scale: Some(9),
+        }))
+        .await);
+    assert_eq!(v["code"], "invalid_argument");
+}
+
+#[tokio::test]
+async fn operations_need_a_supported_nt() {
+    let mcp = NtMcp::new(registry(false));
+    let v = err(mcp.show_cpu(Parameters(NtArgs { nt: None })).await);
+    assert_eq!(v["code"], "nt_unsupported");
+}

@@ -91,7 +91,7 @@ pub fn parse_list(p: &[u8]) -> Option<Vec<Entry>> {
         let attr = rest[0] & 0x3F;
         let size = decode_u64(&rest[7..17])?;
         let (name, used) = crate::codec::cstr(&rest[17..]);
-        if used == 0 {
+        if name.is_empty() {
             break;
         }
         out.push(Entry {
@@ -109,11 +109,9 @@ pub fn parse_list(p: &[u8]) -> Option<Vec<Entry>> {
 /// file data.
 pub fn parse_download(p: &[u8]) -> Option<Vec<u8>> {
     let data = p.strip_prefix(&[0x00, op::DOWNLOAD])?;
-    Some(
-        data.chunks_exact(2)
-            .map(|c| ((c[0] & 0x0F) << 4) | (c[1] & 0x0F))
-            .collect(),
-    )
+    data.chunks_exact(2)
+        .map(|c| (c[0] <= 0x0F && c[1] <= 0x0F).then_some((c[0] << 4) | c[1]))
+        .collect()
 }
 
 #[cfg(test)]

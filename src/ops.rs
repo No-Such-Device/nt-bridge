@@ -151,6 +151,9 @@ pub async fn memory(session: &Session, guid: &str, specs: &[i32]) -> Result<Valu
     if guid.len() != 4 || !guid.bytes().all(|b| (0x20..0x7F).contains(&b)) {
         return Err(invalid("a GUID is four characters"));
     }
+    if specs.iter().any(|v| i16::try_from(*v).is_err()) {
+        return Err(invalid("specification values are -32768–32767"));
+    }
     if specs.len() > 3 {
         return Err(invalid("the NT takes at most three specifications here"));
     }
@@ -168,7 +171,9 @@ pub async fn memory(session: &Session, guid: &str, specs: &[i32]) -> Result<Valu
 // ---------------------------------------------------------------------------
 // SD card
 
-/// A path the NT can take: absolute, printable ASCII, no `..`.
+/// A path the NT can take: absolute, printable ASCII, no backslash (the
+/// card takes it as a separator), no empty, `.` or `..` parts, and no
+/// trailing `/` but on the root itself.
 pub fn check_path(path: &str) -> Result<(), ToolError> {
     if !path.starts_with('/') {
         return Err(invalid("SD paths start with /"));
@@ -178,15 +183,23 @@ pub fn check_path(path: &str) -> Result<(), ToolError> {
             "SD paths are printable ASCII, up to 1000 characters",
         ));
     }
-    if path.split('/').any(|c| c == "..") {
-        return Err(invalid("SD paths may not contain .."));
+    if path.contains('\\') {
+        return Err(invalid("SD paths use / only"));
+    }
+    if path != "/"
+        && path[1..]
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..")
+    {
+        return Err(invalid(
+            "SD paths may not contain //, a trailing /, . or ..",
+        ));
     }
     Ok(())
 }
 
 /// The directory and name of a file path.
 fn split(path: &str) -> Result<(&str, &str), ToolError> {
-    let path = path.trim_end_matches('/');
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
     if name.is_empty() {
         return Err(invalid("give a file path, not a directory"));
@@ -206,20 +219,21 @@ pub async fn list(session: &Session, path: &str) -> Result<Vec<Entry>, ToolError
 }
 
 /// The entry for a file, from its directory's listing; None if there is
-/// no such file. An error if the directory does not exist.
+/// no such file. An error if the directory does not exist. Names compare
+/// as the card does, ignoring case.
 pub async fn stat(session: &Session, path: &str) -> Result<Option<Entry>, ToolError> {
+    check_path(path)?;
     let (dir, name) = split(path)?;
     let entries = list(session, dir).await.map_err(|e| {
-        if e.code == code::NT_ERROR {
-            ToolError::new(
-                code::NOT_FOUND,
-                format!("no directory {dir} ({})", e.message),
-            )
+        if e.message.contains("Unable to open directory") {
+            ToolError::new(code::NOT_FOUND, format!("no directory {dir}"))
         } else {
             e
         }
     })?;
-    Ok(entries.into_iter().find(|e| e.name == name))
+    Ok(entries
+        .into_iter()
+        .find(|e| e.name.eq_ignore_ascii_case(name)))
 }
 
 fn too_large(what: &str, size: usize, max: usize) -> ToolError {
@@ -238,7 +252,7 @@ pub async fn read(session: &Session, path: &str, max: usize) -> Result<Vec<u8>, 
     if entry.directory {
         return Err(invalid(format!("{path} is a directory; use list_sd")));
     }
-    if entry.size as usize > max {
+    if entry.size > max as u64 {
         return Err(too_large(path, entry.size as usize, max));
     }
     let p = sd(session, sd::download(path)).await?;
@@ -257,13 +271,19 @@ pub async fn read(session: &Session, path: &str, max: usize) -> Result<Vec<u8>, 
     Ok(bytes)
 }
 
-/// Upload a whole file, a chunk at a time; the NT answers each chunk.
-async fn upload(session: &Session, path: &str, bytes: &[u8]) -> Result<(), ToolError> {
+/// Upload a whole file, a chunk at a time; the NT answers each chunk. On
+/// failure, the bytes the NT had taken.
+async fn upload(session: &Session, path: &str, bytes: &[u8]) -> Result<(), (usize, ToolError)> {
     if bytes.is_empty() {
-        sd(session, sd::upload(path, 0, &[])).await?;
+        sd(session, sd::upload(path, 0, &[]))
+            .await
+            .map_err(|e| (0, e))?;
     }
     for (i, chunk) in bytes.chunks(sd::CHUNK).enumerate() {
-        sd(session, sd::upload(path, i * sd::CHUNK, chunk)).await?;
+        let at = i * sd::CHUNK;
+        sd(session, sd::upload(path, at, chunk))
+            .await
+            .map_err(|e| (at, e))?;
     }
     Ok(())
 }
@@ -280,16 +300,30 @@ pub async fn write(
     if bytes.len() > max {
         return Err(too_large("the file", bytes.len(), max));
     }
-    match stat(session, path).await? {
+    let existed = match stat(session, path).await? {
         Some(e) if e.directory => return Err(invalid(format!("{path} is a directory"))),
         Some(_) if !overwrite => {
             return Err(invalid(format!(
                 "{path} exists; pass overwrite to replace it"
             )));
         }
-        _ => {}
+        found => found.is_some(),
+    };
+    if let Err((written, e)) = upload(session, path, bytes).await {
+        // The first chunk created (or emptied) the file: do not leave a new
+        // file half written; say so when an old one was cut short.
+        let removed = !existed && written > 0 && sd(session, sd::delete(path)).await.is_ok();
+        return Err(ToolError {
+            current: Some(json!({
+                "path": path,
+                "bytes_written": written,
+                "partial_file_left": written > 0 && !removed,
+                "replaced_file_damaged": existed,
+            })),
+            message: format!("{} (after {written} of {} bytes)", e.message, bytes.len()),
+            ..e
+        });
     }
-    upload(session, path, bytes).await?;
     let held = stat(session, path).await?.map(|e| e.size);
     if held != Some(bytes.len() as u64) {
         return Err(ToolError {

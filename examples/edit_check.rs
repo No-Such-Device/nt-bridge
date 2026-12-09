@@ -1,6 +1,7 @@
 //! WRITES TO THE NT. Runs every confirmed edit once on a scratch preset
 //! (it starts with a new preset; unsaved changes on the NT are lost), one
-//! edit at a time, and stops if the NT stops answering. Never saves.
+//! edit at a time, and stops if the NT stops answering. Never saves. Prints
+//! the performance page items after each slot add, move and remove.
 //!
 //! cargo run --release --example edit_check -- [preset path to load at the end]
 
@@ -376,8 +377,10 @@ async fn main() -> anyhow::Result<()> {
         },
     )
     .await;
+    perf(&h, "after add at 0 (the LFO moved to 1)");
     run.step("move slot 0 to 2", Edit::MoveAlgorithm { slot: 0, to: 2 })
         .await;
+    perf(&h, "after move 0 to 2 (the LFO moved to 0)");
     let attn = h
         .current()
         .unwrap()
@@ -397,6 +400,20 @@ async fn main() -> anyhow::Result<()> {
     }
     run.step("remove slot 2", Edit::RemoveAlgorithm { slot: 2 })
         .await;
+    perf(&h, "after remove 2");
+    // The slot the items point at goes: what becomes of them?
+    let lfo = h
+        .current()
+        .unwrap()
+        .preset
+        .slots
+        .iter()
+        .position(|s| s.guid == "lfo ");
+    if let Some(l) = lfo {
+        run.step("remove the LFO", Edit::RemoveAlgorithm { slot: l })
+            .await;
+        perf(&h, "after removing the LFO");
+    }
     run.step(
         "display overview",
         Edit::SetDisplayMode {
@@ -445,4 +462,17 @@ async fn main() -> anyhow::Result<()> {
         m.revision
     );
     Ok(())
+}
+
+/// The performance page items and the slots, as the model has them.
+fn perf(h: &ModelHandle, when: &str) {
+    let m = h.current().unwrap();
+    let slots: Vec<&str> = m.preset.slots.iter().map(|s| s.guid.as_str()).collect();
+    let items: Vec<String> = m
+        .preset
+        .perf_items
+        .iter()
+        .map(|p| format!("item {} -> slot {} param {}", p.index, p.slot, p.parameter))
+        .collect();
+    println!("     perf {when}: slots {slots:?}, {items:?}");
 }

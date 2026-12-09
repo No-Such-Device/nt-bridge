@@ -1339,6 +1339,17 @@ async fn names_buses_and_a_new_preset() {
     .await
     .unwrap();
     assert_eq!(r["saved"], false);
+    // The NT keeps the first 20 characters; a longer name is refused.
+    let e = edit(
+        &h,
+        None,
+        Edit::RenamePreset {
+            name: "x".repeat(21),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "invalid_argument");
     edit(
         &h,
         None,

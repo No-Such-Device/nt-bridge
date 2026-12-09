@@ -19,7 +19,7 @@ use tokio::time::{Instant, sleep};
 /// The NT shortens these; a longer name is refused rather than cut.
 const SLOT_NAME_MAX: usize = 23;
 const BUS_NAME_MAX: usize = 11;
-const PRESET_NAME_MAX: usize = 63;
+const PRESET_NAME_MAX: usize = 20;
 const LABEL_MAX: usize = 14;
 
 const INDISTINGUISHABLE: &str = "the slots it moved among hold the same algorithm, name and \

@@ -941,7 +941,9 @@ impl NtMcp {
             .await
     }
 
-    #[tool(description = "Rename the current preset. Does not save it.")]
+    #[tool(
+        description = "Rename the current preset (up to 20 printable ASCII characters). Does not save it."
+    )]
     pub async fn rename_preset(
         &self,
         Parameters(a): Parameters<NameArgs>,

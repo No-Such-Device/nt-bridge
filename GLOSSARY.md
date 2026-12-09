@@ -13,8 +13,8 @@ The program, running on a **Bridge host**, that holds the connection to one or m
 _Avoid_: connector, server, proxy, daemon
 
 **Bridge host**:
-The machine physically connected to the **NT** that runs the **Bridge**, typically a small single-board computer in or near the rack.
-_Avoid_: box, Pi (unless the hardware is meant)
+The computer physically connected to the **NT** that runs the **Bridge**: a desktop machine or a small single-board computer in or near the rack.
+_Avoid_: box, Pi, server
 
 **Remote client**:
 Anything that reaches the **NT** through the **Bridge** rather than over its own USB cable: an LLM agent, or nt_helper running elsewhere.

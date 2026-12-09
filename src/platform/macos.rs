@@ -1,0 +1,104 @@
+//! macOS: NT identity from CoreMIDI. The probe found the USB serial number in
+//! the device property `SerialNumber` (e.g. `11112-0077`).
+
+use super::UsbNt;
+use core_foundation_sys::base::{CFRelease, CFTypeRef};
+use core_foundation_sys::string::{
+    CFStringCreateWithCString, CFStringGetCString, CFStringRef, kCFStringEncodingUTF8,
+};
+use coremidi_sys::*;
+use std::ffi::CString;
+
+/// Endpoint names that mark a disting NT.
+const NT_PORT: &str = "disting NT";
+
+fn cf_to_string(s: CFStringRef) -> String {
+    let mut buf = vec![0 as std::ffi::c_char; 1024];
+    // SAFETY: `s` is a valid CFString and `buf` is writable for its length.
+    unsafe { CFStringGetCString(s, buf.as_mut_ptr(), buf.len() as _, kCFStringEncodingUTF8) };
+    // SAFETY: CFStringGetCString wrote a NUL-terminated string (or left zeros).
+    unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn string_prop(o: MIDIObjectRef, key: CFStringRef) -> Option<String> {
+    let mut s: CFStringRef = std::ptr::null();
+    // SAFETY: `o` is a CoreMIDI object ref; `s` receives a +1 CFString or stays null.
+    let status = unsafe { MIDIObjectGetStringProperty(o, key, &mut s) };
+    if status != 0 || s.is_null() {
+        return None;
+    }
+    let r = cf_to_string(s);
+    // SAFETY: we own the +1 reference returned above.
+    unsafe { CFRelease(s as CFTypeRef) };
+    Some(r)
+}
+
+fn named_prop(o: MIDIObjectRef, name: &str) -> Option<String> {
+    let c = CString::new(name).ok()?;
+    // SAFETY: `c` is a valid NUL-terminated UTF-8 string.
+    let key =
+        unsafe { CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), kCFStringEncodingUTF8) };
+    if key.is_null() {
+        return None;
+    }
+    let r = string_prop(o, key);
+    // SAFETY: we created `key`.
+    unsafe { CFRelease(key as CFTypeRef) };
+    r
+}
+
+fn unique_id(o: MIDIObjectRef) -> Option<u32> {
+    let mut v = 0i32;
+    // SAFETY: `o` is a CoreMIDI object ref and `v` is writable.
+    (unsafe { MIDIObjectGetIntegerProperty(o, kMIDIPropertyUniqueID, &mut v) } == 0)
+        .then_some(v as u32)
+}
+
+/// Every NT source endpoint, paired with the destination on the same entity.
+pub fn list() -> Vec<UsbNt> {
+    let mut nts = Vec::new();
+    // SAFETY: plain CoreMIDI enumeration calls on refs CoreMIDI returned.
+    unsafe {
+        for i in 0..MIDIGetNumberOfSources() {
+            let src = MIDIGetSource(i);
+            let Some(name) = string_prop(src, kMIDIPropertyName) else {
+                continue;
+            };
+            if !name.starts_with(NT_PORT) {
+                continue;
+            }
+            let mut entity: MIDIEntityRef = 0;
+            if MIDIEndpointGetEntity(src, &mut entity) != 0 || entity == 0 {
+                continue;
+            }
+            let mut device: MIDIDeviceRef = 0;
+            MIDIEntityGetDevice(entity, &mut device);
+            let Some(dst) = (0..MIDIEntityGetNumberOfDestinations(entity))
+                .map(|j| MIDIEntityGetDestination(entity, j))
+                .next()
+            else {
+                continue;
+            };
+            let (Some(src_id), Some(dst_id)) = (unique_id(src), unique_id(dst)) else {
+                continue;
+            };
+            let serial = if device != 0 {
+                named_prop(device, "SerialNumber").filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            };
+            let device_unique_id =
+                if device != 0 { unique_id(device) } else { None }.unwrap_or(src_id);
+            nts.push(UsbNt {
+                port_name: name,
+                serial,
+                device_unique_id,
+                input_id: src_id.to_string(),
+                output_id: dst_id.to_string(),
+            });
+        }
+    }
+    nts
+}

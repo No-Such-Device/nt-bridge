@@ -1,0 +1,962 @@
+//! Layer 2: the NT session (spec §4). The only thing that talks to one NT:
+//! one queue, one request awaiting a reply at a time, reply matching by the
+//! reply table, timeouts, settling, write pacing, and silence handling.
+
+use crate::codec::{self, Discard, Expect, Framer, MidiMessage, ReplyClass};
+use std::collections::VecDeque;
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::time::{Instant, sleep_until, timeout_at};
+use tracing::{debug, info, warn};
+
+/// Where the session writes bytes: a USB MIDI output, or a fake in tests.
+pub trait MidiOut: Send + 'static {
+    fn send(&mut self, bytes: &[u8]) -> Result<(), String>;
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionConfig {
+    pub reply_timeout: Duration,
+    /// For the first request after a structural write.
+    pub structural_timeout: Duration,
+    /// Quiet time that ends settling after a timeout.
+    pub settle_quiet: Duration,
+    /// Minimum time between writes.
+    pub write_gap: Duration,
+    pub ping_interval: Duration,
+    /// Failed pings before the session rescans SysEx IDs.
+    pub pings_before_rescan: u32,
+    /// How long a discovery probe waits at one SysEx ID.
+    pub probe_timeout: Duration,
+    /// SD download: no bytes for this long is a timeout.
+    pub download_idle: Duration,
+    pub download_total: Duration,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        SessionConfig {
+            reply_timeout: Duration::from_secs(1),
+            structural_timeout: Duration::from_secs(5),
+            settle_quiet: Duration::from_millis(100),
+            write_gap: Duration::from_millis(2),
+            ping_interval: Duration::from_secs(2),
+            pings_before_rescan: 3,
+            probe_timeout: Duration::from_millis(20),
+            download_idle: Duration::from_secs(10),
+            download_total: Duration::from_secs(30 * 60),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Priority {
+    /// Work for a Remote client; goes first.
+    Client,
+    /// The Bridge's own re-reads.
+    Background,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Kind {
+    Normal {
+        cmd: u8,
+        payload: Vec<u8>,
+    },
+    /// `0x22` at a given SysEx ID, short timeout, no retry, no health effect.
+    Probe {
+        id: u8,
+    },
+    SetId(u8),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    kind: Kind,
+}
+
+impl Request {
+    pub fn new(cmd: u8, payload: &[u8]) -> Request {
+        Request {
+            kind: Kind::Normal {
+                cmd,
+                payload: payload.to_vec(),
+            },
+        }
+    }
+
+    /// Ask whether an NT answers at SysEx ID `id` (spec §4.1).
+    pub fn probe(id: u8) -> Request {
+        Request {
+            kind: Kind::Probe { id },
+        }
+    }
+
+    fn set_id(id: u8) -> Request {
+        Request {
+            kind: Kind::SetId(id),
+        }
+    }
+}
+
+/// The NT's reply: zero or more complete SysEx messages.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reply {
+    pub messages: Vec<Vec<u8>>,
+}
+
+impl Reply {
+    /// Payload (after the command byte) of the first message.
+    pub fn payload(&self) -> Option<&[u8]> {
+        self.messages
+            .first()
+            .and_then(|m| codec::parse(m))
+            .map(|p| p.payload)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SessionError {
+    #[error("no reply from the NT")]
+    Timeout,
+    #[error("NT not responding")]
+    Unresponsive,
+    #[error("NT port closed")]
+    Closed,
+    #[error("refused: {0}")]
+    Refused(&'static str),
+    #[error("NT error: {0}")]
+    Nt(String),
+    #[error("MIDI send failed: {0}")]
+    Send(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Health {
+    Responsive,
+    Unresponsive,
+    Closed,
+}
+
+type Done = oneshot::Sender<Result<Reply, SessionError>>;
+
+struct Job {
+    req: Request,
+    prio: Priority,
+    done: Done,
+}
+
+/// A handle to one NT's session. Cheap to clone.
+#[derive(Clone)]
+pub struct Session {
+    jobs: mpsc::UnboundedSender<Job>,
+    health: watch::Receiver<Health>,
+    id: watch::Receiver<u8>,
+    other: broadcast::Sender<MidiMessage>,
+}
+
+impl Session {
+    /// Start a session. `input` carries raw bytes from the NT, in any chunks.
+    pub fn spawn(
+        out: Box<dyn MidiOut>,
+        input: mpsc::UnboundedReceiver<Vec<u8>>,
+        sysex_id: u8,
+        cfg: SessionConfig,
+    ) -> Session {
+        let (jobs, jobs_rx) = mpsc::unbounded_channel();
+        let (health_tx, health) = watch::channel(Health::Responsive);
+        let (id_tx, id) = watch::channel(sysex_id);
+        let (other, _) = broadcast::channel(1024);
+        let task = Task {
+            out,
+            input,
+            input_closed: false,
+            framer: Framer::default(),
+            pending: VecDeque::new(),
+            last_rx: Instant::now(),
+            jobs_rx,
+            client: VecDeque::new(),
+            background: VecDeque::new(),
+            cfg,
+            id: sysex_id,
+            id_tx,
+            health_tx,
+            other: other.clone(),
+            last_write: None,
+            long_next: false,
+            last_ping: Instant::now(),
+            failed_pings: 0,
+        };
+        tokio::spawn(task.run());
+        Session {
+            jobs,
+            health,
+            id,
+            other,
+        }
+    }
+
+    pub async fn request(&self, req: Request, prio: Priority) -> Result<Reply, SessionError> {
+        let (done, rx) = oneshot::channel();
+        self.jobs
+            .send(Job { req, prio, done })
+            .map_err(|_| SessionError::Closed)?;
+        rx.await.unwrap_or(Err(SessionError::Closed))
+    }
+
+    /// Change the SysEx ID the session addresses (after discovery).
+    pub async fn set_sysex_id(&self, id: u8) -> Result<(), SessionError> {
+        self.request(Request::set_id(id), Priority::Client)
+            .await
+            .map(|_| ())
+    }
+
+    pub fn sysex_id(&self) -> u8 {
+        *self.id.borrow()
+    }
+
+    pub fn health(&self) -> Health {
+        *self.health.borrow()
+    }
+
+    pub fn watch_health(&self) -> watch::Receiver<Health> {
+        self.health.clone()
+    }
+
+    /// Messages from the NT that answered no request: CCs, notes, clock, and
+    /// Lua output that arrived late.
+    pub fn subscribe(&self) -> broadcast::Receiver<MidiMessage> {
+        self.other.subscribe()
+    }
+}
+
+enum Step {
+    Msg(MidiMessage),
+    Progress,
+    Timeout,
+    Closed,
+}
+
+enum Wait {
+    Fixed(Duration),
+    /// Deadline moves while bytes keep arriving, up to `total`.
+    Idle {
+        idle: Duration,
+        total: Duration,
+    },
+}
+
+struct Task {
+    out: Box<dyn MidiOut>,
+    input: mpsc::UnboundedReceiver<Vec<u8>>,
+    input_closed: bool,
+    framer: Framer,
+    pending: VecDeque<MidiMessage>,
+    last_rx: Instant,
+    jobs_rx: mpsc::UnboundedReceiver<Job>,
+    client: VecDeque<Job>,
+    background: VecDeque<Job>,
+    cfg: SessionConfig,
+    id: u8,
+    id_tx: watch::Sender<u8>,
+    health_tx: watch::Sender<Health>,
+    other: broadcast::Sender<MidiMessage>,
+    last_write: Option<Instant>,
+    long_next: bool,
+    last_ping: Instant,
+    failed_pings: u32,
+}
+
+impl Task {
+    async fn run(mut self) {
+        loop {
+            while let Ok(job) = self.jobs_rx.try_recv() {
+                self.enqueue(job);
+            }
+            if self.input_closed {
+                self.set_health(Health::Closed);
+                self.fail_queued(SessionError::Closed, true);
+                match self.jobs_rx.recv().await {
+                    Some(job) => {
+                        let _ = job.done.send(Err(SessionError::Closed));
+                        continue;
+                    }
+                    None => return,
+                }
+            }
+            if let Some(job) = self.next_job() {
+                self.run_job(job).await;
+                continue;
+            }
+            let unresponsive = self.health() == Health::Unresponsive;
+            let ping_at = self.last_ping + self.cfg.ping_interval;
+            tokio::select! {
+                job = self.jobs_rx.recv() => match job {
+                    Some(job) => self.enqueue(job),
+                    None => return,
+                },
+                bytes = self.input.recv() => match bytes {
+                    Some(bytes) => {
+                        self.frame(&bytes);
+                        while let Some(m) = self.pending.pop_front() {
+                            self.unsolicited(m);
+                        }
+                    }
+                    None => self.close_input(),
+                },
+                _ = sleep_until(ping_at), if unresponsive => self.ping().await,
+            }
+        }
+    }
+
+    fn health(&self) -> Health {
+        *self.health_tx.borrow()
+    }
+
+    fn set_health(&self, h: Health) {
+        self.health_tx.send_if_modified(|cur| {
+            if *cur == h {
+                return false;
+            }
+            info!(from = ?*cur, to = ?h, sysex_id = self.id, "NT health changed");
+            *cur = h;
+            true
+        });
+    }
+
+    fn enqueue(&mut self, job: Job) {
+        let is_normal = matches!(job.req.kind, Kind::Normal { .. });
+        if is_normal && self.health() == Health::Unresponsive {
+            let _ = job.done.send(Err(SessionError::Unresponsive));
+            return;
+        }
+        match job.prio {
+            Priority::Client => self.client.push_back(job),
+            Priority::Background => self.background.push_back(job),
+        }
+    }
+
+    fn next_job(&mut self) -> Option<Job> {
+        self.client
+            .pop_front()
+            .or_else(|| self.background.pop_front())
+    }
+
+    /// Fail queued jobs; with `all`, probes and ID changes too.
+    fn fail_queued(&mut self, err: SessionError, all: bool) {
+        while let Ok(job) = self.jobs_rx.try_recv() {
+            self.client.push_back(job);
+        }
+        for q in [&mut self.client, &mut self.background] {
+            let mut keep = VecDeque::new();
+            for job in q.drain(..) {
+                if all || matches!(job.req.kind, Kind::Normal { .. }) {
+                    let _ = job.done.send(Err(err.clone()));
+                } else {
+                    keep.push_back(job);
+                }
+            }
+            *q = keep;
+        }
+    }
+
+    fn close_input(&mut self) {
+        self.input_closed = true;
+        if let Some(d) = self.framer.reset() {
+            warn!(?d, "partial SysEx discarded: port closed");
+        }
+    }
+
+    fn frame(&mut self, bytes: &[u8]) {
+        self.last_rx = Instant::now();
+        let mut out = Vec::new();
+        let mut discards = Vec::new();
+        self.framer.push(bytes, &mut out, &mut discards);
+        for d in discards {
+            match d {
+                Discard::Aborted { len } => {
+                    warn!(len, "partial SysEx discarded: status byte arrived first")
+                }
+                Discard::Oversize { len } => warn!(len, "SysEx over the size limit discarded"),
+            }
+        }
+        self.pending.extend(out);
+    }
+
+    /// A message that answers no request.
+    fn unsolicited(&self, m: MidiMessage) {
+        if let MidiMessage::Sysex(bytes) = &m
+            && let Some(p) = codec::parse(bytes)
+            && p.cmd != 0x09
+        {
+            debug!(cmd = p.cmd, len = bytes.len(), "stray NT reply dropped");
+            return;
+        }
+        let _ = self.other.send(m);
+    }
+
+    async fn step(&mut self, deadline: Instant) -> Step {
+        if let Some(m) = self.pending.pop_front() {
+            return Step::Msg(m);
+        }
+        if self.input_closed {
+            return Step::Closed;
+        }
+        match timeout_at(deadline, self.input.recv()).await {
+            Err(_) => Step::Timeout,
+            Ok(None) => {
+                self.close_input();
+                Step::Closed
+            }
+            Ok(Some(bytes)) => {
+                self.frame(&bytes);
+                Step::Progress
+            }
+        }
+    }
+
+    /// Wait for a reply from SysEx ID `id` matching `expect`.
+    async fn await_match(&mut self, id: u8, expect: &Expect, wait: Wait) -> Option<Vec<u8>> {
+        let start = Instant::now();
+        loop {
+            let deadline = match wait {
+                Wait::Fixed(d) => start + d,
+                Wait::Idle { idle, total } => (self.last_rx.max(start) + idle).min(start + total),
+            };
+            match self.step(deadline).await {
+                Step::Msg(MidiMessage::Sysex(bytes)) => {
+                    if codec::parse(&bytes).is_some_and(|p| p.id == id && expect.matches(&p)) {
+                        return Some(bytes);
+                    }
+                    self.unsolicited(MidiMessage::Sysex(bytes));
+                }
+                Step::Msg(m) => self.unsolicited(m),
+                Step::Progress => {}
+                Step::Timeout | Step::Closed => return None,
+            }
+        }
+    }
+
+    /// After a timeout: wait for quiet, discarding late replies (spec §4.3).
+    async fn settle(&mut self) {
+        loop {
+            match self.step(Instant::now() + self.cfg.settle_quiet).await {
+                Step::Msg(MidiMessage::Sysex(bytes)) if codec::parse(&bytes).is_some() => {
+                    debug!(len = bytes.len(), "late reply discarded while settling");
+                }
+                Step::Msg(m) => self.unsolicited(m),
+                Step::Progress => {}
+                Step::Timeout | Step::Closed => return,
+            }
+        }
+    }
+
+    async fn send(
+        &mut self,
+        id: u8,
+        cmd: u8,
+        payload: &[u8],
+        is_write: bool,
+    ) -> Result<(), SessionError> {
+        if is_write && let Some(t) = self.last_write {
+            sleep_until(t + self.cfg.write_gap).await;
+        }
+        let m = codec::build(id, cmd, payload);
+        self.out.send(&m).map_err(SessionError::Send)?;
+        if is_write {
+            self.last_write = Some(Instant::now());
+        }
+        Ok(())
+    }
+
+    async fn run_job(&mut self, job: Job) {
+        let result = match job.req.kind {
+            Kind::SetId(id) => {
+                self.id = id;
+                self.id_tx.send_replace(id);
+                Ok(Reply::default())
+            }
+            Kind::Probe { id } => self.probe(id).await.ok_or(SessionError::Timeout),
+            Kind::Normal { cmd, payload } => self.run_normal(cmd, &payload).await,
+        };
+        let _ = job.done.send(result);
+    }
+
+    async fn probe(&mut self, id: u8) -> Option<Reply> {
+        self.send(id, 0x22, &[], false).await.ok()?;
+        let m = self
+            .await_match(
+                id,
+                &Expect::new(0x32, &[]),
+                Wait::Fixed(self.cfg.probe_timeout),
+            )
+            .await?;
+        Some(Reply { messages: vec![m] })
+    }
+
+    async fn run_normal(&mut self, cmd: u8, payload: &[u8]) -> Result<Reply, SessionError> {
+        if codec::is_forbidden(cmd, payload) {
+            return Err(SessionError::Refused("reboot to bootloader"));
+        }
+        let id = self.id;
+        let class = codec::reply_class(cmd, payload);
+        let timeout = if std::mem::take(&mut self.long_next) {
+            self.cfg.structural_timeout
+        } else {
+            self.cfg.reply_timeout
+        };
+        let read = codec::is_idempotent_read(cmd, payload);
+        let attempts = if read { 2 } else { 1 };
+        for attempt in 1..=attempts {
+            self.send(id, cmd, payload, class == ReplyClass::None)
+                .await?;
+            if codec::is_structural_write(cmd) {
+                self.long_next = true;
+            }
+            let got = match &class {
+                ReplyClass::None => return Ok(Reply::default()),
+                ReplyClass::Single(expect) => {
+                    let wait = if cmd == 0x7A && payload.first() == Some(&0x02) {
+                        Wait::Idle {
+                            idle: self.cfg.download_idle,
+                            total: self.cfg.download_total,
+                        }
+                    } else {
+                        Wait::Fixed(timeout)
+                    };
+                    self.await_match(id, expect, wait)
+                        .await
+                        .map(|m| Reply { messages: vec![m] })
+                }
+                ReplyClass::Maybe { expect, window } => {
+                    let m = self.await_match(id, expect, Wait::Fixed(*window)).await;
+                    return Ok(Reply {
+                        messages: m.into_iter().collect(),
+                    });
+                }
+                ReplyClass::Optional {
+                    cmd: out_cmd,
+                    window,
+                } => {
+                    return Ok(self.collect(id, *out_cmd, *window).await);
+                }
+                ReplyClass::Unknown { window } => {
+                    let m = self
+                        .await_match(id, &Expect::new(cmd, &[]), Wait::Fixed(*window))
+                        .await;
+                    return Ok(Reply {
+                        messages: m.into_iter().collect(),
+                    });
+                }
+            };
+            if let Some(reply) = got {
+                return sd_error(cmd, reply);
+            }
+            if self.input_closed {
+                return Err(SessionError::Closed);
+            }
+            warn!(cmd, attempt, "no reply from NT");
+            self.settle().await;
+        }
+        if read {
+            self.mark_unresponsive();
+            Err(SessionError::Unresponsive)
+        } else {
+            Err(SessionError::Timeout)
+        }
+    }
+
+    async fn collect(&mut self, id: u8, cmd: u8, window: Duration) -> Reply {
+        let deadline = Instant::now() + window;
+        let mut messages = Vec::new();
+        loop {
+            match self.step(deadline).await {
+                Step::Msg(MidiMessage::Sysex(bytes)) => {
+                    if codec::parse(&bytes).is_some_and(|p| p.id == id && p.cmd == cmd) {
+                        messages.push(bytes);
+                    } else {
+                        self.unsolicited(MidiMessage::Sysex(bytes));
+                    }
+                }
+                Step::Msg(m) => self.unsolicited(m),
+                Step::Progress => {}
+                Step::Timeout | Step::Closed => return Reply { messages },
+            }
+        }
+    }
+
+    fn mark_unresponsive(&mut self) {
+        self.set_health(Health::Unresponsive);
+        self.fail_queued(SessionError::Unresponsive, false);
+        self.last_ping = Instant::now();
+        self.failed_pings = 0;
+    }
+
+    /// While unresponsive: ping, and rescan SysEx IDs after repeated failures.
+    async fn ping(&mut self) {
+        self.last_ping = Instant::now();
+        let id = self.id;
+        let ok = self.send(id, 0x22, &[], false).await.is_ok()
+            && self
+                .await_match(
+                    id,
+                    &Expect::new(0x32, &[]),
+                    Wait::Fixed(self.cfg.reply_timeout),
+                )
+                .await
+                .is_some();
+        if ok {
+            self.recovered(id);
+            return;
+        }
+        self.failed_pings += 1;
+        if self.failed_pings < self.cfg.pings_before_rescan {
+            return;
+        }
+        self.failed_pings = 0;
+        for candidate in crate::discovery::scan_order(Some(id)) {
+            if candidate != id && self.probe(candidate).await.is_some() {
+                info!(
+                    old = id,
+                    new = candidate,
+                    "NT answers at a different SysEx ID"
+                );
+                self.recovered(candidate);
+                return;
+            }
+        }
+        self.last_ping = Instant::now();
+    }
+
+    fn recovered(&mut self, id: u8) {
+        if id != self.id {
+            self.id = id;
+            self.id_tx.send_replace(id);
+        }
+        self.failed_pings = 0;
+        self.set_health(Health::Responsive);
+    }
+}
+
+/// `7A 01 <message>` completes an SD request as an error.
+fn sd_error(cmd: u8, reply: Reply) -> Result<Reply, SessionError> {
+    if cmd == 0x7A
+        && let Some(p) = reply.payload()
+        && p.first() == Some(&0x01)
+    {
+        return Err(SessionError::Nt(codec::cstr(&p[1..]).0));
+    }
+    Ok(reply)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    type Log = Arc<Mutex<Vec<(Instant, Vec<u8>)>>>;
+
+    /// A fake NT: answers requests with `respond`, recording what it got.
+    pub(crate) struct FakeNt {
+        pub log: Log,
+    }
+
+    struct FakeOut(mpsc::UnboundedSender<Vec<u8>>);
+
+    impl MidiOut for FakeOut {
+        fn send(&mut self, bytes: &[u8]) -> Result<(), String> {
+            self.0.send(bytes.to_vec()).map_err(|e| e.to_string())
+        }
+    }
+
+    /// `respond(id, cmd, payload, n)` returns `(delay, bytes)` replies, where
+    /// `n` counts earlier requests with the same command.
+    pub(crate) fn fake<F>(nt_id: u8, cfg: SessionConfig, respond: F) -> (Session, FakeNt)
+    where
+        F: Fn(u8, u8, &[u8], usize) -> Vec<(Duration, Vec<u8>)> + Send + 'static,
+    {
+        let (to_nt, mut nt_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (from_nt, input) = mpsc::unbounded_channel::<Vec<u8>>();
+        let log: Log = Arc::default();
+        let log2 = log.clone();
+        tokio::spawn(async move {
+            while let Some(m) = nt_rx.recv().await {
+                let p = codec::parse(&m).expect("session sent a non-NT message");
+                let n = log2
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e.1[6] == p.cmd)
+                    .count();
+                log2.lock().unwrap().push((Instant::now(), m.clone()));
+                if p.id != nt_id {
+                    continue;
+                }
+                for (delay, bytes) in respond(p.id, p.cmd, p.payload, n) {
+                    let tx = from_nt.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(delay).await;
+                        let _ = tx.send(bytes);
+                    });
+                }
+            }
+        });
+        let session = Session::spawn(Box::new(FakeOut(to_nt)), input, 0, cfg);
+        (session, FakeNt { log })
+    }
+
+    pub(crate) fn now(id: u8, cmd: u8, payload: &[u8]) -> Vec<(Duration, Vec<u8>)> {
+        vec![(Duration::ZERO, codec::build(id, cmd, payload))]
+    }
+
+    impl FakeNt {
+        pub fn cmds(&self) -> Vec<u8> {
+            self.log.lock().unwrap().iter().map(|(_, m)| m[6]).collect()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reads_version() {
+        let (s, _) = fake(0, SessionConfig::default(), |id, cmd, _, _| match cmd {
+            0x22 => now(id, 0x32, b"v1.21.0beta\0Dec  5 2026\0"),
+            _ => vec![],
+        });
+        let r = s
+            .request(Request::new(0x22, &[]), Priority::Client)
+            .await
+            .unwrap();
+        assert_eq!(codec::version_reply(r.payload().unwrap()).0, "v1.21.0beta");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silence_retries_once_then_marks_unresponsive() {
+        let (s, nt) = fake(0, SessionConfig::default(), |_, _, _, _| vec![]);
+        let err = s
+            .request(Request::new(0x60, &[]), Priority::Client)
+            .await
+            .unwrap_err();
+        assert_eq!(err, SessionError::Unresponsive);
+        assert_eq!(nt.cmds(), vec![0x60, 0x60]);
+        assert_eq!(s.health(), Health::Unresponsive);
+        let err = s
+            .request(Request::new(0x41, &[]), Priority::Client)
+            .await
+            .unwrap_err();
+        assert_eq!(err, SessionError::Unresponsive);
+        assert_eq!(
+            nt.cmds(),
+            vec![0x60, 0x60],
+            "edits and reads are refused while unresponsive"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovers_when_ping_answers() {
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let a = alive.clone();
+        let (s, _) = fake(0, SessionConfig::default(), move |id, cmd, _, _| {
+            if !a.load(std::sync::atomic::Ordering::SeqCst) {
+                return vec![];
+            }
+            match cmd {
+                0x22 => now(id, 0x32, b"v1.21.0\0x\0"),
+                0x60 => now(id, 0x60, &[13]),
+                _ => vec![],
+            }
+        });
+        assert!(
+            s.request(Request::new(0x60, &[]), Priority::Client)
+                .await
+                .is_err()
+        );
+        alive.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut h = s.watch_health();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            h.wait_for(|h| *h == Health::Responsive),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let r = s
+            .request(Request::new(0x60, &[]), Priority::Client)
+            .await
+            .unwrap();
+        assert_eq!(r.payload(), Some(&[13][..]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rescans_ids_when_nt_moves() {
+        let cfg = SessionConfig {
+            pings_before_rescan: 1,
+            ..SessionConfig::default()
+        };
+        let (s, _) = fake(9, cfg, |id, cmd, _, _| {
+            if cmd == 0x22 {
+                now(id, 0x32, b"v1.21.0\0x\0")
+            } else {
+                vec![]
+            }
+        });
+        assert!(
+            s.request(Request::new(0x60, &[]), Priority::Client)
+                .await
+                .is_err()
+        );
+        let mut h = s.watch_health();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            h.wait_for(|h| *h == Health::Responsive),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(s.sysex_id(), 9);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_reply_is_discarded_while_settling() {
+        let (s, nt) = fake(0, SessionConfig::default(), |id, cmd, _, n| {
+            match (cmd, n) {
+                (0x41, 0) => vec![(
+                    Duration::from_millis(1050),
+                    codec::build(id, 0x41, b"LATE\0"),
+                )],
+                (0x41, _) => now(id, 0x41, b"NOW\0"),
+                _ => vec![],
+            }
+        });
+        let r = s
+            .request(Request::new(0x41, &[]), Priority::Client)
+            .await
+            .unwrap();
+        assert_eq!(codec::cstr(r.payload().unwrap()).0, "NOW");
+        assert_eq!(nt.cmds(), vec![0x41, 0x41]);
+        assert_eq!(s.health(), Health::Responsive);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn client_work_goes_before_background() {
+        let (s, nt) = fake(0, SessionConfig::default(), |id, cmd, p, _| {
+            vec![(Duration::from_millis(50), codec::build(id, cmd, &p[..1]))]
+        });
+        let bg1 = s.request(Request::new(0x44, &[1]), Priority::Background);
+        let later = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let bg2 = s.request(Request::new(0x44, &[2]), Priority::Background);
+            let c3 = async {
+                tokio::task::yield_now().await;
+                s.request(Request::new(0x44, &[3]), Priority::Client).await
+            };
+            tokio::join!(bg2, c3)
+        };
+        let (a, (b, c)) = tokio::join!(bg1, later);
+        assert!(a.is_ok() && b.is_ok() && c.is_ok());
+        let slots: Vec<u8> = nt.log.lock().unwrap().iter().map(|(_, m)| m[7]).collect();
+        assert_eq!(slots, vec![1, 3, 2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn writes_are_paced() {
+        let (s, nt) = fake(0, SessionConfig::default(), |_, _, _, _| vec![]);
+        for v in 0..3 {
+            let mut p = vec![0];
+            p.extend(codec::encode16(2));
+            p.extend(codec::encode16(v));
+            s.request(Request::new(0x46, &p), Priority::Client)
+                .await
+                .unwrap();
+        }
+        let times: Vec<Instant> = nt.log.lock().unwrap().iter().map(|(t, _)| *t).collect();
+        for w in times.windows(2) {
+            assert!(w[1] - w[0] >= Duration::from_millis(2));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn structural_write_lengthens_next_timeout() {
+        let (s, nt) = fake(0, SessionConfig::default(), |id, cmd, _, _| match cmd {
+            0x60 => vec![(Duration::from_secs(3), codec::build(id, 0x60, &[14]))],
+            _ => vec![],
+        });
+        s.request(Request::new(0x32, b"attn"), Priority::Client)
+            .await
+            .unwrap();
+        let r = s
+            .request(Request::new(0x60, &[]), Priority::Client)
+            .await
+            .unwrap();
+        assert_eq!(r.payload(), Some(&[14][..]));
+        assert_eq!(nt.cmds(), vec![0x32, 0x60]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn maybe_reply_silence_is_not_a_failure() {
+        let (s, nt) = fake(0, SessionConfig::default(), |id, cmd, p, _| {
+            match (cmd, p[3]) {
+                (0x50, 7) => now(id, 0x50, &[0, 0, 0, 7, b'h', b'i', 0]),
+                _ => vec![],
+            }
+        });
+        let r = s
+            .request(Request::new(0x50, &[0, 0, 0, 1]), Priority::Client)
+            .await
+            .unwrap();
+        assert!(r.messages.is_empty());
+        let r = s
+            .request(Request::new(0x50, &[0, 0, 0, 7]), Priority::Client)
+            .await
+            .unwrap();
+        assert_eq!(r.messages.len(), 1);
+        assert_eq!(nt.cmds(), vec![0x50, 0x50], "no retry for a maybe-reply");
+        assert_eq!(s.health(), Health::Responsive);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sd_error_and_unknown_and_forbidden() {
+        let (s, nt) = fake(0, SessionConfig::default(), |id, cmd, _, _| match cmd {
+            0x7A => now(id, 0x7A, b"\x01Unable to open file\0"),
+            _ => vec![],
+        });
+        let err = s
+            .request(Request::new(0x7A, b"\x02/nope\0"), Priority::Client)
+            .await
+            .unwrap_err();
+        assert_eq!(err, SessionError::Nt("Unable to open file".into()));
+        let r = s
+            .request(Request::new(0x6F, &[]), Priority::Client)
+            .await
+            .unwrap();
+        assert!(r.messages.is_empty());
+        assert_eq!(s.health(), Health::Responsive);
+        let err = s
+            .request(Request::new(0x7F, &[0x7F]), Priority::Client)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SessionError::Refused(_)));
+        assert_eq!(
+            nt.cmds(),
+            vec![0x7A, 0x6F],
+            "bootloader reboot never reaches the NT"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn non_sysex_goes_to_subscribers() {
+        let (s, _) = fake(0, SessionConfig::default(), |id, cmd, _, _| match cmd {
+            0x60 => vec![
+                (Duration::ZERO, vec![0xBF, 0x76, 5]),
+                (Duration::from_millis(1), codec::build(id, 0x60, &[13])),
+            ],
+            _ => vec![],
+        });
+        let mut sub = s.subscribe();
+        s.request(Request::new(0x60, &[]), Priority::Client)
+            .await
+            .unwrap();
+        assert_eq!(
+            sub.recv().await.unwrap(),
+            MidiMessage::Short(vec![0xBF, 0x76, 5])
+        );
+    }
+}

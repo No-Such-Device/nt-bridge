@@ -6,6 +6,7 @@
 //! cargo run --release --example edit_check -- [preset path to load at the end]
 
 use nt_bridge::discovery;
+use nt_bridge::edit::setting::{SettingInput, SettingRef};
 use nt_bridge::edit::{
     DisplayMode, Edit, EditRequest, MappingFields, MappingKind, MidiType, StylePatch, ValueSpec,
 };
@@ -367,6 +368,25 @@ async fn main() -> anyhow::Result<()> {
         },
     )
     .await;
+
+    // A setting, and back; never saved.
+    for (what, text) in [
+        ("set Show Stopwatch on", "Yes"),
+        ("set Show Stopwatch off", "No"),
+    ] {
+        run.step(
+            what,
+            Edit::SetSetting {
+                setting: SettingRef {
+                    id: None,
+                    name: Some("Performance page > Show Stopwatch".into()),
+                },
+                value: SettingInput::Text(text.into()),
+                save: false,
+            },
+        )
+        .await;
+    }
 
     run.step(
         "add Clock at 0",

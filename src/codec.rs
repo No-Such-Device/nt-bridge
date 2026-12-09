@@ -315,8 +315,8 @@ const LUA_WINDOW: Duration = Duration::from_millis(300);
 
 /// The reply class of a request. `payload` is the request payload after the
 /// command byte. The read entries were checked on fw 1.21.0beta with
-/// `examples/reply_check.rs`; the "no reply" writes are from the protocol
-/// sources and still need a hardware check (spec §15, risk 3).
+/// `examples/reply_check.rs`, and the "no reply" writes drew none (spec §12,
+/// §15).
 pub fn reply_class(cmd: u8, payload: &[u8]) -> ReplyClass {
     use ReplyClass::*;
     let echo = |n: usize| Single(Expect::new(cmd, &payload[..n.min(payload.len())]));
@@ -355,6 +355,38 @@ pub fn reply_class(cmd: u8, payload: &[u8]) -> ReplyClass {
         _ => Unknown {
             window: UNKNOWN_WINDOW,
         },
+    }
+}
+
+/// How long nt_helper waits for replies that may not come: it treats these
+/// as optional, so the tunnel does too (nt_helper `disting_midi_manager.dart`
+/// at 024c4dc0).
+const TUNNEL_ENUM_STRINGS: Duration = Duration::from_millis(100);
+const TUNNEL_MAPPING: Duration = Duration::from_millis(100);
+const TUNNEL_PRESET_DATA: Duration = Duration::from_secs(1);
+const TUNNEL_ROUTING: Duration = Duration::from_millis(500);
+const TUNNEL_VALUE_STRING: Duration = Duration::from_millis(20);
+const TUNNEL_SD_REMOUNT: Duration = Duration::from_secs(10);
+
+/// The reply class of a tunnel client's request: `reply_class`, except for
+/// the replies nt_helper treats as optional. Those are waited for once, as
+/// long as nt_helper waits, with no retry and no ping: an NT that stays
+/// silent is not unresponsive, and the next request is not held up.
+pub fn tunnel_reply_class(cmd: u8, payload: &[u8]) -> ReplyClass {
+    let window = match (cmd, payload.first()) {
+        (0x49, _) => TUNNEL_ENUM_STRINGS,
+        (0x4B, _) => TUNNEL_MAPPING,
+        (0x59, _) => TUNNEL_PRESET_DATA,
+        (0x61, _) => TUNNEL_ROUTING,
+        (0x50, _) => TUNNEL_VALUE_STRING,
+        (0x7A, Some(&0x06)) => TUNNEL_SD_REMOUNT,
+        _ => return reply_class(cmd, payload),
+    };
+    match reply_class(cmd, payload) {
+        ReplyClass::Single(expect) | ReplyClass::Maybe { expect, .. } => {
+            ReplyClass::Maybe { expect, window }
+        }
+        other => other,
     }
 }
 

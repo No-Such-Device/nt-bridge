@@ -107,6 +107,46 @@ async fn a_reply_goes_to_the_client_that_asked_with_its_id() {
 }
 
 #[tokio::test]
+async fn an_sd_error_reaches_the_client_with_its_id() {
+    let (session, _nt) = fake(0, SessionConfig::default(), |id, cmd, _, _| match cmd {
+        0x7A => now(id, 0x7A, b"\x01Unable to open file\0"),
+        _ => vec![],
+    });
+    let url = serve(vec![entry(session, true)]).await;
+    let mut a = connect(&url).await;
+    for op in 1u8..=8 {
+        let t = std::time::Instant::now();
+        send(&mut a, &codec::build(3, 0x7A, &[op, b'/', b'x', 0])).await;
+        let r = next_binary(&mut a).await;
+        let p = codec::parse(&r).unwrap();
+        assert_eq!(
+            (p.id, p.cmd, p.payload),
+            (3, 0x7A, &b"\x01Unable to open file\0"[..]),
+            "op {op}"
+        );
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "op {op}: at once, not at a timeout"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_silent_optional_read_does_not_hold_up_the_next_request() {
+    let (session, _nt) = nt();
+    let url = serve(vec![entry(session, true)]).await;
+    let mut a = connect(&url).await;
+    // The fake NT never answers a mapping read: nt_helper waits 100 ms.
+    let t = std::time::Instant::now();
+    send(&mut a, &codec::build(1, 0x4B, &[0, 0, 0, 1])).await;
+    send(&mut a, &version_request(1)).await;
+    let r = next_binary(&mut a).await;
+    assert_eq!(r[6], 0x32, "only the version is answered");
+    let ms = t.elapsed().as_millis();
+    assert!((100..600).contains(&ms), "{ms} ms");
+}
+
+#[tokio::test]
 async fn pipelined_requests_get_replies_in_order() {
     let (session, _nt) = nt();
     let url = serve(vec![entry(session, true)]).await;

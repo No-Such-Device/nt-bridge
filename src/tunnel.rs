@@ -300,7 +300,7 @@ async fn run(
                         Frame::Nt { id, cmd, payload } => {
                             last_id.store(id, Ordering::SeqCst);
                             let scope = model.as_ref().and(tunnel_scope(cmd, payload));
-                            (Request::new(cmd, payload), Some(id), scope)
+                            (Request::tunnel(cmd, payload), Some(id), scope)
                         }
                         Frame::Other => (Request::raw(&b), None, None),
                         Frame::Invalid => {

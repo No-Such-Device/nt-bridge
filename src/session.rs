@@ -72,6 +72,8 @@ enum Kind {
     Normal {
         cmd: u8,
         payload: Vec<u8>,
+        /// From a tunnel client (spec §10): see `Request::tunnel`.
+        tunnel: bool,
     },
     /// `0x22` at a given SysEx ID: no retry, no health effect. Waits
     /// `timeout`, or the configured probe timeout.
@@ -96,6 +98,22 @@ impl Request {
             kind: Kind::Normal {
                 cmd,
                 payload: payload.to_vec(),
+                tunnel: false,
+            },
+        }
+    }
+
+    /// A tunnel client's request (spec §10). Its reply comes back as the NT
+    /// sent it: an SD-card error (`7A 01 <message>`) is a reply, not an
+    /// error. Replies that may not come are waited for as nt_helper waits
+    /// for them (`codec::tunnel_reply_class`), so silence does not hold the
+    /// queue longer than it would hold nt_helper on USB.
+    pub fn tunnel(cmd: u8, payload: &[u8]) -> Request {
+        Request {
+            kind: Kind::Normal {
+                cmd,
+                payload: payload.to_vec(),
+                tunnel: true,
             },
         }
     }
@@ -643,7 +661,11 @@ impl Task {
                     None => Err(SessionError::Timeout),
                 }
             }
-            Kind::Normal { cmd, payload } => self.run_normal(cmd, &payload).await,
+            Kind::Normal {
+                cmd,
+                payload,
+                tunnel,
+            } => self.run_normal(cmd, &payload, tunnel).await,
             Kind::Raw(bytes) => self.send_raw(&bytes).await.map(|_| Reply::default()),
         };
         let _ = job.done.send(result);
@@ -657,12 +679,21 @@ impl Task {
         Some(Reply { messages: vec![m] })
     }
 
-    async fn run_normal(&mut self, cmd: u8, payload: &[u8]) -> Result<Reply, SessionError> {
+    async fn run_normal(
+        &mut self,
+        cmd: u8,
+        payload: &[u8],
+        tunnel: bool,
+    ) -> Result<Reply, SessionError> {
         if codec::is_forbidden(cmd, payload) {
             return Err(SessionError::Refused("reboot to bootloader"));
         }
         let id = self.id;
-        let class = codec::reply_class(cmd, payload);
+        let class = if tunnel {
+            codec::tunnel_reply_class(cmd, payload)
+        } else {
+            codec::reply_class(cmd, payload)
+        };
         // Only a request that waits for its reply uses up the longer timeout.
         let waits = matches!(class, ReplyClass::Single(_));
         let timeout = if waits && std::mem::take(&mut self.long_next) {
@@ -722,7 +753,11 @@ impl Task {
                 }
             };
             if let Some(reply) = got {
-                return sd_error(cmd, reply);
+                return if tunnel {
+                    Ok(reply)
+                } else {
+                    sd_error(cmd, reply)
+                };
             }
             if self.input_closed {
                 return Err(SessionError::Closed);
@@ -1196,6 +1231,75 @@ pub(crate) mod tests {
         assert_eq!(r.messages.len(), 1);
         assert_eq!(nt.cmds(), vec![0x50, 0x50], "no retry for a maybe-reply");
         assert_eq!(s.health(), Health::Responsive);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tunnel_request_gets_the_nts_sd_error_as_its_reply() {
+        let (s, _) = fake(0, SessionConfig::default(), |id, cmd, _, _| match cmd {
+            0x7A => now(id, 0x7A, b"\x01Unable to open file\0"),
+            _ => vec![],
+        });
+        // All eight SD operations: list, download, delete, upload, rename,
+        // remount, make directory, rescan.
+        for op in 1u8..=8 {
+            let p = [op, b'/', b'x', 0];
+            let r = s
+                .request(Request::tunnel(0x7A, &p), Priority::Client)
+                .await
+                .unwrap_or_else(|e| panic!("op {op}: {e}"));
+            assert_eq!(
+                r.payload(),
+                Some(&b"\x01Unable to open file\0"[..]),
+                "op {op}"
+            );
+            // Named requests still see it as an error.
+            let e = s
+                .request(Request::new(0x7A, &p), Priority::Client)
+                .await
+                .unwrap_err();
+            assert_eq!(e, SessionError::Nt("Unable to open file".into()), "op {op}");
+        }
+        assert_eq!(s.health(), Health::Responsive);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_optional_tunnel_request_waits_as_nt_helper_and_holds_up_nothing() {
+        // The NT answers only its version; everything else is silent.
+        let (s, nt) = fake(0, SessionConfig::default(), |id, cmd, _, _| match cmd {
+            0x22 => now(id, 0x32, b"v1.21.0\0x\0"),
+            _ => vec![],
+        });
+        let cases: [(u8, &[u8], u64); 6] = [
+            (0x49, &[0, 0, 0, 1], 100),
+            (0x4B, &[0, 0, 0, 1], 100),
+            (0x59, &[1], 1000),
+            (0x61, &[0], 500),
+            (0x50, &[0, 0, 0, 1], 20),
+            (0x7A, &[0x06, 0x00, 0x7A], 10_000),
+        ];
+        for (cmd, p, ms) in cases {
+            let t = Instant::now();
+            let r = s
+                .request(Request::tunnel(cmd, p), Priority::Client)
+                .await
+                .unwrap_or_else(|e| panic!("{cmd:#x}: {e}"));
+            assert!(r.messages.is_empty(), "{cmd:#x}");
+            assert_eq!(t.elapsed(), Duration::from_millis(ms), "{cmd:#x}");
+            // The next request is answered straight away.
+            let t = Instant::now();
+            s.request(Request::new(0x22, &[]), Priority::Client)
+                .await
+                .unwrap();
+            assert!(t.elapsed() < Duration::from_millis(5), "after {cmd:#x}");
+        }
+        assert_eq!(s.health(), Health::Responsive);
+        // Each sent once: no retries, no pings.
+        assert_eq!(
+            nt.cmds(),
+            vec![
+                0x49, 0x22, 0x4B, 0x22, 0x59, 0x22, 0x61, 0x22, 0x50, 0x22, 0x7A, 0x22
+            ]
+        );
     }
 
     #[tokio::test(start_paused = true)]

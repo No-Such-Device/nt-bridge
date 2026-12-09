@@ -337,4 +337,10 @@ fn settings_show_group_options_range_and_flags() {
     assert_eq!(s[1]["flags"], json!(["restarts_audio"]));
     let ui = settings(&m, Some("ui"), Paging::new(None, None, 100));
     assert_eq!(ui["settings"].as_array().unwrap().len(), 1, "by group");
+    let path = settings(&m, Some("Settings > UI"), Paging::new(None, None, 100));
+    assert_eq!(
+        path["settings"].as_array().unwrap().len(),
+        1,
+        "by the path shown"
+    );
 }

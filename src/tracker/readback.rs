@@ -97,7 +97,9 @@ impl Tracker {
         if self.session.health() != Health::Responsive || self.model.is_none() {
             return;
         }
+        let settings = scopes.contains(&Scope::Settings);
         if let Err(e) = self.read_scopes(scopes).await {
+            self.settings_due |= settings;
             // Most often a slot went meanwhile; the structure check reads
             // the preset as it now is.
             warn!(error = %e, "read-back after a tunnel write failed");

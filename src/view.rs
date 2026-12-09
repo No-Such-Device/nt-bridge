@@ -496,7 +496,7 @@ pub fn settings(model: &NtModel, query: Option<&str>, paging: Paging) -> Value {
         .filter(|s| {
             want.as_deref().is_none_or(|w| {
                 s.info.name.to_lowercase().contains(w)
-                    || s.group.iter().any(|g| g.to_lowercase().contains(w))
+                    || s.group.join(" > ").to_lowercase().contains(w)
             })
         })
         .map(|s| {

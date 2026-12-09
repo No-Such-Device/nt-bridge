@@ -620,14 +620,19 @@ pub fn setting_value(p: &[u8], kind: u8) -> Option<(u16, SettingValue)> {
             display: cstr_strict(p.get(3..)?)?.0.trim_end().to_string(),
         },
         setting_type::BITS => {
-            // Ten little-endian 7-bit limbs.
+            // Ten little-endian 7-bit limbs; the last holds only bit 63.
             let limbs = p.get(3..13)?;
+            if limbs[9] > 1 {
+                return None;
+            }
             let bits = limbs
                 .iter()
                 .enumerate()
                 .fold(0u64, |acc, (i, &b)| acc | (((b & 0x7F) as u64) << (7 * i)));
+            // All 64 bits, in the text: a signed raw would turn bit 63
+            // negative.
             SettingValue {
-                raw: Some(bits as i64),
+                raw: None,
                 display: format!("{bits:#x}"),
             }
         }
@@ -728,10 +733,21 @@ mod tests {
         assert_eq!(
             setting_value(&hex("00001e7f010000000000000000"), bits.kind)
                 .unwrap()
-                .1
-                .raw,
-            Some(0xFF)
+                .1,
+            SettingValue {
+                raw: None,
+                display: "0xff".into()
+            }
         );
+        assert_eq!(
+            setting_value(&hex("00001e7f7f7f7f7f7f7f7f7f01"), bits.kind)
+                .unwrap()
+                .1
+                .display,
+            "0xffffffffffffffff",
+            "bit 63 kept"
+        );
+        assert!(setting_value(&hex("00001e00000000000000000002"), bits.kind).is_none());
 
         let path = setting_info(&hex(
             "00003800000000000000000005120400017f417564696f207265636f7264696e677320666f6c64657200",

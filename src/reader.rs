@@ -153,11 +153,16 @@ impl<'a> Reader<'a> {
     /// description (`0x64`) and value (`0x65`). Empty for a settings
     /// protocol other than version 1.
     pub async fn settings(&self) -> Result<Vec<Setting>, ReadError> {
-        let Some((count, groups)) = protocol::setting_groups(&self.ask(0x63, &[]).await?) else {
+        // Firmware without the settings protocol may not answer at all.
+        let tree = match self.ask(0x63, &[]).await {
+            Err(ReadError::Session(SessionError::NoReply)) => return Ok(vec![]),
+            r => r?,
+        };
+        let Some((count, groups)) = protocol::setting_groups(&tree) else {
             return Ok(vec![]);
         };
         let mut paths = HashMap::new();
-        setting_paths(&groups, 0, &mut vec![], &mut paths);
+        setting_paths(&groups, 0, &mut vec![], &mut vec![], &mut paths);
         let mut out = Vec::with_capacity(count as usize);
         for id in 0..count {
             let p = crate::codec::encode16(id as i32);
@@ -382,20 +387,22 @@ impl<'a> Reader<'a> {
     }
 }
 /// Each setting's menu path, the root left out; the first place a setting
-/// appears wins. `path` is the groups above `group`.
+/// appears wins. `path` is the groups above `group`; `seen` the groups
+/// visited, so a malformed tree cannot loop.
 fn setting_paths(
     groups: &[SettingGroup],
     group: u8,
     path: &mut Vec<String>,
+    seen: &mut Vec<u8>,
     out: &mut HashMap<u16, Vec<String>>,
 ) {
+    if seen.contains(&group) {
+        return;
+    }
+    seen.push(group);
     let Some(g) = groups.iter().find(|g| g.id == group) else {
         return;
     };
-    // A malformed tree must not loop.
-    if path.len() > groups.len() {
-        return;
-    }
     if group != 0 {
         path.push(g.name.clone());
     }
@@ -404,10 +411,41 @@ fn setting_paths(
             SettingChild::Setting(id) => {
                 out.entry(id).or_insert_with(|| path.clone());
             }
-            SettingChild::Group(sub) => setting_paths(groups, sub, path, out),
+            SettingChild::Group(sub) => setting_paths(groups, sub, path, seen, out),
         }
     }
     if group != 0 {
         path.pop();
+    }
+}
+
+#[cfg(test)]
+mod setting_path_tests {
+    use super::setting_paths;
+    use crate::protocol::{SettingChild, SettingGroup};
+    use std::collections::HashMap;
+
+    #[test]
+    fn a_looping_settings_tree_ends() {
+        let g = |id, name: &str, children| SettingGroup {
+            id,
+            name: name.into(),
+            children,
+        };
+        let groups = vec![
+            g(
+                0,
+                "Menu",
+                vec![SettingChild::Group(0), SettingChild::Group(1)],
+            ),
+            g(
+                1,
+                "UI",
+                vec![SettingChild::Setting(3), SettingChild::Group(0)],
+            ),
+        ];
+        let mut out = HashMap::new();
+        setting_paths(&groups, 0, &mut vec![], &mut vec![], &mut out);
+        assert_eq!(out[&3], vec!["UI".to_string()]);
     }
 }

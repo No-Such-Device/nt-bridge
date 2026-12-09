@@ -324,6 +324,15 @@ async fn hotplug(
             }
         }
         first = false;
+        // Gone and back already: the old ports are dead whatever the list
+        // says, even if it cannot be read now.
+        guards.retain(|identity, (input, _)| {
+            let bounced = bounced.contains(input);
+            if bounced {
+                info!(%identity, "NT went away");
+            }
+            !bounced
+        });
         let nts = match ports(cli, cfg) {
             Ok(listed) => presence.present(listed),
             Err(e) => {
@@ -333,9 +342,8 @@ async fn hotplug(
         };
         let present: HashMap<String, &UsbNt> = nts.iter().map(|n| (n.identity(), n)).collect();
         debug!(nts = ?present.keys().collect::<Vec<_>>(), "MIDI setup checked");
-        // Gone, or gone and back already: either way the old ports are dead.
-        guards.retain(|identity, (input, _)| {
-            let here = present.contains_key(identity) && !bounced.contains(input);
+        guards.retain(|identity, _| {
+            let here = present.contains_key(identity);
             if !here {
                 info!(%identity, "NT unplugged");
             }

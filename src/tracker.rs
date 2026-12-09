@@ -236,6 +236,10 @@ enum Swept {
 impl Tracker {
     async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
         let mut health = self.session.watch_health();
+        // New ports from here on, even during the first read, mean the NT
+        // went away and came back.
+        let mut ports = self.session.watch_ports();
+        ports.mark_unchanged();
         let mut other = self.session.subscribe();
         // Commands that arrive during the initial read wait for it.
         let mut waiting: Vec<Command> = Vec::new();
@@ -308,8 +312,6 @@ impl Tracker {
         structure.set_missed_tick_behavior(MissedTickBehavior::Delay);
         // The initial read just worked: anything else since is news.
         let mut last = Health::Responsive;
-        let mut ports = self.session.watch_ports();
-        ports.mark_unchanged();
         loop {
             tokio::select! {
                 // A waiting edit or refresh goes before the next sweep.

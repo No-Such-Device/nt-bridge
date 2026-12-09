@@ -182,6 +182,10 @@ fn every_tool_has_a_schema() {
         "set_setting",
         "set_display_mode",
         "remote_control",
+        "revert_settings",
+        "focus_parameter",
+        "wake",
+        "send_tuning",
     ] {
         assert!(
             names.iter().any(|n| n == want),

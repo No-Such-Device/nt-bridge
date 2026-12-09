@@ -104,7 +104,7 @@ The tools (every one takes an optional `nt` when several NTs are served):
 | Values and mappings | `set_parameter`, `set_mapping`, `rename_slot`, `set_visual_style` |
 | Slots | `add_algorithm`, `remove_algorithm`, `move_algorithm`, `respecify_algorithm` |
 | Presets and buses | `new_preset`, `load_preset`, `save_preset`, `rename_preset`, `rename_bus`, `reset_bus_name`, `set_display_mode` |
-| The module | `show_screen`, `show_cpu`, `check_memory`, `remote_control`, `set_setting` |
+| The module | `show_screen`, `show_cpu`, `check_memory`, `remote_control`, `focus_parameter`, `wake`, `set_setting`, `revert_settings`, `send_tuning` |
 | SD card | `list_sd`, `read_sd_file`, `write_sd_file`, `delete_sd_file`, `make_sd_directory`, `rename_sd`, `remount_sd`, `install_plugin` |
 
 Every edit is a **confirmed change**: the Bridge writes, reads the result back
@@ -145,3 +145,4 @@ a scratch preset; some write to it:
 | `silence_probe` | repeats the unpaced writes that once preceded the NT going silent |
 | `tunnel_replies` | SD errors and unanswered reads through a running `serve`'s tunnel |
 | `sd_ops_probe` | SD make directory, rename and remount, and the card after a remount (scratch directory only) |
+| `tunnel_send` | sends raw requests through a running `serve`'s tunnel and prints the replies, or polls one |

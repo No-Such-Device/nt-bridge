@@ -209,6 +209,12 @@ pub fn save() -> Msg {
     (0x67, vec![0])
 }
 
+/// `0x67` action 2: put every setting back as last saved (an unsaved
+/// SysEx ID included). The NT does not answer it.
+pub fn revert() -> Msg {
+    (0x67, vec![2])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

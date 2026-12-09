@@ -48,6 +48,10 @@ const FAT_STEP: Duration = Duration::from_secs(2);
 /// How long one SysEx ID probe waits for an answer: longer than discovery's
 /// scan, which expects most IDs to be empty.
 const PROBE: Duration = Duration::from_millis(200);
+/// How long the NT takes to put its settings back as saved: within 55 ms
+/// on hardware (four tries); until then it still answers at the old
+/// SysEx ID.
+const REVERT_SETTLE: Duration = Duration::from_millis(300);
 
 /// What shows that a structural write has taken effect. The NT answers reads
 /// before it has applied such a write (about 25 ms after "new preset" on fw
@@ -359,6 +363,40 @@ impl Tracker {
                 bytes,
                 overwrite,
             } => self.install_plugin(&filename, &bytes, overwrite).await?,
+            Edit::RevertSettings => self.revert_settings(&source).await?,
+            Edit::FocusParameter { slot, parameter } => {
+                let (n, name) = {
+                    let s = &self.model_ref()?.preset.slots[slot];
+                    let n = view::parameter(s, &parameter)?;
+                    (n, s.shape.parameters[n as usize].info.name.clone())
+                };
+                self.send(wire::focus(slot as u8, n)).await?;
+                json!({
+                    "slot": slot, "parameter": n, "name": name,
+                    "sent": true, "confirmed": false,
+                    "note": "the NT does not answer; in its parameters view it now shows this parameter (show_screen)",
+                })
+            }
+            Edit::Wake => {
+                self.send(wire::wake()).await?;
+                json!({
+                    "sent": true, "confirmed": false,
+                    "note": "the NT does not answer; show_screen shows whether its display is awake",
+                })
+            }
+            Edit::SendTuning { scl, kbm } => {
+                let mut sent = vec![];
+                for (cmd, text, what) in [(0x11, scl, "scl"), (0x12, kbm, "kbm")] {
+                    if let Some(t) = text {
+                        self.send(wire::tuning(cmd, &t)?).await?;
+                        sent.push(what);
+                    }
+                }
+                json!({
+                    "sent": sent, "confirmed": false,
+                    "note": "the NT does not answer, and its tuning cannot be read back; it is used where the NT's microtuning is set to From SysEx",
+                })
+            }
             Edit::RemoteControl { action } => {
                 for msg in wire::remote(action)? {
                     self.send(msg).await?;
@@ -1420,6 +1458,85 @@ impl Tracker {
             out["note"] = json!(notes.join("; "));
         }
         Ok(out)
+    }
+
+    /// `revert_settings`: every setting back as last saved. The NT does not
+    /// answer, and the Bridge cannot read the saved values, so what changed
+    /// is reported but nothing is confirmed. An unsaved SysEx ID is undone
+    /// too: the NT is then found at the ID it answers to.
+    async fn revert_settings(&mut self, source: &Source) -> Result<Value, ToolError> {
+        if self.model_ref()?.settings.is_empty() {
+            return Err(invalid("this NT does not offer its settings over MIDI"));
+        }
+        self.send(setting::revert()).await?;
+        sleep(REVERT_SETTLE).await;
+        let moved = self.find_sysex_id().await?;
+        if moved && let Some(m) = self.model.as_mut() {
+            m.info.sysex_id = self.session.sysex_id();
+            self.publish();
+        }
+        let changes = match self
+            .sweep_settings(source.clone(), Priority::Client, false)
+            .await
+            .map_err(read_err)?
+        {
+            Swept::Done(c) => c,
+            Swept::GaveWay => unreachable!("client re-reads never give way"),
+        };
+        let mut notes = vec![
+            "the NT does not answer a revert, and the saved values cannot be read; changes lists what it altered",
+        ];
+        if moved {
+            notes.push(
+                "the SysEx ID went back to its saved value; the Bridge now addresses the NT by it",
+            );
+        }
+        Ok(json!({
+            "reverted": true,
+            "confirmed": false,
+            "sysex_id": self.session.sysex_id(),
+            "changes": changes_json(&changes),
+            "note": notes.join("; "),
+        }))
+    }
+
+    /// Find the SysEx ID the NT answers to, for up to `SETTLE` (it may not
+    /// answer while it restarts its audio): its current one first, then
+    /// every other. Whether it moved.
+    async fn find_sysex_id(&self) -> Result<bool, ToolError> {
+        let old = self.session.sysex_id();
+        let deadline = Instant::now() + SETTLE;
+        loop {
+            if self.session.health() == Health::Closed {
+                return Err(ToolError::new(code::NT_ABSENT, "the NT is absent"));
+            }
+            if crate::discovery::probe(&self.session, old, Some(PROBE))
+                .await
+                .is_some()
+            {
+                return Ok(false);
+            }
+            for id in crate::discovery::scan_order(Some(old)) {
+                if id != old
+                    && crate::discovery::probe(&self.session, id, None)
+                        .await
+                        .is_some()
+                {
+                    self.session
+                        .set_sysex_id(id)
+                        .await
+                        .map_err(crate::ops::session_error)?;
+                    return Ok(true);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(ToolError::new(
+                    code::NT_UNRESPONSIVE,
+                    "the NT answers at no SysEx ID after the revert",
+                ));
+            }
+            sleep(PROGRAM_POLL).await;
+        }
     }
 
     /// Address the NT by SysEx ID `id` once it answers there (within

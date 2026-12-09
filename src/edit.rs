@@ -216,6 +216,21 @@ pub enum Edit {
         value: setting::SettingInput,
         save: bool,
     },
+    /// Put every setting back as last saved (`0x67` action 2).
+    RevertSettings,
+    /// Show a parameter on the NT's display (`0x4A`).
+    FocusParameter {
+        slot: usize,
+        parameter: ParamRef,
+    },
+    /// Wake the NT's display from its screensaver (`0x07`).
+    Wake,
+    /// Send Scala tuning files' text (`0x11` .scl, `0x12` .kbm), for the
+    /// NT's microtuning "From SysEx".
+    SendTuning {
+        scl: Option<String>,
+        kbm: Option<String>,
+    },
     /// Write a plug-in to `/programs/plug-ins/<filename>`, rescan, and read
     /// the library again.
     InstallPlugin {
@@ -231,6 +246,7 @@ impl Edit {
         match self {
             Edit::SetParameter { slot, .. }
             | Edit::SetMapping { slot, .. }
+            | Edit::FocusParameter { slot, .. }
             | Edit::RenameSlot { slot, .. }
             | Edit::SetVisualStyle { slot, .. }
             | Edit::RemoveAlgorithm { slot }
@@ -285,6 +301,10 @@ pub fn slot7(slot: usize) -> Result<u8, ToolError> {
         .ok_or_else(|| invalid(format!("slot {slot} is out of range")))
 }
 
+/// The largest Scala file `send_tuning` sends. Scala files are text of a
+/// few kilobytes; the NT's own limit for them is not known.
+pub const TUNING_MAX: usize = 64 * 1024;
+
 /// The SysEx commands (command byte, payload).
 pub mod wire {
     use super::*;
@@ -296,6 +316,36 @@ pub mod wire {
         p.extend(encode16(parameter as i32));
         p.extend(spec16(value)?);
         Ok((0x46, p))
+    }
+
+    pub fn focus(slot: u8, parameter: u16) -> Msg {
+        let mut p = vec![slot];
+        p.extend(encode16(parameter as i32));
+        (0x4A, p)
+    }
+
+    pub fn wake() -> Msg {
+        (0x07, vec![])
+    }
+
+    /// A Scala file's text for `0x11` (.scl) or `0x12` (.kbm): a 0, then
+    /// the text, as Expert Sleepers' Scala tool sends it. 7-bit text only.
+    pub fn tuning(cmd: u8, text: &str) -> Result<Msg, ToolError> {
+        if !text
+            .bytes()
+            .all(|b| (0x20..0x7F).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t'))
+        {
+            return Err(invalid("Scala files are sent as printable ASCII text"));
+        }
+        if text.len() > TUNING_MAX {
+            return Err(invalid(format!(
+                "a Scala file of {} bytes is over the {TUNING_MAX}-byte limit",
+                text.len()
+            )));
+        }
+        let mut p = vec![0];
+        p.extend(text.as_bytes());
+        Ok((cmd, p))
     }
 
     pub fn set_string(slot: u8, parameter: u16, text: &str) -> Msg {

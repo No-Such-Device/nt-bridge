@@ -55,7 +55,9 @@ pub fn scope(cmd: u8, payload: &[u8]) -> Option<Scope> {
         0x5A => Some(Scope::Buses),
         0x32..=0x35 | 0x37 | 0x38 | 0x3A => Some(Scope::Structure),
         0x66 | 0x67 => Some(Scope::Settings),
-        0x36 | 0x20 | 0x7F => None,
+        // Saves, and requests that change only what the NT shows (display
+        // mode, focus, wake), its clock or its tuning: nothing the model holds.
+        0x36 | 0x20 | 0x4A | 0x07 | 0x04 | 0x11 | 0x12 | 0x7F => None,
         _ => match codec::reply_class(cmd, payload) {
             ReplyClass::None | ReplyClass::Unknown { .. } | ReplyClass::Optional { .. } => {
                 Some(Scope::Unknown)

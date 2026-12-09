@@ -173,6 +173,28 @@ pub struct SetParameterArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct FocusArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    /// Slot position, from 0.
+    pub slot: usize,
+    #[serde(flatten)]
+    pub parameter: ParamRef,
+    /// Refuse if the slot no longer holds this algorithm.
+    pub expect: Option<Expect>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TuningArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    /// The text of a Scala scale (.scl) file.
+    pub scl: Option<String>,
+    /// The text of a Scala keyboard mapping (.kbm) file.
+    pub kbm: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ScreenArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -1126,6 +1148,70 @@ impl NtMcp {
         let edit = Edit::SetDisplayMode { mode: a.mode };
         self.edit(a.nt.as_deref(), request_name(Some(&ctx)), None, edit)
             .await
+    }
+
+    #[tool(
+        description = "Show a parameter on the NT's display: in its parameters view the NT moves to it (in the overview, to its slot). Give the slot and a parameter number or name. The NT does not answer; show_screen shows the result."
+    )]
+    pub async fn focus_parameter(
+        &self,
+        Parameters(a): Parameters<FocusArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let edit = Edit::FocusParameter {
+            slot: a.slot,
+            parameter: a.parameter,
+        };
+        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), a.expect, edit)
+            .await
+    }
+
+    #[tool(
+        description = "Wake the NT's display from its screensaver. The NT does not answer; show_screen shows whether it is awake."
+    )]
+    pub async fn wake(
+        &self,
+        Parameters(a): Parameters<NtArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), None, Edit::Wake)
+            .await
+    }
+
+    #[tool(
+        description = "Send the text of a Scala scale (`scl`) and/or keyboard mapping (`kbm`) file to the NT, as Expert Sleepers' Scala tool does. The NT uses it where its microtuning is set to \"From SysEx\". It does not answer, and the tuning cannot be read back. Printable ASCII, up to 64 KiB each."
+    )]
+    pub async fn send_tuning(
+        &self,
+        Parameters(a): Parameters<TuningArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        if a.scl.is_none() && a.kbm.is_none() {
+            return reply(Err(ToolError::new(code::INVALID, "give scl, kbm or both")));
+        }
+        let edit = Edit::SendTuning {
+            scl: a.scl,
+            kbm: a.kbm,
+        };
+        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), None, edit)
+            .await
+    }
+
+    #[tool(
+        description = "Put every one of the NT's settings back as last saved, undoing unsaved set_setting changes (a SysEx ID included: the Bridge then finds the NT at its saved ID). The NT does not answer and the saved values cannot be read, so it is not confirmed; `changes` lists what it altered."
+    )]
+    pub async fn revert_settings(
+        &self,
+        Parameters(a): Parameters<NtArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        self.edit(
+            a.nt.as_deref(),
+            request_name(Some(&ctx)),
+            None,
+            Edit::RevertSettings,
+        )
+        .await
     }
 
     #[tool(

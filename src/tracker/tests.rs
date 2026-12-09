@@ -80,6 +80,8 @@ struct Sim {
     sysex_id: u8,
     /// How many times the settings were saved (`0x67` action 0).
     settings_saved: usize,
+    /// The settings' values as last saved; None while none has changed.
+    saved_settings: Option<Vec<i32>>,
     /// Each SD file's date stamp, as a count of 2 s steps.
     stamps: BTreeMap<String, u32>,
 }
@@ -171,6 +173,9 @@ fn write(sim: &mut Sim, cmd: u8, p: &[u8]) {
         0x66 => {
             let id = codec::decode_i16(p).unwrap_or(0) as usize;
             let v = codec::decode_i16(&p[3..]).unwrap_or(0);
+            if sim.saved_settings.is_none() {
+                sim.saved_settings = Some(sim.settings.iter().map(|s| s.2).collect());
+            }
             if let Some(st) = sim.settings.get_mut(id) {
                 st.2 = v;
                 if st.0 == "SysEx Device ID" {
@@ -178,7 +183,21 @@ fn write(sim: &mut Sim, cmd: u8, p: &[u8]) {
                 }
             }
         }
-        0x67 if p == [0] => sim.settings_saved += 1,
+        0x67 if p == [0] => {
+            sim.settings_saved += 1;
+            sim.saved_settings = Some(sim.settings.iter().map(|s| s.2).collect());
+        }
+        // Revert: back as last saved, the SysEx ID included.
+        0x67 if p == [2] => {
+            if let Some(saved) = sim.saved_settings.clone() {
+                for (st, v) in sim.settings.iter_mut().zip(saved) {
+                    st.2 = v;
+                }
+                if let Some(st) = sim.settings.iter().find(|s| s.0 == "SysEx Device ID") {
+                    sim.sysex_id = st.2 as u8;
+                }
+            }
+        }
         // Save: option 1 keeps an existing file, 2 replaces it.
         0x36 => {
             let path = format!("/presets/{}.json", sim.name.trim_end());
@@ -390,6 +409,7 @@ fn sim_with(slots: Vec<SimSlot>) -> SharedSim {
         stale_count: None,
         sysex_id: 0,
         settings_saved: 0,
+        saved_settings: None,
         stamps: BTreeMap::new(),
     }))
 }
@@ -1823,6 +1843,14 @@ async fn unconfirmable_edits_are_sent_and_say_so() {
         Edit::RemoteControl {
             action: Remote::Press(2),
         },
+        Edit::FocusParameter {
+            slot: 0,
+            parameter: ParamRef {
+                parameter: Some(1),
+                ..Default::default()
+            },
+        },
+        Edit::Wake,
     ] {
         let r = edit(&h, None, e).await.unwrap();
         assert_eq!(
@@ -1830,15 +1858,97 @@ async fn unconfirmable_edits_are_sent_and_say_so() {
             (true.into(), false.into())
         );
     }
+    let r = edit(
+        &h,
+        None,
+        Edit::SendTuning {
+            scl: Some("! a.scl\nA\n 1\n 2/1\n".into()),
+            kbm: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["sent"], serde_json::json!(["scl"]));
+    let e = edit(
+        &h,
+        None,
+        Edit::SendTuning {
+            scl: None,
+            kbm: Some("caf\u{e9}".into()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "invalid_argument");
     let sent: Vec<Vec<u8>> = nt
         .log
         .lock()
         .unwrap()
         .iter()
-        .filter(|(_, m)| [0x20, 0x78].contains(&m[6]))
+        .filter(|(_, m)| [0x20, 0x78, 0x4A, 0x07, 0x11, 0x12].contains(&m[6]))
         .map(|(_, m)| m[6..m.len() - 1].to_vec())
         .collect();
-    assert_eq!(sent, vec![vec![0x20, 2], vec![0x78, 1, 2]]);
+    let mut scl = vec![0x11, 0];
+    scl.extend(b"! a.scl\nA\n 1\n 2/1\n");
+    assert_eq!(
+        sent,
+        vec![
+            vec![0x20, 2],
+            vec![0x78, 1, 2],
+            vec![0x4A, 0, 0, 0, 1],
+            vec![0x07],
+            scl
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_revert_puts_settings_back_and_follows_the_sysex_id_home() {
+    let sim = sim_with(vec![clock_slot()]);
+    sim.lock().unwrap().settings.push(("SysEx Device ID", 0, 0));
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    // Unsaved: a setting, then the SysEx ID.
+    edit(
+        &h,
+        None,
+        set_setting(Some(1), None, SettingInput::Number(7), false),
+    )
+    .await
+    .unwrap();
+    edit(
+        &h,
+        None,
+        set_setting(Some(2), None, SettingInput::Number(9), false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(h.current().unwrap().info.sysex_id, 9);
+    let r = edit(&h, None, Edit::RevertSettings).await.unwrap();
+    assert_eq!(
+        (r["reverted"].clone(), r["confirmed"].clone()),
+        (true.into(), false.into())
+    );
+    assert_eq!(r["sysex_id"], 0);
+    assert_eq!(h.current().unwrap().info.sysex_id, 0);
+    let changed: Vec<_> = r["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["name"].clone(), c["new"]["raw"].clone()))
+        .collect();
+    assert_eq!(
+        changed,
+        vec![
+            ("Pot threshold".into(), 5.into()),
+            ("SysEx Device ID".into(), 0.into())
+        ]
+    );
+    assert!(r["note"].as_str().unwrap().contains("SysEx ID"));
+    // Nothing unsaved: a revert changes nothing, and the NT stays put.
+    let r = edit(&h, None, Edit::RevertSettings).await.unwrap();
+    assert_eq!(r["changes"], serde_json::json!([]));
+    assert_eq!(h.current().unwrap().info.sysex_id, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2093,6 +2203,12 @@ fn tunnel_write_scopes() {
         (0x22, &[]),
         (0x36, &[1]),
         (0x20, &[2]),
+        // Focus, wake, the clock and tuning files change nothing modelled.
+        (0x4A, &[1, 0, 0, 3]),
+        (0x07, &[]),
+        (0x04, &[6, 88, 101, 125, 126]),
+        (0x11, &[0, b'!']),
+        (0x12, &[0, b'!']),
         (0x50, &[0, 0, 0, 1]),
     ] {
         assert_eq!(s(cmd, p), None, "{cmd:#x}");

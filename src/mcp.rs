@@ -1,6 +1,7 @@
 //! The Bridge's MCP tools (spec §8). Milestone 3: the read tools, served
 //! from the NT model, plus `refresh`.
 
+use crate::edit::setting::{SettingInput, SettingRef};
 use crate::edit::{
     DisplayMode, Edit, EditRequest, MappingFields, MappingKind, Remote, StylePatch, ValueSpec,
 };
@@ -121,6 +122,25 @@ pub struct SettingsArgs {
     pub offset: Option<usize>,
     /// Default 100.
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetSettingArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    /// The setting's id from show_settings.
+    pub id: Option<u16>,
+    /// The setting's name; put its menu group in front when two share a
+    /// name ("I2C > CC changes view").
+    pub name: Option<String>,
+    /// The number the setting stores.
+    pub value: Option<i64>,
+    /// One of its options (e.g. "Yes"), a name's text, or a 64-bit set as
+    /// hex ("0xff").
+    pub text: Option<String>,
+    /// Also save every setting as it then stands, so they survive the NT
+    /// being switched off. Default false.
+    pub save: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1005,6 +1025,36 @@ impl NtMcp {
     ) -> CallToolResult {
         let edit = Edit::SavePreset {
             overwrite: a.overwrite.unwrap_or(false),
+        };
+        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), None, edit)
+            .await
+    }
+
+    #[tool(
+        description = "Change one of the NT's own settings (see show_settings), confirmed by reading it back. Give the setting's `id` or `name`, and `value` (a number) or `text` (an option, a name, or hex for a 64-bit set). Unsaved changes last until the NT is switched off; `save: true` saves every setting as it then stands, which cannot be confirmed. Changing \"SysEx Device ID\" makes the Bridge address the NT by the new ID."
+    )]
+    pub async fn set_setting(
+        &self,
+        Parameters(a): Parameters<SetSettingArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let value = match (a.value, a.text) {
+            (Some(v), None) => SettingInput::Number(v),
+            (None, Some(t)) => SettingInput::Text(t),
+            _ => {
+                return reply(Err(ToolError::new(
+                    code::INVALID,
+                    "give exactly one of value or text",
+                )));
+            }
+        };
+        let edit = Edit::SetSetting {
+            setting: SettingRef {
+                id: a.id,
+                name: a.name,
+            },
+            value,
+            save: a.save.unwrap_or(false),
         };
         self.edit(a.nt.as_deref(), request_name(Some(&ctx)), None, edit)
             .await

@@ -8,6 +8,8 @@ use crate::view::{Expect, ParamRef, ToolError, code};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+pub mod setting;
+
 /// A value for `set_parameter`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ValueSpec {
@@ -206,6 +208,13 @@ pub enum Edit {
     },
     RemoteControl {
         action: Remote,
+    },
+    /// Give one of the NT's own settings a value; `save` keeps every
+    /// setting as it then stands through a power cycle.
+    SetSetting {
+        setting: setting::SettingRef,
+        value: setting::SettingInput,
+        save: bool,
     },
     /// Write a plug-in to `/programs/plug-ins/<filename>`, rescan, and read
     /// the library again.

@@ -4,7 +4,7 @@ use super::*;
 use crate::codec::{self, encode16};
 use crate::model::Change;
 use crate::session::SessionConfig;
-use crate::session::tests::{FakeNt, fake};
+use crate::session::tests::{ANY_ID, FakeNt, fake};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -76,6 +76,10 @@ struct Sim {
     /// Answer the next slot count with this instead (a count read just
     /// before a slot went).
     stale_count: Option<u8>,
+    /// The SysEx ID it answers to ("SysEx Device ID" sets it).
+    sysex_id: u8,
+    /// How many times the settings were saved (`0x67` action 0).
+    settings_saved: usize,
 }
 
 /// The preset files on the simulated SD card.
@@ -167,8 +171,12 @@ fn write(sim: &mut Sim, cmd: u8, p: &[u8]) {
             let v = codec::decode_i16(&p[3..]).unwrap_or(0);
             if let Some(st) = sim.settings.get_mut(id) {
                 st.2 = v;
+                if st.0 == "SysEx Device ID" {
+                    sim.sysex_id = v as u8;
+                }
             }
         }
+        0x67 if p == [0] => sim.settings_saved += 1,
         0x53 => {
             let Some(s) = sim.slots.get_mut(p[0] as usize) else {
                 return;
@@ -368,6 +376,8 @@ fn sim_with(slots: Vec<SimSlot>) -> SharedSim {
         deferred: vec![],
         loading: None,
         stale_count: None,
+        sysex_id: 0,
+        settings_saved: 0,
     }))
 }
 
@@ -612,9 +622,9 @@ fn sd_card(sim: &mut Sim, p: &[u8]) -> Vec<u8> {
 
 fn start(sim: SharedSim, cfg: TrackerConfig) -> (ModelHandle, FakeNt) {
     let s2 = sim.clone();
-    let (session, nt) = fake(0, SessionConfig::default(), move |id, cmd, p, _| {
+    let (session, nt) = fake(ANY_ID, SessionConfig::default(), move |id, cmd, p, _| {
         let mut sim = s2.lock().unwrap();
-        if sim.silent.load(Ordering::SeqCst) {
+        if sim.silent.load(Ordering::SeqCst) || id != sim.sysex_id {
             return vec![];
         }
         if sim.lag && codec::is_structural_write(cmd) {
@@ -958,6 +968,7 @@ async fn initial_read_is_retried_until_the_nt_answers() {
 // ---------------------------------------------------------------------------
 // Confirmed changes (spec §6)
 
+use crate::edit::setting::{SettingInput, SettingRef};
 use crate::edit::{Edit, EditRequest, MappingFields, MappingKind, MidiType, StylePatch, ValueSpec};
 use crate::view::{Expect, ParamRef};
 
@@ -2532,4 +2543,141 @@ async fn a_tunnel_settings_write_is_the_tunnels() {
             && matches!(&e.change, Change::SettingChanged { id: 0, new, .. } if new.display == "No")),
         "{events:?}"
     );
+}
+
+fn set_setting(id: Option<u16>, name: Option<&str>, value: SettingInput, save: bool) -> Edit {
+    Edit::SetSetting {
+        setting: SettingRef {
+            id,
+            name: name.map(String::from),
+        },
+        value,
+        save,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_setting_is_set_by_name_and_option_and_recorded_as_the_clients() {
+    let sim = sim_with(vec![clock_slot()]);
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let r = edit(
+        &h,
+        None,
+        set_setting(
+            None,
+            Some("UI > add algorithms bypassed"),
+            SettingInput::Text("no".into()),
+            false,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (r["display"].as_str(), r["value"].as_i64()),
+        (Some("No"), Some(0)),
+        "{r}"
+    );
+    assert_eq!(r["saved"], false);
+    assert_eq!(r["changes"].as_array().unwrap().len(), 1, "{r}");
+    let s = sim.lock().unwrap();
+    assert_eq!((s.settings[0].2, s.settings_saved), (0, 0));
+    drop(s);
+    assert!(h.changes_since(0).events.iter().any(|e| matches!(
+        (&e.source, &e.change),
+        (Source::Client { .. }, Change::SettingChanged { id: 0, .. })
+    )));
+    assert_eq!(h.current().unwrap().settings[0].value.display, "No");
+}
+
+#[tokio::test(start_paused = true)]
+async fn saving_settings_follows_a_confirmed_write_only() {
+    let sim = sim_with(vec![clock_slot()]);
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let r = edit(
+        &h,
+        None,
+        set_setting(Some(1), None, SettingInput::Number(7), true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (r["value"].as_i64(), r["saved"].as_bool()),
+        (Some(7), Some(true)),
+        "{r}"
+    );
+    assert_eq!(sim.lock().unwrap().settings_saved, 1);
+    // Out of range: refused before anything is sent.
+    let e = edit(
+        &h,
+        None,
+        set_setting(Some(1), None, SettingInput::Number(11), true),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "invalid_argument");
+    // Not taken: not confirmed, and not saved.
+    sim.lock().unwrap().ignore_writes = true;
+    let e = edit(
+        &h,
+        None,
+        set_setting(Some(1), None, SettingInput::Number(3), true),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "not_confirmed");
+    assert_eq!(e.current.unwrap()["value"], 7);
+    let s = sim.lock().unwrap();
+    assert_eq!((s.settings[1].2, s.settings_saved), (7, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_sysex_id_is_followed_and_one_not_taken_is_not() {
+    let sim = sim_with(vec![clock_slot()]);
+    sim.lock().unwrap().settings.push(("SysEx Device ID", 0, 0));
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let r = edit(
+        &h,
+        None,
+        set_setting(
+            None,
+            Some("SysEx Device ID"),
+            SettingInput::Number(3),
+            false,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["value"], 3, "{r}");
+    assert_eq!(sim.lock().unwrap().sysex_id, 3);
+    assert_eq!(h.current().unwrap().info.sysex_id, 3);
+    // Still reaching the NT.
+    edit(
+        &h,
+        None,
+        set_setting(Some(1), None, SettingInput::Number(6), false),
+    )
+    .await
+    .unwrap();
+    // An NT that does not take the new ID keeps answering at the old one.
+    sim.lock().unwrap().ignore_writes = true;
+    let e = edit(
+        &h,
+        None,
+        set_setting(Some(2), None, SettingInput::Number(4), false),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "not_confirmed", "{e:?}");
+    assert_eq!(h.current().unwrap().info.sysex_id, 3);
+    sim.lock().unwrap().ignore_writes = false;
+    edit(
+        &h,
+        None,
+        set_setting(Some(1), None, SettingInput::Number(5), false),
+    )
+    .await
+    .unwrap();
 }

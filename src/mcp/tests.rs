@@ -176,6 +176,7 @@ fn every_tool_has_a_schema() {
         "rename_bus",
         "reset_bus_name",
         "save_preset",
+        "set_setting",
         "set_display_mode",
         "remote_control",
     ] {

@@ -104,7 +104,7 @@ The tools (every one takes an optional `nt` when several NTs are served):
 | Values and mappings | `set_parameter`, `set_mapping`, `rename_slot`, `set_visual_style` |
 | Slots | `add_algorithm`, `remove_algorithm`, `move_algorithm`, `respecify_algorithm` |
 | Presets and buses | `new_preset`, `load_preset`, `save_preset`, `rename_preset`, `rename_bus`, `reset_bus_name`, `set_display_mode` |
-| The module | `show_screen`, `show_cpu`, `check_memory`, `remote_control` |
+| The module | `show_screen`, `show_cpu`, `check_memory`, `remote_control`, `set_setting` |
 | SD card | `list_sd`, `read_sd_file`, `write_sd_file`, `delete_sd_file`, `install_plugin` |
 
 Every edit is a **confirmed change**: the Bridge writes, reads the result back

@@ -2,12 +2,13 @@
 //! affect, record it as the client's change, and say what the NT now holds.
 
 use super::{Swept, Tracker};
+use crate::edit::setting::{self, SYSEX_ID_SETTING, SettingInput, SettingRef, Want};
 use crate::edit::{
     self, Edit, EditRequest, MappingFields, MappingKind, StylePatch, ValueSpec, change_mapping,
     section, slot7, wire,
 };
 use crate::model::{Change, NtModel, Preset, Source, diff};
-use crate::protocol::{PERF_ITEMS, PerfItem, unit};
+use crate::protocol::{PERF_ITEMS, PerfItem, SettingInfo, SettingValue, setting_flag, unit};
 use crate::reader::{PROGRAM_PARAMETER, ReadError, Reader, has_dynamic_shape};
 use crate::session::{Health, Priority, Request, SessionError};
 use crate::view::{self, ToolError, code};
@@ -344,6 +345,11 @@ impl Tracker {
                     "note": "the display mode cannot be read back",
                 })
             }
+            Edit::SetSetting {
+                setting,
+                value,
+                save,
+            } => self.set_setting(&setting, &value, save, &source).await?,
             Edit::InstallPlugin {
                 filename,
                 bytes,
@@ -1252,6 +1258,138 @@ impl Tracker {
             ));
         }
         Ok(json!({ "bus": bus, "name": held, "changes": changes_json(&changes) }))
+    }
+
+    async fn set_setting(
+        &mut self,
+        r: &SettingRef,
+        value: &SettingInput,
+        save: bool,
+        source: &Source,
+    ) -> Result<Value, ToolError> {
+        let (info, msg, want) = {
+            let m = self.model_ref()?;
+            if m.settings.is_empty() {
+                return Err(invalid("this NT does not offer its settings over MIDI"));
+            }
+            let s = setting::find(&m.settings, r)?;
+            let (msg, want) = setting::write(&s.info, value)?;
+            (s.info.clone(), msg, want)
+        };
+        self.send(msg).await?;
+        // The NT answers to a new SysEx ID at once; follow it.
+        let old_id = self.session.sysex_id();
+        let new_id = want
+            .number()
+            .filter(|_| info.name == SYSEX_ID_SETTING)
+            .and_then(|n| u8::try_from(n).ok())
+            .filter(|&id| id != old_id);
+        let moved = match new_id {
+            Some(id) => self.follow_sysex_id(id).await?,
+            None => false,
+        };
+        let held = self.await_setting(&info, &want).await?;
+        let changes = match self
+            .sweep_settings(source.clone(), Priority::Client, false)
+            .await
+            .map_err(read_err)?
+        {
+            Swept::Done(c) => c,
+            Swept::GaveWay => unreachable!("client re-reads never give way"),
+        };
+        let sysex_id = self.session.sysex_id();
+        if let Some(m) = self.model.as_mut()
+            && m.info.sysex_id != sysex_id
+        {
+            m.info.sysex_id = sysex_id;
+            self.publish();
+        }
+        let now = self
+            .model_ref()?
+            .settings
+            .iter()
+            .find(|s| s.info.id == info.id)
+            .map(|s| s.value.clone())
+            .or(held);
+        let mut out = json!({ "id": info.id, "name": info.name });
+        if let Some(v) = &now {
+            out["display"] = json!(v.display);
+            if let Some(raw) = v.raw {
+                out["value"] = json!(raw);
+            }
+        }
+        if !now.as_ref().is_some_and(|v| want.held_by(v)) {
+            return Err(not_confirmed("the NT shows a different value", out));
+        }
+        if save {
+            self.send(setting::save()).await?;
+        }
+        out["saved"] = json!(save);
+        out["changes"] = json!(changes_json(&changes));
+        let mut notes = vec![];
+        if save {
+            notes.push("the NT does not answer a save; it cannot be confirmed");
+        }
+        if info.flags & setting_flag::RESTART != 0 {
+            notes.push("the NT restarts its audio for this setting");
+        }
+        if info.flags & setting_flag::REBOOT != 0 {
+            notes.push("this setting takes effect when the NT restarts");
+        }
+        if moved {
+            notes.push("the Bridge now addresses the NT by its new SysEx ID");
+        }
+        if !notes.is_empty() {
+            out["note"] = json!(notes.join("; "));
+        }
+        Ok(out)
+    }
+
+    /// Address the NT by SysEx ID `id` once it answers there (within
+    /// `SETTLE`). A probe does not count as the NT not answering, so an NT
+    /// that keeps its old ID is still reached there. Whether it moved.
+    async fn follow_sysex_id(&self, id: u8) -> Result<bool, ToolError> {
+        let deadline = Instant::now() + SETTLE;
+        loop {
+            if crate::discovery::probe(&self.session, id, None)
+                .await
+                .is_some()
+            {
+                self.session
+                    .set_sysex_id(id)
+                    .await
+                    .map_err(crate::ops::session_error)?;
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            sleep(PROGRAM_POLL).await;
+        }
+    }
+
+    /// Read a setting until it holds `want`, for up to `SETTLE`: the NT may
+    /// not answer while it restarts its audio. `None` if it never answered.
+    async fn await_setting(
+        &self,
+        info: &SettingInfo,
+        want: &Want,
+    ) -> Result<Option<SettingValue>, ToolError> {
+        let reader = Reader::new(&self.session, Priority::Client);
+        let deadline = Instant::now() + SETTLE;
+        let mut last = None;
+        loop {
+            if let Some(v) = soft(reader.setting_value(info.id, info.kind).await)? {
+                if want.held_by(&v) {
+                    return Ok(Some(v));
+                }
+                last = Some(v);
+            }
+            if Instant::now() >= deadline {
+                return Ok(last);
+            }
+            sleep(PROGRAM_POLL).await;
+        }
     }
 }
 

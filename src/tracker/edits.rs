@@ -38,6 +38,9 @@ const PROGRAM_LOAD: Duration = Duration::from_secs(3);
 const PROGRAM_POLL: Duration = Duration::from_millis(100);
 /// The parameter that bypasses a slot.
 const BYPASS_PARAMETER: &str = "Bypass";
+/// How long one SysEx ID probe waits for an answer: longer than discovery's
+/// scan, which expects most IDs to be empty.
+const PROBE: Duration = Duration::from_millis(200);
 
 /// What shows that a structural write has taken effect. The NT answers reads
 /// before it has applied such a write (about 25 ms after "new preset" on fw
@@ -1288,6 +1291,10 @@ impl Tracker {
             Some(id) => self.follow_sysex_id(id).await?,
             None => false,
         };
+        if moved && let Some(m) = self.model.as_mut() {
+            m.info.sysex_id = self.session.sysex_id();
+            self.publish();
+        }
         let held = self.await_setting(&info, &want).await?;
         let changes = match self
             .sweep_settings(source.clone(), Priority::Client, false)
@@ -1297,13 +1304,6 @@ impl Tracker {
             Swept::Done(c) => c,
             Swept::GaveWay => unreachable!("client re-reads never give way"),
         };
-        let sysex_id = self.session.sysex_id();
-        if let Some(m) = self.model.as_mut()
-            && m.info.sysex_id != sysex_id
-        {
-            m.info.sysex_id = sysex_id;
-            self.publish();
-        }
         let now = self
             .model_ref()?
             .settings
@@ -1351,7 +1351,11 @@ impl Tracker {
     async fn follow_sysex_id(&self, id: u8) -> Result<bool, ToolError> {
         let deadline = Instant::now() + SETTLE;
         loop {
-            if crate::discovery::probe(&self.session, id, None)
+            if self.session.health() == Health::Closed {
+                return Err(ToolError::new(code::NT_ABSENT, "the NT is absent"));
+            }
+            let wait = PROBE.min(deadline.saturating_duration_since(Instant::now()));
+            if crate::discovery::probe(&self.session, id, Some(wait))
                 .await
                 .is_some()
             {

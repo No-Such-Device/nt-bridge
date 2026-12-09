@@ -572,7 +572,7 @@ pub struct SettingInfo {
     pub default: i32,
     /// For names: the most characters.
     pub max_length: i32,
-    /// For unit 1: the value's labels, from `min`.
+    /// For unit 1: the value's labels, indexed by the value.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub enums: Vec<String>,
 }

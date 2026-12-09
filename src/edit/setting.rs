@@ -188,7 +188,7 @@ pub fn write(info: &SettingInfo, value: &SettingInput) -> Result<(Msg, Want), To
 fn option(info: &SettingInfo, text: &str) -> Result<i64, ToolError> {
     let t = text.trim();
     if let Some(i) = info.enums.iter().position(|e| e.eq_ignore_ascii_case(t)) {
-        return Ok(info.min as i64 + i as i64);
+        return Ok(i as i64);
     }
     t.parse().map_err(|_| {
         if info.enums.is_empty() {
@@ -322,6 +322,14 @@ mod tests {
         assert!(e.message.contains("0–2"), "{}", e.message);
         let e = write(&rate, &SettingInput::Text("50kHz".into())).unwrap_err();
         assert!(e.message.contains("32kHz, 44.1kHz, 48kHz"), "{}", e.message);
+        // Labels are indexed by the value, whatever the minimum.
+        let mut from_one = info(5, "From one", 0, 0, &["A", "B", "C"]);
+        from_one.min = 1;
+        assert_eq!(
+            write(&from_one, &SettingInput::Text("B".into())).unwrap().1,
+            Want::Number(1)
+        );
+        assert!(write(&from_one, &SettingInput::Text("A".into())).is_err());
         let id = info(41, "SysEx Device ID", 0, 0, &[]);
         assert_eq!(
             write(&id, &SettingInput::Text("5".into())).unwrap().1,

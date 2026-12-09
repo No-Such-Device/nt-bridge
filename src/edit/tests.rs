@@ -33,6 +33,11 @@ fn encoders_match_the_manual_and_nt_helper() {
         [0, b'/', b'p']
     );
     assert_eq!(wire::save_preset(false), (0x36, vec![1]));
+    // 2026-12-09 16:17:02, local time as if UTC: 0x6B197EFE.
+    assert_eq!(
+        wire::set_clock(0x6B19_7EFE),
+        (0x04, vec![6, 88, 101, 125, 126])
+    );
     assert_eq!(wire::save_preset(true), (0x36, vec![2]));
     assert_eq!(
         wire::bus_name(5, "Kick"),

@@ -2752,3 +2752,28 @@ async fn a_save_is_confirmed_by_the_file_and_its_date_stamp() {
     let e = edit(&h, None, save(true)).await.unwrap_err();
     assert_eq!(e.code, "not_confirmed");
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_nts_clock_is_set_once_it_answers_and_again_after_it_returns() {
+    let sim = sim_with(vec![clock_slot()]);
+    let (h, nt) = start(sim.clone(), quiet());
+    let clock_sets = || {
+        nt.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, m)| m[6] == 0x04)
+            .count()
+    };
+    h.ready().await.unwrap();
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(clock_sets(), 1);
+    // Unanswered after it went: the next full read sets it once more.
+    nt.replug();
+    wait_for_change(&h, 0, Duration::from_secs(5)).await;
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(clock_sets(), 2);
+    // A sweep that is not a full read leaves it alone.
+    h.refresh().await.unwrap();
+    assert_eq!(clock_sets(), 2);
+}

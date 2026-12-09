@@ -368,6 +368,29 @@ pub mod wire {
         (0x34, p)
     }
 
+    /// `0x04`: set the NT's clock to `secs` since 1970, 32 bits as five
+    /// 7-bit groups, most significant first. The NT has no time zone: it
+    /// stamps files with the time as sent, so send local time.
+    pub fn set_clock(secs: u32) -> Msg {
+        (
+            0x04,
+            vec![
+                (secs >> 28) as u8 & 0x0F,
+                (secs >> 21) as u8 & 0x7F,
+                (secs >> 14) as u8 & 0x7F,
+                (secs >> 7) as u8 & 0x7F,
+                secs as u8 & 0x7F,
+            ],
+        )
+    }
+
+    /// Now on this computer's clock, as local time counted from 1970 as if
+    /// it were UTC: what the NT's clock is set to.
+    pub fn local_now() -> u32 {
+        let now = chrono::Local::now();
+        (now.timestamp() + now.offset().local_minus_utc() as i64) as u32
+    }
+
     pub fn new_preset() -> Msg {
         (0x35, vec![])
     }

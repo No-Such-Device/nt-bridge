@@ -10,7 +10,7 @@ use crate::model::{
 };
 use crate::protocol::SlotHeader;
 use crate::reader::{PROGRAM_PARAMETER, ReadError, Reader, ShapeCache, has_dynamic_shape};
-use crate::session::{Health, Priority, Session, SessionError};
+use crate::session::{Health, Priority, Request, Session, SessionError};
 use crate::view::ToolError;
 use serde_json::Value as Json;
 use std::collections::BTreeSet;
@@ -190,6 +190,7 @@ pub fn spawn(session: Session, info: NtInfo, cfg: TrackerConfig) -> ModelHandle 
         structure_due: false,
         settings_due: false,
         last_save: None,
+        clock_due: true,
         session,
         info,
         cfg,
@@ -230,6 +231,9 @@ struct Tracker {
     tunnel_due: Option<Instant>,
     /// When the Bridge last saw a preset save land on the SD card.
     last_save: Option<Instant>,
+    /// The NT's clock is to be set, once it answers (at the start, and
+    /// back from an absence: it may have rebooted).
+    clock_due: bool,
 }
 
 /// How a sweep ended.
@@ -395,6 +399,7 @@ impl Tracker {
         if back {
             self.needs_full_read = true;
             self.settings_due = true;
+            self.clock_due = true;
             self.sweep_logged(true).await;
         }
     }
@@ -480,7 +485,31 @@ impl Tracker {
         };
         self.model_tx.send_replace(Some(Arc::new(model.clone())));
         self.model = Some(model);
+        self.set_clock().await;
         Ok(())
+    }
+
+    /// Set the NT's clock to local time, as nt_helper does when it
+    /// connects, so the files it writes carry the right date. Sent only
+    /// once the NT has answered: a write gets no reply, so one sent while
+    /// it boots would be lost unseen.
+    async fn set_clock(&mut self) {
+        if !self.clock_due {
+            return;
+        }
+        let secs = crate::edit::wire::local_now();
+        let (cmd, p) = crate::edit::wire::set_clock(secs);
+        match self
+            .session
+            .request(Request::new(cmd, &p), Priority::Background)
+            .await
+        {
+            Ok(_) => {
+                self.clock_due = false;
+                info!("set the NT's clock");
+            }
+            Err(e) => warn!(error = %e, "setting the NT's clock failed; trying again later"),
+        }
     }
 
     async fn sweep_logged(&mut self, structure: bool) {
@@ -617,6 +646,7 @@ impl Tracker {
         if structure {
             self.structure_due = false;
         }
+        self.set_clock().await;
         if !changes.is_empty() {
             self.record(source, changes.clone());
         }

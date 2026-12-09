@@ -350,3 +350,37 @@ async fn stopping_the_bridge_closes_tunnels_cleanly() {
         other => panic!("expected a close, got {other:?}"),
     }
 }
+
+async fn closed_absent(c: &mut Client) {
+    match next(c, 2000).await {
+        Some(Ws::Close(Some(f))) => assert_eq!(u16::from(f.code), close::NT_ABSENT),
+        other => panic!("expected a close, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_reboot_closes_clients_even_if_absence_is_never_seen() {
+    let (session, nt) = nt();
+    let url = serve(vec![entry(session, true)]).await;
+    let mut a = connect(&url).await;
+    send(&mut a, &version_request(0)).await;
+    next_binary(&mut a).await;
+    // New ports without the old ones seen to close: the NT went and came back
+    // within a quarter second.
+    nt.replug();
+    closed_absent(&mut a).await;
+    // A client that connects now finds the NT there.
+    let mut b = connect(&url).await;
+    send(&mut b, &version_request(0)).await;
+    assert_eq!(codec::parse(&next_binary(&mut b).await).unwrap().cmd, 0x32);
+}
+
+#[tokio::test]
+async fn a_client_connecting_while_the_nt_is_absent_is_closed() {
+    let (session, nt) = nt();
+    let url = serve(vec![entry(session, true)]).await;
+    nt.unplug();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut a = connect(&url).await;
+    closed_absent(&mut a).await;
+}

@@ -76,16 +76,18 @@ pub struct Presence {
 }
 
 impl Presence {
-    /// The NTs present after `events`, of those `listed`.
-    pub fn update(
+    /// Take in setup events. Returns the sources removed among them, even
+    /// those added back since: their old connections are dead.
+    pub fn events(
         &mut self,
         events: impl IntoIterator<Item = SetupEvent>,
-        listed: Vec<UsbNt>,
-    ) -> Vec<UsbNt> {
+    ) -> std::collections::HashSet<String> {
+        let mut removed = std::collections::HashSet::new();
         for e in events {
             match e {
                 SetupEvent::SourceRemoved(id) => {
-                    self.gone.insert(id);
+                    self.gone.insert(id.clone());
+                    removed.insert(id);
                 }
                 SetupEvent::SourceAdded(id) => {
                     self.gone.remove(&id);
@@ -93,6 +95,14 @@ impl Presence {
                 SetupEvent::Changed => {}
             }
         }
+        removed
+    }
+
+    /// The NTs present, of those listed.
+    pub fn present(&mut self, listed: Vec<UsbNt>) -> Vec<UsbNt> {
+        // Forget sources no longer listed at all.
+        self.gone
+            .retain(|id| listed.iter().any(|n| n.input_id == *id));
         listed
             .into_iter()
             .filter(|n| !self.gone.contains(&n.input_id))
@@ -228,17 +238,30 @@ mod tests {
         let listed = || vec![nt(Some("11112-0077"), 0)];
         // A reboot: removed, then added a quarter second later; CoreMIDI
         // lists the source throughout.
-        let removed = [SetupEvent::SourceRemoved("1".into()), SetupEvent::Changed];
-        assert!(p.update(removed, listed()).is_empty());
-        assert!(
-            p.update([SetupEvent::Changed], listed()).is_empty(),
-            "until added"
-        );
-        let added = [SetupEvent::SourceAdded("1".into()), SetupEvent::Changed];
-        assert_eq!(p.update(added, listed()), listed());
+        let removed = p.events([SetupEvent::SourceRemoved("1".into()), SetupEvent::Changed]);
+        assert!(removed.contains("1"));
+        assert!(p.present(listed()).is_empty());
+        assert!(p.events([SetupEvent::Changed]).is_empty());
+        assert!(p.present(listed()).is_empty(), "until added");
+        p.events([SetupEvent::SourceAdded("1".into()), SetupEvent::Changed]);
+        assert_eq!(p.present(listed()), listed());
         // Other sources do not matter.
-        let other = [SetupEvent::SourceRemoved("9".into())];
-        assert_eq!(p.update(other, listed()), listed());
+        p.events([SetupEvent::SourceRemoved("9".into())]);
+        assert_eq!(p.present(listed()), listed());
+        assert!(p.gone.is_empty(), "a source no longer listed is forgotten");
+    }
+
+    #[test]
+    fn a_source_gone_and_back_in_one_batch_still_counts_as_gone() {
+        let mut p = Presence::default();
+        let removed = p.events([
+            SetupEvent::SourceRemoved("1".into()),
+            SetupEvent::Changed,
+            SetupEvent::SourceAdded("1".into()),
+            SetupEvent::Changed,
+        ]);
+        assert!(removed.contains("1"), "its old connection is dead");
+        assert_eq!(p.present(vec![nt(None, 1)]).len(), 1, "but it is here now");
     }
 
     #[test]

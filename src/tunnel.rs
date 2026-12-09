@@ -262,9 +262,14 @@ async fn run(
     let ends = {
         let outbox = outbox.clone();
         let mut health = session.watch_health();
+        // New ports mean the NT went away, though the socket may never have
+        // seen it closed (a reboot is ~250 ms).
+        let mut ports = session.watch_ports();
+        ports.mark_unchanged();
         tokio::spawn(async move {
             tokio::select! {
                 _ = health.wait_for(|h| *h == Health::Closed) => outbox.close(close::NT_ABSENT),
+                _ = ports.changed() => outbox.close(close::NT_ABSENT),
                 () = shutdown.cancelled() => outbox.close(close::GOING_AWAY),
             }
         })

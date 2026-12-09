@@ -140,33 +140,42 @@ unsafe extern "C" fn notified(m: *const MIDINotification, tx: *mut std::ffi::c_v
     let _ = tx.send(event);
 }
 
-/// A thread with a CoreMIDI client and a run loop serving it.
+/// A thread with a CoreMIDI client and a run loop serving it, for the
+/// life of the process.
 pub fn watch() -> Option<mpsc::UnboundedReceiver<SetupEvent>> {
     let (tx, rx) = mpsc::unbounded_channel();
     let (ready_tx, ready) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("midi-setup".into())
         .spawn(move || {
-            let tx = Box::into_raw(Box::new(tx)) as *mut std::ffi::c_void;
+            let tx = Box::into_raw(Box::new(tx));
             let name = CString::new("nt-bridge-watch").expect("no NUL");
             let mut client: MIDIClientRef = 0;
-            // SAFETY: `name` is a valid C string; the client and the leaked
-            // sender live until the process ends.
+            // SAFETY: `name` is a valid C string; `cf` is checked before use
+            // and released after; `tx` stays valid while the client lives.
             let status = unsafe {
                 let cf = CFStringCreateWithCString(
                     std::ptr::null(),
                     name.as_ptr(),
                     kCFStringEncodingUTF8,
                 );
-                let s = MIDIClientCreate(cf, Some(notified), tx, &mut client);
-                CFRelease(cf as CFTypeRef);
-                s
+                if cf.is_null() {
+                    -1
+                } else {
+                    let s = MIDIClientCreate(cf, Some(notified), tx.cast(), &mut client);
+                    CFRelease(cf as CFTypeRef);
+                    s
+                }
             };
             let _ = ready_tx.send(status == 0);
             if status == 0 {
-                // SAFETY: runs this thread's run loop, which has the client.
+                // SAFETY: runs this thread's run loop, which serves the client.
                 unsafe { core_foundation_sys::runloop::CFRunLoopRun() };
+                // SAFETY: the client was created above.
+                unsafe { MIDIClientDispose(client) };
             }
+            // SAFETY: from Box::into_raw above; the client that used it is gone.
+            drop(unsafe { Box::from_raw(tx) });
         })
         .ok()?;
     ready.recv().ok()?.then_some(rx)

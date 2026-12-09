@@ -185,7 +185,7 @@ async fn serve(
     let mut guards = HashMap::new();
     for nt in ports(cli, cfg)? {
         if let Some((entry, guard)) = admit(cli, cfg, &nt, &registry, &tracker_cfg).await {
-            guards.insert(nt.identity(), guard);
+            guards.insert(nt.identity(), (nt.input_id.clone(), guard));
             registry.add(entry);
         }
     }
@@ -201,12 +201,16 @@ async fn serve(
     });
     let watching = async {
         match setup_changes {
-            Some(changes) => hotplug(cli, cfg, &registry, &tracker_cfg, changes, guards).await,
-            None => {
-                warn!("no MIDI setup watcher: NTs are found at start only");
-                std::future::pending::<()>().await;
+            Some(changes) => {
+                hotplug(cli, cfg, &registry, &tracker_cfg, changes, guards).await;
+                warn!(
+                    "the MIDI setup watcher stopped: NTs plugged in or out are no longer followed"
+                );
             }
+            None => warn!("no MIDI setup watcher: NTs are found at start only"),
         }
+        // The server runs on regardless; ports stay open with it.
+        std::future::pending::<()>().await
     };
     tokio::select! {
         result = server::serve(registry.clone(), serve_cfg, cancel) => result,
@@ -279,56 +283,103 @@ async fn admit(
     Some((entry, guard))
 }
 
+/// How often an NT that is on USB but not yet served is tried again, and for
+/// how long: an NT's USB is up ~250 ms after it starts, but it answers SysEx
+/// only ~7 s later (spec §12).
+const RETRY_EVERY: Duration = Duration::from_secs(2);
+const RETRY_FOR: Duration = Duration::from_secs(30);
+
 /// Follow NTs being plugged in and out (spec §11). One that goes has its
 /// ports closed, so its session and tunnels see it absent; one that comes
 /// back gets new ports for the same session, and its tracker reads it in
-/// full; a new one is served like those found at start.
+/// full; a new one is served like those found at start. Returns only if the
+/// watcher stops.
 async fn hotplug(
     cli: &Cli,
     cfg: &Config,
     registry: &Registry,
     tracker_cfg: &TrackerConfig,
     mut changes: tokio::sync::mpsc::UnboundedReceiver<SetupEvent>,
-    mut guards: HashMap<String, PortGuard>,
+    mut guards: HashMap<String, (String, PortGuard)>,
 ) {
     let mut presence = platform::Presence::default();
-    while let Some(first) = changes.recv().await {
-        let mut events = vec![first];
-        while let Ok(e) = changes.try_recv() {
-            events.push(e);
+    // NTs on USB but not served (yet): since when.
+    let mut waiting: HashMap<String, tokio::time::Instant> = HashMap::new();
+    // The first pass picks up NTs that did not answer at start.
+    let mut first = true;
+    loop {
+        let mut bounced = HashSet::new();
+        if !first {
+            let retrying = waiting.values().any(|t| t.elapsed() < RETRY_FOR);
+            tokio::select! {
+                e = changes.recv() => {
+                    let Some(e) = e else { return };
+                    let mut events = vec![e];
+                    while let Ok(e) = changes.try_recv() {
+                        events.push(e);
+                    }
+                    bounced = presence.events(events);
+                }
+                () = tokio::time::sleep(RETRY_EVERY), if retrying => {}
+            }
         }
+        first = false;
         let nts = match ports(cli, cfg) {
-            Ok(listed) => presence.update(events, listed),
+            Ok(listed) => presence.present(listed),
             Err(e) => {
                 warn!(error = %e, "cannot list MIDI ports after a setup change");
                 continue;
             }
         };
-        let present: HashSet<String> = nts.iter().map(UsbNt::identity).collect();
-        debug!(nts = ?present, "MIDI setup changed");
-        guards.retain(|identity, _| {
-            let here = present.contains(identity);
+        let present: HashMap<String, &UsbNt> = nts.iter().map(|n| (n.identity(), n)).collect();
+        debug!(nts = ?present.keys().collect::<Vec<_>>(), "MIDI setup checked");
+        // Gone, or gone and back already: either way the old ports are dead.
+        guards.retain(|identity, (input, _)| {
+            let here = present.contains_key(identity) && !bounced.contains(input);
             if !here {
                 info!(%identity, "NT unplugged");
             }
             here
         });
-        for nt in nts {
+        waiting.retain(|identity, _| present.contains_key(identity));
+        for nt in &nts {
             let identity = nt.identity();
             if guards.contains_key(&identity) {
                 continue;
             }
-            if let Some(entry) = registry.by_identity(&identity) {
-                match platform::reopen(&nt, &entry.session) {
+            if bounced.contains(&nt.input_id) {
+                // Plugged in again: a fresh start.
+                waiting.remove(&identity);
+            }
+            let since = *waiting
+                .entry(identity.clone())
+                .or_insert_with(tokio::time::Instant::now);
+            if since.elapsed() >= RETRY_FOR {
+                // Given up until it is plugged in again.
+                continue;
+            }
+            let guard = if let Some(entry) = registry.by_identity(&identity) {
+                match platform::reopen(nt, &entry.session) {
                     Ok(guard) => {
                         info!(name = %entry.name, %identity, "NT plugged in again");
-                        guards.insert(identity, guard);
+                        Some(guard)
                     }
-                    Err(e) => warn!(name = %entry.name, error = %e, "cannot reopen NT"),
+                    Err(e) => {
+                        warn!(name = %entry.name, error = %e, "cannot reopen NT; trying again");
+                        None
+                    }
                 }
-            } else if let Some((entry, guard)) = admit(cli, cfg, &nt, registry, tracker_cfg).await {
-                guards.insert(identity, guard);
-                registry.add(entry);
+            } else {
+                admit(cli, cfg, nt, registry, tracker_cfg)
+                    .await
+                    .map(|(entry, guard)| {
+                        registry.add(entry);
+                        guard
+                    })
+            };
+            if let Some(guard) = guard {
+                waiting.remove(&identity);
+                guards.insert(identity, (nt.input_id.clone(), guard));
             }
         }
     }

@@ -8,7 +8,7 @@ use crate::edit::EditRequest;
 use crate::model::{Change, Changes, EventLog, NtInfo, NtModel, Preset, Slot, Source, diff};
 use crate::protocol::SlotHeader;
 use crate::reader::{PROGRAM_PARAMETER, ReadError, Reader, ShapeCache, has_dynamic_shape};
-use crate::session::{Health, Priority, Session};
+use crate::session::{Health, Priority, Session, SessionError};
 use crate::view::ToolError;
 use serde_json::Value as Json;
 use std::collections::BTreeSet;
@@ -54,16 +54,20 @@ enum Command {
 
 impl Command {
     /// Answer without doing the work: the tracker has stopped or could not
-    /// read the NT.
-    fn fail(self, e: ReadError) {
+    /// read the NT. Edits and tunnel writes no longer wait, so sweeps need
+    /// not give way to them.
+    fn fail(self, e: ReadError, waiting: &AtomicUsize) {
         match self {
             Command::Refresh(r) => {
                 let _ = r.send(Err(e));
             }
             Command::Edit(_, r) => {
+                waiting.fetch_sub(1, Ordering::SeqCst);
                 let _ = r.send(Err(ToolError::from_read(&e)));
             }
-            Command::Tunnel(_) => {}
+            Command::Tunnel(_) => {
+                waiting.fetch_sub(1, Ordering::SeqCst);
+            }
         }
     }
 }
@@ -255,8 +259,10 @@ impl Tracker {
                 Err(e) => {
                     warn!(error = %e, "initial read of the NT failed; retrying");
                     if self.session.health() == Health::Closed {
+                        // Whatever went wrong first, the NT is now absent.
+                        let absent = ReadError::Session(SessionError::Closed);
                         for c in std::mem::take(&mut waiting) {
-                            c.fail(e.clone());
+                            c.fail(absent.clone(), &self.edits_waiting);
                         }
                         // Gone before it was read: wait for it to come back.
                         loop {
@@ -268,7 +274,7 @@ impl Tracker {
                                     break;
                                 }
                                 req = commands.recv() => match req {
-                                    Some(c) => c.fail(e.clone()),
+                                    Some(c) => c.fail(absent.clone(), &self.edits_waiting),
                                     None => return,
                                 },
                             }
@@ -300,7 +306,10 @@ impl Tracker {
         );
         sweep.set_missed_tick_behavior(MissedTickBehavior::Delay);
         structure.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut last = *health.borrow();
+        // The initial read just worked: anything else since is news.
+        let mut last = Health::Responsive;
+        let mut ports = self.session.watch_ports();
+        ports.mark_unchanged();
         loop {
             tokio::select! {
                 // A waiting edit or refresh goes before the next sweep.
@@ -326,29 +335,53 @@ impl Tracker {
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 },
+                // New ports: the NT went away and came back, though its
+                // health may not have shown it (a reboot is ~250 ms).
+                changed = ports.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    ports.borrow_and_update();
+                    if last != Health::Closed {
+                        self.health_now(Health::Closed, &mut last).await;
+                    }
+                    let now = *health.borrow_and_update();
+                    self.health_now(now, &mut last).await;
+                }
                 changed = health.changed() => {
                     if changed.is_err() {
                         return;
                     }
                     let now = *health.borrow_and_update();
-                    if now != last {
-                        let state = match now {
-                            Health::Responsive => "responsive",
-                            Health::Unresponsive => "unresponsive",
-                            Health::Closed => "absent",
-                        };
-                        self.record(Source::Outside, vec![Change::Health { state: state.into() }]);
-                        // Back from silence or from being unplugged: anything
-                        // may have changed meanwhile (spec §11), so read it
-                        // all and report the differences.
-                        if last != Health::Responsive && now == Health::Responsive {
-                            self.needs_full_read = true;
-                            self.sweep_logged(true).await;
-                        }
-                        last = now;
-                    }
+                    self.health_now(now, &mut last).await;
                 }
             }
+        }
+    }
+
+    /// Record a change of health. Back from silence or from being unplugged,
+    /// anything may have changed meanwhile (spec §11): read it all and report
+    /// the differences.
+    async fn health_now(&mut self, now: Health, last: &mut Health) {
+        if now == *last {
+            return;
+        }
+        let state = match now {
+            Health::Responsive => "responsive",
+            Health::Unresponsive => "unresponsive",
+            Health::Closed => "absent",
+        };
+        self.record(
+            Source::Outside,
+            vec![Change::Health {
+                state: state.into(),
+            }],
+        );
+        let back = *last != Health::Responsive && now == Health::Responsive;
+        *last = now;
+        if back {
+            self.needs_full_read = true;
+            self.sweep_logged(true).await;
         }
     }
 

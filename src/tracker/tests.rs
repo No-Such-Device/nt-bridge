@@ -2213,3 +2213,64 @@ async fn an_unplugged_nt_is_absent_and_read_in_full_when_it_returns() {
         "the full read on return reports what changed while it was away"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_nt_absent_before_its_first_read_fails_edits_and_is_read_on_return() {
+    let sim = sim_with(vec![clock_slot()]);
+    let (h, nt) = start(sim.clone(), TrackerConfig::default());
+    // Unplugged before the tracker has run at all.
+    nt.unplug();
+    let e = edit(&h, None, Edit::RenamePreset { name: "x".into() })
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "nt_absent", "{e:?}");
+    h.tunnel_changed(Scope::Values(0));
+    sleep(Duration::from_secs(3)).await;
+    nt.replug();
+    h.ready().await.unwrap();
+    // Sweeps run: nothing failed while absent is still counted as waiting.
+    let rev = h.current().unwrap().revision;
+    sim.lock().unwrap().slots[0].values[0] = 444;
+    let c = wait_for_change(&h, rev, Duration::from_secs(5)).await;
+    assert!(
+        c.events
+            .iter()
+            .any(|e| matches!(&e.change, Change::ValueChanged { new, .. } if new.raw == 444)),
+        "{c:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reboot_too_quick_to_see_is_absent_and_back_with_a_full_read() {
+    let sim = sim_with(vec![clock_slot()]);
+    let (h, nt) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    sim.lock().unwrap().slots[0].values[0] = 444;
+    nt.replug();
+    let c = wait_for_change(&h, 0, Duration::from_secs(5)).await;
+    let health: Vec<&Change> = c
+        .events
+        .iter()
+        .map(|e| &e.change)
+        .filter(|c| matches!(c, Change::Health { .. }))
+        .collect();
+    assert_eq!(
+        health,
+        [
+            &Change::Health {
+                state: "absent".into()
+            },
+            &Change::Health {
+                state: "responsive".into()
+            }
+        ]
+    );
+    sleep(Duration::from_secs(2)).await;
+    assert!(
+        h.changes_since(0)
+            .events
+            .iter()
+            .any(|e| matches!(&e.change, Change::ValueChanged { new, .. } if new.raw == 444)),
+        "the full read reports what changed (quiet() has no sweeps of its own)"
+    );
+}

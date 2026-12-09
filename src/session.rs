@@ -177,6 +177,7 @@ struct Job {
 #[derive(Clone)]
 pub struct Session {
     jobs: mpsc::UnboundedSender<Job>,
+    ports: watch::Receiver<u64>,
     /// New ports for an NT that came back (hotplug).
     attach: mpsc::UnboundedSender<Port>,
     health: watch::Receiver<Health>,
@@ -199,6 +200,7 @@ impl Session {
         let (health_tx, health) = watch::channel(Health::Responsive);
         let (id_tx, id) = watch::channel(sysex_id);
         let (busy_tx, busy) = watch::channel(None);
+        let (ports_tx, ports) = watch::channel(0u64);
         let (other, _) = broadcast::channel(1024);
         let task = Task {
             out,
@@ -216,6 +218,7 @@ impl Session {
             id_tx,
             health_tx,
             busy_tx,
+            ports_tx,
             other: other.clone(),
             last_write: None,
             long_next: false,
@@ -225,12 +228,19 @@ impl Session {
         tokio::spawn(task.run());
         Session {
             jobs,
+            ports,
             attach,
             health,
             busy,
             id,
             other,
         }
+    }
+
+    /// Counts the times new ports were attached: a change means the NT went
+    /// away and came back, even if its health never showed it.
+    pub fn watch_ports(&self) -> watch::Receiver<u64> {
+        self.ports.clone()
     }
 
     /// Give a session whose NT went away the ports of its return. Requests
@@ -324,6 +334,8 @@ struct Task {
     id_tx: watch::Sender<u8>,
     busy_tx: watch::Sender<Option<std::time::SystemTime>>,
     health_tx: watch::Sender<Health>,
+    /// Bumped each time new ports are attached.
+    ports_tx: watch::Sender<u64>,
     other: broadcast::Sender<MidiMessage>,
     last_write: Option<Instant>,
     long_next: bool,
@@ -354,8 +366,8 @@ impl Task {
             }
             // The NT was replugged before its old port was seen to close.
             if let Ok((out, input)) = self.attach_rx.try_recv() {
-                self.fail_queued(SessionError::Closed, true);
                 self.reattach(out, input);
+                continue;
             }
             if let Some(job) = self.next_job() {
                 self.run_job(job).await;
@@ -377,6 +389,7 @@ impl Task {
                     }
                     None => self.close_input(),
                 },
+                Some((out, input)) = self.attach_rx.recv() => self.reattach(out, input),
                 _ = sleep_until(ping_at), if unresponsive => self.ping().await,
             }
         }
@@ -386,7 +399,12 @@ impl Task {
         *self.health_tx.borrow()
     }
 
+    /// New ports: whatever was waiting on the old ones fails as absent, and
+    /// watchers of `ports` learn of the new connection even if they never
+    /// saw the session closed (a reboot takes the NT away for ~250 ms).
     fn reattach(&mut self, out: Box<dyn MidiOut>, input: mpsc::UnboundedReceiver<Vec<u8>>) {
+        self.set_health(Health::Closed);
+        self.fail_queued(SessionError::Closed, true);
         self.out = out;
         self.input = input;
         self.input_closed = false;
@@ -398,6 +416,7 @@ impl Task {
         self.last_ping = Instant::now();
         self.busy_tx.send_replace(None);
         info!(sysex_id = self.id, "NT ports attached again");
+        self.ports_tx.send_modify(|n| *n += 1);
         self.set_health(Health::Responsive);
     }
 
@@ -1495,5 +1514,28 @@ pub(crate) mod tests {
         .expect("back")
         .unwrap();
         assert!(version().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn new_ports_before_the_old_ones_close_still_count_as_a_return() {
+        let (session, nt) = fake(0, SessionConfig::default(), |id, cmd, _, _| {
+            if cmd == 0x22 {
+                now(id, 0x32, b"v1.21.0\0")
+            } else {
+                vec![]
+            }
+        });
+        let version = || session.request(Request::new(0x22, &[]), Priority::Client);
+        assert!(version().await.is_ok());
+        let mut ports = session.watch_ports();
+        // Idle, old input still open: the attach is taken at once.
+        nt.replug();
+        tokio::time::timeout(Duration::from_secs(5), ports.changed())
+            .await
+            .expect("new ports seen")
+            .unwrap();
+        assert_eq!(*ports.borrow(), 1);
+        assert_eq!(session.health(), Health::Responsive);
+        assert!(version().await.is_ok(), "requests go to the new ports");
     }
 }

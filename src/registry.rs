@@ -156,3 +156,41 @@ impl Registry {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::SessionConfig;
+    use crate::session::tests::fake;
+
+    fn nt(name: &str, identity: &str) -> NtEntry {
+        let (session, _) = fake(0, SessionConfig::default(), |_, _, _, _| vec![]);
+        NtEntry {
+            name: name.into(),
+            identity: identity.into(),
+            port: "disting NT".into(),
+            firmware: "1.21.0".into(),
+            session,
+            model: Some(ModelHandle::pending()),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_registry_grows_as_nts_arrive() {
+        let r = Registry::default();
+        assert_eq!(r.find(None).err().unwrap().code, code::NT_ABSENT);
+        r.add(nt("nt-0077", "11112-0077"));
+        assert_eq!(r.find(None).unwrap().name, "nt-0077", "the only one");
+        r.add(nt("left", "11112-0099"));
+        assert_eq!(
+            r.find(None).err().unwrap().code,
+            code::NOT_FOUND,
+            "now name one"
+        );
+        assert_eq!(r.find(Some("left")).unwrap().identity, "11112-0099");
+        assert_eq!(r.find(Some("11112-0077")).unwrap().name, "nt-0077");
+        assert_eq!(r.by_identity("11112-0099").unwrap().name, "left");
+        assert!(r.by_identity("nope").is_none());
+        assert_eq!(r.all().len(), 2);
+    }
+}

@@ -69,6 +69,18 @@ impl ModelHandle {
         self.log.lock().expect("event log poisoned").since(revision)
     }
 
+    /// A handle to a fixed model, with no tracker behind it.
+    #[cfg(test)]
+    pub(crate) fn fixed(model: NtModel) -> ModelHandle {
+        let (_, model_rx) = watch::channel(Some(Arc::new(model)));
+        let (refresh, _) = mpsc::unbounded_channel();
+        ModelHandle {
+            model: model_rx,
+            log: Arc::new(Mutex::new(EventLog::new(10))),
+            refresh,
+        }
+    }
+
     /// Re-read everything now. Returns the revision afterwards.
     pub async fn refresh(&self) -> Result<u64, ReadError> {
         let (tx, rx) = oneshot::channel();

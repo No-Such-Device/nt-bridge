@@ -2,10 +2,15 @@
 //! usable from elsewhere. See `docs/spec/v1.md`.
 
 pub mod codec;
+pub mod config;
 pub mod discovery;
+pub mod mcp;
 pub mod model;
 pub mod platform;
 pub mod protocol;
 pub mod reader;
+pub mod registry;
+pub mod server;
 pub mod session;
 pub mod tracker;
+pub mod view;

@@ -1,0 +1,163 @@
+use super::*;
+use axum::body::{Body, to_bytes};
+use axum::http::Request as HttpRequest;
+use tower::ServiceExt;
+
+fn cfg(listen: &str, token: Option<&str>) -> ServeConfig {
+    ServeConfig {
+        listen: listen.parse().unwrap(),
+        token: token.map(Into::into),
+        max_body: body_limit(8 << 20),
+    }
+}
+
+async fn get(app: &Router, path: &str, token: Option<&str>) -> (StatusCode, Value) {
+    let mut req = HttpRequest::get(path).header(header::HOST, "127.0.0.1:3848");
+    if let Some(t) = token {
+        req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    let res = app
+        .clone()
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let body = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}
+
+#[test]
+fn a_token_is_required_beyond_loopback() {
+    assert!(check(&cfg("127.0.0.1:3848", None)).is_ok());
+    assert!(check(&cfg("[::1]:3848", None)).is_ok());
+    let e = check(&cfg("0.0.0.0:3848", None)).unwrap_err();
+    assert!(e.to_string().contains("needs a token"));
+    assert!(check(&cfg("192.168.1.5:3848", Some("s3cret"))).is_ok());
+    assert!(check(&cfg("127.0.0.1:3848", Some(""))).is_err());
+}
+
+#[test]
+fn body_limit_fits_base64_plus_a_mebibyte() {
+    assert_eq!(body_limit(3), 4 + (1 << 20));
+    assert_eq!(body_limit(8 << 20), 11_184_812 + (1 << 20));
+}
+
+#[tokio::test]
+async fn nts_lists_without_a_token_on_loopback() {
+    let reg = crate::mcp::tests::registry(true);
+    let app = router(reg, &cfg("127.0.0.1:3848", None), CancellationToken::new());
+    let (status, v) = get(&app, "/nts", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        v,
+        json!([{ "name": "nt-0077", "identity": "11112-0077", "firmware": "1.21.0", "status": "connected" }])
+    );
+}
+
+#[tokio::test]
+async fn bearer_token_guards_every_route() {
+    let reg = crate::mcp::tests::registry(true);
+    let app = router(
+        reg,
+        &cfg("0.0.0.0:3848", Some("s3cret")),
+        CancellationToken::new(),
+    );
+    assert_eq!(get(&app, "/nts", None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        get(&app, "/nts", Some("wrong")).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(get(&app, "/mcp", None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(get(&app, "/nts", Some("s3cret")).await.0, StatusCode::OK);
+}
+
+/// The JSON-RPC result from an SSE or JSON response body.
+fn rpc_result(body: &[u8]) -> Value {
+    let text = String::from_utf8_lossy(body);
+    text.lines()
+        .filter_map(|l| l.strip_prefix("data:"))
+        .filter_map(|d| serde_json::from_str::<Value>(d.trim()).ok())
+        .find(|v| v.get("result").is_some() || v.get("error").is_some())
+        .or_else(|| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| panic!("no JSON-RPC reply in {text}"))
+}
+
+#[tokio::test]
+async fn mcp_session_lists_tools_and_calls_one() {
+    let reg = crate::mcp::tests::registry(true);
+    let app = router(reg, &cfg("127.0.0.1:3848", None), CancellationToken::new());
+    let post = |body: Value, session: Option<String>| {
+        let mut req = HttpRequest::post("/mcp")
+            .header(header::HOST, "127.0.0.1:3848")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream");
+        if let Some(s) = session {
+            req = req
+                .header("mcp-session-id", s)
+                .header("mcp-protocol-version", "2025-11-25");
+        }
+        req.body(Body::from(body.to_string())).unwrap()
+    };
+    let res = app
+        .clone()
+        .oneshot(post(
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                "protocolVersion":"2025-11-25","capabilities":{},
+                "clientInfo":{"name":"test","version":"0"}}}),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let session = res
+        .headers()
+        .get("mcp-session-id")
+        .expect("a session id")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let init = rpc_result(&to_bytes(res.into_body(), 1 << 20).await.unwrap());
+    assert_eq!(init["result"]["serverInfo"]["name"], "nt-bridge");
+
+    let res = app
+        .clone()
+        .oneshot(post(
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            Some(session.clone()),
+        ))
+        .await
+        .unwrap();
+    assert!(res.status().is_success());
+
+    let res = app
+        .clone()
+        .oneshot(post(
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+                "name":"show_preset","arguments":{}}}),
+            Some(session),
+        ))
+        .await
+        .unwrap();
+    let v = rpc_result(&to_bytes(res.into_body(), 1 << 20).await.unwrap());
+    assert_eq!(v["result"]["structuredContent"]["name"], "Huron");
+    assert_eq!(v["result"]["isError"], false);
+}
+
+#[tokio::test]
+async fn mcp_refuses_a_foreign_host_on_loopback() {
+    let reg = crate::mcp::tests::registry(true);
+    let app = router(reg, &cfg("127.0.0.1:3848", None), CancellationToken::new());
+    let req = HttpRequest::post("/mcp")
+        .header(header::HOST, "evil.example")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .body(Body::from(
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                "protocolVersion":"2025-11-25","capabilities":{},
+                "clientInfo":{"name":"test","version":"0"}}})
+            .to_string(),
+        ))
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    assert!(res.status().is_client_error(), "{}", res.status());
+}

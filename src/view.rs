@@ -1,0 +1,482 @@
+//! What the read tools show (spec §8): JSON views of an NT model, with
+//! display text, parameter addressing, `expect` checks, paging and the
+//! structured errors. Pure functions over the model; no I/O.
+
+use crate::model::{Changes, NtModel, Slot, Source};
+use crate::protocol::{io, unit};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+/// A structured tool error: `{code, message, current?}`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolError {
+    pub code: &'static str,
+    pub message: String,
+    pub current: Option<Value>,
+}
+
+pub mod code {
+    pub const NOT_FOUND: &str = "not_found";
+    pub const STALE_EXPECTATION: &str = "stale_expectation";
+    pub const NT_ABSENT: &str = "nt_absent";
+    pub const NT_UNRESPONSIVE: &str = "nt_unresponsive";
+    pub const NT_UNSUPPORTED: &str = "nt_unsupported";
+    pub const NT_ERROR: &str = "nt_error";
+}
+
+impl ToolError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> ToolError {
+        ToolError {
+            code,
+            message: message.into(),
+            current: None,
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut v = json!({ "code": self.code, "message": self.message });
+        if let Some(c) = &self.current {
+            v["current"] = c.clone();
+        }
+        v
+    }
+}
+
+/// What the caller expects at a slot (spec §5.2). If the slot holds
+/// something else, the call is refused.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct Expect {
+    /// Algorithm GUID, e.g. "clck".
+    pub guid: String,
+    /// Specification values; omit to accept any.
+    pub specifications: Option<Vec<i32>>,
+}
+
+/// A parameter by number, or by name plus occurrence (names repeat in
+/// multi-channel algorithms).
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct ParamRef {
+    /// Parameter number within the slot.
+    pub parameter: Option<u16>,
+    /// Parameter name (case-insensitive); used when `parameter` is omitted.
+    pub name: Option<String>,
+    /// Which occurrence of `name`, from 1. Default 1.
+    pub occurrence: Option<u32>,
+}
+
+/// A page of a longer list.
+#[derive(Debug, Clone, Copy)]
+pub struct Paging {
+    pub offset: usize,
+    pub limit: usize,
+}
+
+impl Paging {
+    pub fn new(offset: Option<usize>, limit: Option<usize>, default_limit: usize) -> Paging {
+        Paging {
+            offset: offset.unwrap_or(0),
+            limit: limit.unwrap_or(default_limit).clamp(1, 500),
+        }
+    }
+
+    /// The page of `items`, plus `{total, offset, next_offset?}`.
+    fn apply<T>(&self, items: Vec<T>) -> (Vec<T>, Value) {
+        let total = items.len();
+        let page: Vec<T> = items
+            .into_iter()
+            .skip(self.offset)
+            .take(self.limit)
+            .collect();
+        let end = self.offset + page.len();
+        let mut info = json!({ "total": total, "offset": self.offset });
+        if end < total {
+            info["next_offset"] = json!(end);
+        }
+        (page, info)
+    }
+}
+
+/// The NT's unit text for a unit number (the list from `0x48` starts at
+/// unit 1).
+fn unit_text(model: &NtModel, u: u8) -> Option<&str> {
+    let s = model.unit_strings.get((u as usize).checked_sub(1)?)?.trim();
+    (!s.is_empty()).then_some(s)
+}
+
+/// A parameter's value as the NT would show it.
+pub fn display(model: &NtModel, slot: &Slot, number: u16) -> Option<String> {
+    let p = slot.shape.parameters.get(number as usize)?;
+    let raw = slot.values.get(number as usize)?.raw;
+    if unit::is_string_valued(p.info.unit) {
+        return slot.value_strings.get(&number).cloned();
+    }
+    if p.info.unit == unit::ENUM {
+        return p
+            .enums
+            .get(usize::try_from(raw).ok()?)
+            .map(|s| s.trim().to_string());
+    }
+    let pot = p.info.power_of_ten as usize;
+    let number = if pot == 0 {
+        raw.to_string()
+    } else {
+        let scaled = raw as f64 / 10f64.powi(pot as i32);
+        format!("{scaled:.pot$}")
+    };
+    // The NT's unit strings carry their own spacing (" BPM", "Hz").
+    let suffix = model
+        .unit_strings
+        .get((p.info.unit as usize).wrapping_sub(1))
+        .map_or("", String::as_str);
+    Some(format!("{number}{suffix}").trim_end().to_string())
+}
+
+/// The algorithm's name from the library.
+fn algorithm_name<'a>(model: &'a NtModel, guid: &str) -> Option<&'a str> {
+    model
+        .library
+        .iter()
+        .find(|a| a.guid == guid)
+        .map(|a| a.name.as_str())
+}
+
+/// The slot at `index`, if it matches `expect`.
+pub fn slot<'a>(
+    model: &'a NtModel,
+    index: usize,
+    expect: Option<&Expect>,
+) -> Result<&'a Slot, ToolError> {
+    let Some(s) = model.preset.slots.get(index) else {
+        return Err(ToolError::new(
+            code::NOT_FOUND,
+            format!(
+                "no slot {index}; the preset has {} slots (0–{})",
+                model.preset.slots.len(),
+                model.preset.slots.len().saturating_sub(1)
+            ),
+        ));
+    };
+    if let Some(e) = expect {
+        let specs_ok = e
+            .specifications
+            .as_ref()
+            .is_none_or(|v| *v == s.specifications);
+        if e.guid != s.guid || !specs_ok {
+            return Err(ToolError {
+                code: code::STALE_EXPECTATION,
+                message: format!(
+                    "slot {index} holds {} {:?}, not what was expected",
+                    s.guid, s.specifications
+                ),
+                current: Some(slot_summary(model, index, s)),
+            });
+        }
+    }
+    Ok(s)
+}
+
+/// Resolve a parameter reference to its number.
+pub fn parameter(s: &Slot, r: &ParamRef) -> Result<u16, ToolError> {
+    let count = s.shape.parameters.len();
+    if let Some(n) = r.parameter {
+        return if (n as usize) < count {
+            Ok(n)
+        } else {
+            Err(ToolError::new(
+                code::NOT_FOUND,
+                format!(
+                    "no parameter {n}; slot has {count} (0–{})",
+                    count.saturating_sub(1)
+                ),
+            ))
+        };
+    }
+    let Some(name) = r.name.as_deref() else {
+        return Err(ToolError::new(
+            code::NOT_FOUND,
+            "give a parameter number or a name",
+        ));
+    };
+    let want = name.trim().to_lowercase();
+    let occurrence = r.occurrence.unwrap_or(1).max(1) as usize;
+    let matches: Vec<u16> = s
+        .shape
+        .parameters
+        .iter()
+        .filter(|p| p.info.name.trim().to_lowercase() == want)
+        .map(|p| p.info.number)
+        .collect();
+    if let Some(n) = matches.get(occurrence - 1) {
+        return Ok(*n);
+    }
+    let similar: Vec<&str> = s
+        .shape
+        .parameters
+        .iter()
+        .map(|p| p.info.name.as_str())
+        .filter(|n| n.to_lowercase().contains(&want))
+        .take(10)
+        .collect();
+    let message = if matches.is_empty() {
+        format!("no parameter named \"{name}\" in slot")
+    } else {
+        format!(
+            "\"{name}\" occurs {} times; occurrence {occurrence} does not exist",
+            matches.len()
+        )
+    };
+    Err(ToolError {
+        code: code::NOT_FOUND,
+        message,
+        current: (!similar.is_empty()).then(|| json!({ "similar": similar })),
+    })
+}
+
+fn slot_summary(model: &NtModel, index: usize, s: &Slot) -> Value {
+    json!({
+        "slot": index,
+        "guid": s.guid,
+        "algorithm": algorithm_name(model, &s.guid),
+        "name": s.name,
+        "specifications": s.specifications,
+        "parameters": s.shape.parameters.len(),
+    })
+}
+
+fn io_role(flags: u8) -> Option<&'static str> {
+    if flags & io::OUTPUT_MODE != 0 {
+        Some("output_mode")
+    } else if flags & io::INPUT != 0 {
+        Some(if flags & io::AUDIO != 0 {
+            "audio_input"
+        } else {
+            "cv_input"
+        })
+    } else if flags & io::OUTPUT != 0 {
+        Some(if flags & io::AUDIO != 0 {
+            "audio_output"
+        } else {
+            "cv_output"
+        })
+    } else {
+        None
+    }
+}
+
+fn mapping_json(s: &Slot, number: u16) -> Option<Value> {
+    let mut m = serde_json::to_value(s.mappings.get(&number)?).ok()?;
+    if let Some(o) = m.as_object_mut() {
+        o.remove("raw");
+    }
+    Some(m)
+}
+
+/// One parameter: compact, or with `detail` its whole definition.
+fn parameter_json(model: &NtModel, s: &Slot, number: u16, detail: bool) -> Value {
+    let p = &s.shape.parameters[number as usize];
+    let v = s.values.get(number as usize);
+    let mut o = Map::new();
+    o.insert("number".into(), json!(number));
+    o.insert("name".into(), json!(p.info.name));
+    o.insert("value".into(), json!(v.map(|v| v.raw)));
+    if let Some(d) = display(model, s, number) {
+        o.insert("display".into(), json!(d));
+    }
+    if v.is_some_and(|v| v.disabled) {
+        o.insert("disabled".into(), json!(true));
+    }
+    if detail {
+        o.insert("min".into(), json!(p.info.min));
+        o.insert("max".into(), json!(p.info.max));
+        o.insert("default".into(), json!(p.info.default));
+        if p.info.power_of_ten != 0 {
+            o.insert("power_of_ten".into(), json!(p.info.power_of_ten));
+        }
+        if let Some(u) = unit_text(model, p.info.unit) {
+            o.insert("unit".into(), json!(u));
+        }
+        if !p.enums.is_empty() {
+            let enums: Vec<&str> = p.enums.iter().map(|e| e.trim()).collect();
+            o.insert("enums".into(), json!(enums));
+        }
+        if let Some(r) = io_role(p.info.io_flags) {
+            o.insert("io".into(), json!(r));
+        }
+        if let Some(m) = mapping_json(s, number) {
+            o.insert("mapping".into(), m);
+        }
+        if let Some(links) = s.shape.output_mode_links.get(&number) {
+            o.insert("governs".into(), json!(links));
+        }
+    } else if s.mappings.contains_key(&number) {
+        o.insert("mapped".into(), json!(true));
+    }
+    Value::Object(o)
+}
+
+/// Default bus names, to show only renamed buses.
+fn default_bus_name(model: &NtModel, bus: usize) -> String {
+    let (inputs, outputs) = model
+        .info
+        .io
+        .map_or((12, 8), |l| (l.inputs as usize, l.outputs as usize));
+    if bus <= inputs {
+        format!("Input {bus}")
+    } else if bus <= inputs + outputs {
+        format!("Output {}", bus - inputs)
+    } else {
+        format!("Aux {}", bus - inputs - outputs)
+    }
+}
+
+/// `show_preset`.
+pub fn preset(model: &NtModel) -> Value {
+    let p = &model.preset;
+    let slots: Vec<Value> = p
+        .slots
+        .iter()
+        .enumerate()
+        .map(|(i, s)| slot_summary(model, i, s))
+        .collect();
+    let renamed: Map<String, Value> = p
+        .bus_names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (i + 1, n))
+        .filter(|(bus, n)| **n != default_bus_name(model, *bus))
+        .map(|(bus, n)| (bus.to_string(), json!(n)))
+        .collect();
+    let perf: Vec<Value> = p
+        .perf_items
+        .iter()
+        .map(|i| {
+            json!({
+                "index": i.index, "slot": i.slot, "parameter": i.parameter,
+                "min": i.min, "max": i.max,
+                "upper_label": i.upper_label, "lower_label": i.lower_label,
+            })
+        })
+        .collect();
+    json!({
+        "revision": model.revision,
+        "name": p.name,
+        "slots": slots,
+        "renamed_buses": renamed,
+        "perf_page": perf,
+    })
+}
+
+/// `show_slot`: the slot and a page of its parameters.
+pub fn slot_view(model: &NtModel, index: usize, s: &Slot, detail: bool, paging: Paging) -> Value {
+    let numbers: Vec<u16> = (0..s.shape.parameters.len() as u16).collect();
+    let (page, info) = paging.apply(numbers);
+    let parameters: Vec<Value> = page
+        .into_iter()
+        .map(|n| parameter_json(model, s, n, detail))
+        .collect();
+    let mut v = slot_summary(model, index, s);
+    v["revision"] = json!(model.revision);
+    v["parameters_page"] = info;
+    v["parameter_list"] = json!(parameters);
+    if detail {
+        v["pages"] = json!(s.shape.pages);
+        if let Some(style) = &s.style {
+            v["visual_style"] = json!(style);
+        }
+    }
+    v
+}
+
+/// `show_parameter`.
+pub fn parameter_view(model: &NtModel, index: usize, s: &Slot, number: u16) -> Value {
+    let mut v = parameter_json(model, s, number, true);
+    v["revision"] = json!(model.revision);
+    v["slot"] = json!(index);
+    let page = s
+        .shape
+        .pages
+        .iter()
+        .find(|p| p.parameters.contains(&number))
+        .map(|p| p.name.clone());
+    if let Some(page) = page {
+        v["page"] = json!(page);
+    }
+    v
+}
+
+/// `search_parameters`: parameters whose name contains `query`.
+pub fn search(model: &NtModel, query: &str, only_slot: Option<usize>, paging: Paging) -> Value {
+    let want = query.trim().to_lowercase();
+    let mut hits = Vec::new();
+    for (i, s) in model.preset.slots.iter().enumerate() {
+        if only_slot.is_some_and(|o| o != i) {
+            continue;
+        }
+        for p in &s.shape.parameters {
+            if p.info.name.to_lowercase().contains(&want) {
+                let mut v = parameter_json(model, s, p.info.number, false);
+                v["slot"] = json!(i);
+                v["slot_name"] = json!(s.name);
+                hits.push(v);
+            }
+        }
+    }
+    let (page, info) = paging.apply(hits);
+    json!({ "revision": model.revision, "page": info, "matches": page })
+}
+
+/// `list_algorithms`: the library, optionally filtered by name or GUID.
+pub fn algorithms(model: &NtModel, query: Option<&str>, paging: Paging) -> Value {
+    let want = query.map(|q| q.trim().to_lowercase());
+    let items: Vec<Value> = model
+        .library
+        .iter()
+        .filter(|a| {
+            want.as_deref().is_none_or(|w| {
+                a.name.to_lowercase().contains(w) || a.guid.to_lowercase().contains(w)
+            })
+        })
+        .map(|a| {
+            let mut v = json!({ "guid": a.guid, "name": a.name });
+            if !a.specifications.is_empty() {
+                v["specifications"] = json!(a.specifications);
+            }
+            if a.is_plugin {
+                v["plugin"] = json!(true);
+                v["loaded"] = json!(a.is_loaded);
+                if let Some(f) = &a.filename {
+                    v["filename"] = json!(f);
+                }
+            }
+            v
+        })
+        .collect();
+    let (page, info) = paging.apply(items);
+    json!({ "revision": model.revision, "page": info, "algorithms": page })
+}
+
+/// `changes_since`: `{revision, events: [{revision, kind, source, …}], truncated}`.
+pub fn changes(c: &Changes) -> Value {
+    let events: Vec<Value> = c
+        .events
+        .iter()
+        .map(|e| {
+            let mut v = serde_json::to_value(&e.change).unwrap_or(Value::Null);
+            v["revision"] = json!(e.revision);
+            match &e.source {
+                Source::Client { request } => {
+                    v["source"] = json!("client");
+                    v["request"] = json!(request);
+                }
+                Source::Tunnel => v["source"] = json!("tunnel"),
+                Source::Outside => v["source"] = json!("outside"),
+            }
+            v
+        })
+        .collect();
+    json!({ "revision": c.revision, "events": events, "truncated": c.truncated })
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

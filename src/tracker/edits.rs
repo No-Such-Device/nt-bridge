@@ -3,12 +3,12 @@
 
 use super::{Swept, Tracker};
 use crate::edit::{
-    self, Edit, EditRequest, MappingFields, MappingKind, ValueSpec, change_mapping, section, slot7,
-    wire,
+    self, Edit, EditRequest, MappingFields, MappingKind, StylePatch, ValueSpec, change_mapping,
+    section, slot7, wire,
 };
 use crate::model::{Change, NtModel, Preset, Source, diff};
-use crate::protocol::{PERF_ITEMS, PerfItem, VisualStyle, unit};
-use crate::reader::{ReadError, Reader};
+use crate::protocol::{PERF_ITEMS, PerfItem, unit};
+use crate::reader::{PROGRAM_PARAMETER, ReadError, Reader, has_dynamic_shape};
 use crate::session::{Health, Priority, Request};
 use crate::view::{self, ToolError, code};
 use serde_json::{Value, json};
@@ -20,6 +20,9 @@ const SLOT_NAME_MAX: usize = 23;
 const BUS_NAME_MAX: usize = 11;
 const PRESET_NAME_MAX: usize = 63;
 const LABEL_MAX: usize = 14;
+
+const INDISTINGUISHABLE: &str = "the slots it moved among hold the same algorithm, name and \
+specifications, so the NT shows no difference: the move is not confirmed";
 
 /// How long a structural write may take to show, and how often to look.
 const SETTLE: Duration = Duration::from_secs(3);
@@ -34,13 +37,56 @@ const SETTLE_POLL: Duration = Duration::from_millis(20);
 /// 1.21), and does not answer a header read for a slot that has gone, so a
 /// read-back waits for one of these first.
 enum Until<'a> {
-    /// These algorithms, in this order. Headers are read only once the slot
+    /// These slots, in this order. Headers are read only once the slot
     /// count matches, so every slot read exists.
-    Guids(&'a [String]),
+    Slots(&'a [SlotId]),
     /// Slot `slot` holds these specifications.
     Specs(u8, &'a [i32]),
     /// The library entry `index` is loaded.
     Loaded(u32),
+}
+
+/// A slot as its header shows it: the algorithm, and (when known) the name
+/// and specifications, which tell two of the same algorithm apart.
+#[derive(Debug, Clone, PartialEq)]
+struct SlotId {
+    guid: String,
+    name: Option<String>,
+    specs: Option<Vec<i32>>,
+}
+
+impl SlotId {
+    fn of(s: &crate::model::Slot) -> SlotId {
+        SlotId {
+            guid: s.guid.clone(),
+            name: Some(s.name.clone()),
+            specs: Some(s.specifications.clone()),
+        }
+    }
+
+    fn matches(&self, guid: &str, name: &str, specs: &[i32]) -> bool {
+        self.guid == guid
+            && self.name.as_deref().is_none_or(|n| n == name)
+            && self.specs.as_deref().is_none_or(|s| s == specs)
+    }
+}
+
+fn same_slots(expected: &[SlotId], model: &[crate::model::Slot]) -> bool {
+    expected.len() == model.len()
+        && expected
+            .iter()
+            .zip(model)
+            .all(|(e, s)| e.matches(&s.guid, &s.name, &s.specifications))
+}
+
+/// A read that went unanswered because what it asked about has just gone
+/// (`SessionError::NoReply`) is `None`: still settling.
+fn soft<T>(r: Result<T, ReadError>) -> Result<Option<T>, ToolError> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(ReadError::Session(crate::session::SessionError::NoReply)) => Ok(None),
+        Err(e) => Err(read_err(e)),
+    }
 }
 
 fn read_err(e: ReadError) -> ToolError {
@@ -122,21 +168,21 @@ impl Tracker {
         let reader = Reader::new(&self.session, Priority::Client);
         loop {
             let done = match &until {
-                Until::Guids(expected) => {
+                Until::Slots(expected) => {
                     let n = reader.slot_count().await.map_err(read_err)?.slots as usize;
                     let mut same = n == expected.len();
-                    for (i, g) in expected.iter().enumerate() {
+                    for (i, e) in expected.iter().enumerate() {
                         if !same {
                             break;
                         }
-                        same = reader.slot_header(i as u8).await.map_err(read_err)?.guid == *g;
+                        same = soft(reader.slot_header(i as u8).await)?.is_some_and(|h| {
+                            e.matches(&h.guid, &h.name, h.specifications.as_deref().unwrap_or(&[]))
+                        });
                     }
                     same
                 }
-                Until::Specs(slot, specs) => {
-                    let h = reader.slot_header(*slot).await.map_err(read_err)?;
-                    h.specifications.as_deref() == Some(*specs)
-                }
+                Until::Specs(slot, specs) => soft(reader.slot_header(*slot).await)?
+                    .is_some_and(|h| h.specifications.as_deref() == Some(*specs)),
                 Until::Loaded(index) => reader.algorithm(*index).await.map_err(read_err)?.is_loaded,
             };
             if done {
@@ -166,6 +212,10 @@ impl Tracker {
                 }
             } else if !started {
                 started = n == 0;
+                // A small preset may empty and fill between two looks.
+                if n != 0 && n != count {
+                    return Ok(true);
+                }
             } else if n != 0 || reader.preset_name().await.map_err(read_err)? != name {
                 return Ok(true);
             }
@@ -301,7 +351,7 @@ impl Tracker {
             ValueSpec::Raw(v) => (wire::set_value(slot8, n, v)?, Ok(v)),
             ValueSpec::Scaled(x) => {
                 let v = (x * 10f64.powi(p.info.power_of_ten as i32)).round();
-                if !v.is_finite() || v.abs() > 32767.0 {
+                if !(-32768.0..=32767.0).contains(&v) {
                     return Err(invalid(format!("{x} is out of range")));
                 }
                 (wire::set_value(slot8, n, v as i32)?, Ok(v as i32))
@@ -328,20 +378,42 @@ impl Tracker {
                 return Err(invalid(format!("{} takes a number, not text", p.info.name)));
             }
         };
+        let reshapes = has_dynamic_shape(&s.guid) && p.info.name == PROGRAM_PARAMETER;
         self.send(msg).await?;
-        let session = self.session.clone();
-        let reader = Reader::new(&session, Priority::Client);
-        let values = reader.values(slot8).await.map_err(read_err)?;
-        let strings = reader
-            .value_strings(slot8, &shape)
-            .await
-            .map_err(read_err)?;
+        let changes = if reshapes {
+            // A new program (Lua Script, Three Pot) brings new parameters.
+            self.reread(source).await?
+        } else {
+            let session = self.session.clone();
+            let reader = Reader::new(&session, Priority::Client);
+            let values = reader.values(slot8).await.map_err(read_err)?;
+            if values.len() != shape.parameters.len() {
+                // The parameter list changed under us.
+                self.reread(source).await?
+            } else {
+                let strings = reader
+                    .value_strings(slot8, &shape)
+                    .await
+                    .map_err(read_err)?;
+                let model = self.model_ref()?;
+                let mut new = model.preset.clone();
+                new.slots[slot].values = values;
+                new.slots[slot].value_strings = strings;
+                self.commit(new, source)
+            }
+        };
         let model = self.model_ref()?;
-        let mut new = model.preset.clone();
-        new.slots[slot].values = values;
-        new.slots[slot].value_strings = strings;
-        let changes = self.commit(new, source);
-        let model = self.model_ref()?;
+        if model
+            .preset
+            .slots
+            .get(slot)
+            .is_none_or(|s| s.shape.parameters.len() <= n as usize)
+        {
+            return Err(not_confirmed(
+                format!("slot {slot} no longer has parameter {n}"),
+                json!({ "slots": self.slots_json() }),
+            ));
+        }
         let s = &model.preset.slots[slot];
         let held = s.values.get(n as usize).copied();
         let display = view::display(model, s, n);
@@ -369,7 +441,11 @@ impl Tracker {
         match requested {
             Ok(v) => {
                 out["requested"] = json!(v);
-                let expected = v.clamp(p.info.min, p.info.max);
+                let expected = if p.info.min <= p.info.max {
+                    v.clamp(p.info.min, p.info.max)
+                } else {
+                    v
+                };
                 let held_raw = held.map(|h| h.raw);
                 if held_raw == Some(expected) {
                     if expected != v {
@@ -540,24 +616,35 @@ impl Tracker {
     ) -> Result<Value, ToolError> {
         edit::ascii("slot name", name, SLOT_NAME_MAX)?;
         let slot8 = slot7(slot)?;
-        self.send(wire::slot_name(slot8, name)).await?;
+        // An empty name gives the slot its algorithm's name back. The NT
+        // would keep an empty name (its header then shows none), so the
+        // algorithm's name is written, as a new slot has it.
+        let want = if name.trim().is_empty() {
+            let model = self.model_ref()?;
+            let guid = &model.preset.slots[slot].guid;
+            model
+                .library
+                .iter()
+                .find(|a| a.guid == *guid)
+                .map(|a| a.name.clone())
+                .ok_or_else(|| invalid("this algorithm's own name is not known; give a name"))?
+        } else {
+            name.trim().to_string()
+        };
+        self.send(wire::slot_name(slot8, &want)).await?;
         let header = self.read_header(slot8).await?;
         let model = self.model_ref()?;
         let mut new = model.preset.clone();
         new.slots[slot].name = header.name.clone();
         self.commit(new, source);
-        let mut out = json!({ "slot": slot, "name": header.name, "requested": name });
-        if header.name != name {
-            if !name.is_empty() && name.starts_with(&header.name) {
-                out["shortened"] = json!(true);
-            } else if !name.is_empty() {
-                return Err(not_confirmed(
-                    "the NT shows a different slot name",
-                    json!({ "name": header.name }),
-                ));
-            }
+        // The NT trims names.
+        if header.name != want {
+            return Err(not_confirmed(
+                "the NT shows a different slot name",
+                json!({ "name": header.name }),
+            ));
         }
-        Ok(out)
+        Ok(json!({ "slot": slot, "name": header.name, "requested": name }))
     }
 
     async fn read_header(&self, slot: u8) -> Result<crate::protocol::SlotHeader, ToolError> {
@@ -570,9 +657,10 @@ impl Tracker {
     async fn set_style(
         &mut self,
         slot: usize,
-        style: VisualStyle,
+        patch: StylePatch,
         source: &Source,
     ) -> Result<Value, ToolError> {
+        let style = patch.apply(self.model_ref()?.preset.slots[slot].style)?;
         let slot8 = slot7(slot)?;
         self.send(wire::visual_style(slot8, &style)).await?;
         let header = self.read_header(slot8).await?;
@@ -594,6 +682,17 @@ impl Tracker {
             .as_ref()
             .map(|m| view::preset(m)["slots"].clone())
             .unwrap_or(Value::Null)
+    }
+
+    fn ids(&self) -> Vec<SlotId> {
+        self.model
+            .as_ref()
+            .map(|m| m.preset.slots.iter().map(SlotId::of).collect())
+            .unwrap_or_default()
+    }
+
+    fn slots_now(&self) -> &[crate::model::Slot] {
+        self.model.as_ref().map_or(&[], |m| &m.preset.slots)
     }
 
     fn guids(&self) -> Vec<String> {
@@ -649,6 +748,8 @@ impl Tracker {
             {
                 *e = now;
             }
+            // Loaded even if the add below fails.
+            self.publish();
             if !loaded {
                 return Err(not_confirmed(
                     format!("step \"load plug-in\" failed: {} did not load", entry.name),
@@ -658,12 +759,15 @@ impl Tracker {
             steps.push("load plug-in");
         }
         self.send(wire::add(guid, &specs)?).await?;
-        let mut expected = self.guids();
-        expected.push(guid.to_string());
-        self.settle(Until::Guids(&expected), SETTLE).await?;
+        let mut expected = self.ids();
+        expected.push(SlotId {
+            guid: guid.to_string(),
+            name: None,
+            specs: Some(specs.clone()),
+        });
+        self.settle(Until::Slots(&expected), SETTLE).await?;
         let changes = self.reread(source).await?;
-        let guids = self.guids();
-        if guids.len() != before + 1 || guids.last().map(String::as_str) != Some(guid) {
+        if !same_slots(&expected, self.slots_now()) {
             return Err(not_confirmed(
                 format!(
                     "step \"add\" failed: the NT did not add {} (out of memory?)",
@@ -675,16 +779,21 @@ impl Tracker {
         steps.push("add");
         let mut slot = before;
         let mut all = changes;
+        let mut note = None;
         if let Some(p) = position
             && p < before
         {
             self.send(wire::move_to(slot7(before)?, slot7(p)?)).await?;
-            let mut expected = self.guids();
+            let now = self.ids();
+            let mut expected = now.clone();
             let g = expected.remove(before);
             expected.insert(p, g);
-            self.settle(Until::Guids(&expected), SETTLE).await?;
+            if expected == now {
+                note = Some(INDISTINGUISHABLE);
+            }
+            self.settle(Until::Slots(&expected), SETTLE).await?;
             all.extend(self.reread(source).await?);
-            if self.guids().get(p).map(String::as_str) != Some(guid) {
+            if !same_slots(&expected, self.slots_now()) {
                 return Err(not_confirmed(
                     format!(
                         "step \"move\" failed: {} stayed at slot {before}",
@@ -696,14 +805,19 @@ impl Tracker {
             steps.push("move");
             slot = p;
         }
-        Ok(json!({
+        let mut out = json!({
             "slot": slot,
             "guid": guid,
             "specifications": specs,
             "steps": steps,
             "slots": self.slots_json(),
             "changes": changes_json(&all),
-        }))
+        });
+        if let Some(n) = note {
+            out["note"] = json!(n);
+            out["confirmed"] = json!(false);
+        }
+        Ok(out)
     }
 
     async fn remove(&mut self, slot: usize, source: &Source) -> Result<Value, ToolError> {
@@ -712,11 +826,11 @@ impl Tracker {
             return Err(invalid("no such slot"));
         }
         self.send(wire::remove(slot7(slot)?)).await?;
-        let mut expected = before.clone();
+        let mut expected = self.ids();
         expected.remove(slot);
-        self.settle(Until::Guids(&expected), SETTLE).await?;
+        self.settle(Until::Slots(&expected), SETTLE).await?;
         let changes = self.reread(source).await?;
-        if self.guids() != expected {
+        if !same_slots(&expected, self.slots_now()) {
             return Err(not_confirmed(
                 "the NT did not remove the algorithm",
                 json!({ "slots": self.slots_json() }),
@@ -733,7 +847,7 @@ impl Tracker {
         to: usize,
         source: &Source,
     ) -> Result<Value, ToolError> {
-        let before = self.guids();
+        let before = self.ids();
         if to >= before.len() {
             return Err(invalid(format!(
                 "to must be 0–{}",
@@ -743,13 +857,22 @@ impl Tracker {
         if to == slot {
             return Ok(json!({ "slot": to, "slots": self.slots_json(), "changes": [] }));
         }
-        self.send(wire::move_to(slot7(slot)?, slot7(to)?)).await?;
         let mut expected = before.clone();
         let g = expected.remove(slot);
         expected.insert(to, g);
-        self.settle(Until::Guids(&expected), SETTLE).await?;
+        if expected == before {
+            // Nothing the NT shows can confirm it; the move is still made.
+            self.send(wire::move_to(slot7(slot)?, slot7(to)?)).await?;
+            let changes = self.reread(source).await?;
+            return Ok(json!({
+                "slot": to, "confirmed": false, "note": INDISTINGUISHABLE,
+                "slots": self.slots_json(), "changes": changes_json(&changes),
+            }));
+        }
+        self.send(wire::move_to(slot7(slot)?, slot7(to)?)).await?;
+        self.settle(Until::Slots(&expected), SETTLE).await?;
         let changes = self.reread(source).await?;
-        if self.guids() != expected {
+        if !same_slots(&expected, self.slots_now()) {
             return Err(not_confirmed(
                 "the NT did not move the algorithm there",
                 json!({ "slots": self.slots_json() }),
@@ -816,7 +939,8 @@ impl Tracker {
         let mut new = model.preset.clone();
         new.name = held.clone();
         self.commit(new, source);
-        if held != name {
+        // The NT trims names.
+        if held.trim() != name.trim() {
             return Err(not_confirmed(
                 "the NT shows a different preset name",
                 json!({ "name": held }),
@@ -859,7 +983,7 @@ impl Tracker {
 
     async fn new_preset(&mut self, source: &Source) -> Result<Value, ToolError> {
         self.send(wire::new_preset()).await?;
-        self.settle(Until::Guids(&[]), SETTLE).await?;
+        self.settle(Until::Slots(&[]), SETTLE).await?;
         self.reread(source).await?;
         let m = self.model_ref()?;
         if !m.preset.slots.is_empty() {
@@ -895,13 +1019,38 @@ impl Tracker {
         }
         new.bus_names = names;
         let changes = self.commit(new, source);
-        let held = self.model_ref()?.preset.bus_names[bus - 1].clone();
-        if !name.is_empty() && held != name {
+        let held = self
+            .model_ref()?
+            .preset
+            .bus_names
+            .get(bus - 1)
+            .cloned()
+            .unwrap_or_default();
+        // An empty name gives the bus its default name back. The NT keeps
+        // leading spaces.
+        let want = if name.is_empty() {
+            self.info.io.map(|io| default_bus_name(&io, bus))
+        } else {
+            Some(name.trim_end().to_string())
+        };
+        if want.is_some_and(|w| w != held.trim_end()) {
             return Err(not_confirmed(
                 "the NT shows a different bus name",
                 json!({ "bus": bus, "name": held }),
             ));
         }
         Ok(json!({ "bus": bus, "name": held, "changes": changes_json(&changes) }))
+    }
+}
+
+/// A bus's name when it has none of its own: inputs, then outputs, then aux.
+fn default_bus_name(io: &crate::protocol::IoLayout, bus: usize) -> String {
+    let (i, o) = (io.inputs as usize, io.outputs as usize);
+    if bus <= i {
+        format!("Input {bus}")
+    } else if bus <= i + o {
+        format!("Output {}", bus - i)
+    } else {
+        format!("Aux {}", bus - i - o)
     }
 }

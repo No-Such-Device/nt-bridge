@@ -130,6 +130,21 @@ fn write(sim: &mut Sim, cmd: u8, p: &[u8]) {
             if let (Some(sp), Some(val)) = (s.params.get(n), s.values.get_mut(n)) {
                 *val = v.clamp(0, sp.max);
             }
+            // A Lua Script program brings its own parameters.
+            if s.guid == "lua " && n == 0 {
+                let i = s.values[0] as usize % 3;
+                s.strings = vec![(0, ["a.lua", "b.lua", "c.lua"][i])];
+                s.params[1].name = ["Rate", "Depth", "Cutoff"][i];
+            }
+        }
+        0x53 => {
+            let Some(s) = sim.slots.get_mut(p[0] as usize) else {
+                return;
+            };
+            let n = param(p);
+            let t: &'static str = Box::leak(text(&p[4..]).into_boxed_str());
+            s.strings.retain(|(i, _)| *i != n);
+            s.strings.push((n, t));
         }
         0x4D..=0x4F => {
             let Some(s) = sim.slots.get_mut(p[0] as usize) else {
@@ -151,8 +166,8 @@ fn write(sim: &mut Sim, cmd: u8, p: &[u8]) {
         }
         0x51 => {
             if let Some(s) = sim.slots.get_mut(p[0] as usize) {
-                let name = text(&p[1..]);
-                s.extra.custom_name = (!name.is_empty()).then_some(name);
+                // Like the NT: an empty name is kept, and shows as none.
+                s.extra.custom_name = Some(text(&p[1..]));
             }
         }
         0x54 => {
@@ -766,7 +781,7 @@ async fn initial_read_is_retried_until_the_nt_answers() {
 // ---------------------------------------------------------------------------
 // Confirmed changes (spec §6)
 
-use crate::edit::{Edit, EditRequest, MappingFields, MappingKind, MidiType, ValueSpec};
+use crate::edit::{Edit, EditRequest, MappingFields, MappingKind, MidiType, StylePatch, ValueSpec};
 use crate::view::{Expect, ParamRef};
 
 fn quiet() -> TrackerConfig {
@@ -1357,4 +1372,338 @@ async fn a_slot_going_during_a_sweep_is_not_an_unresponsive_nt() {
     );
     assert_eq!(h.current().unwrap().preset.slots.len(), 2);
     assert!(events.iter().all(|e| e.source == Source::Outside));
+}
+
+#[tokio::test(start_paused = true)]
+async fn scaled_values_and_text_parameters() {
+    let mut slot = clock_slot();
+    slot.params.push(SimParam {
+        name: "Label",
+        max: 0,
+        unit: crate::protocol::unit::TEXT_INPUT,
+        enums: vec![],
+    });
+    slot.values.push(0);
+    slot.strings = vec![(2, "old")];
+    let sim = sim_with(vec![slot]);
+    let (h, nt) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    // No power of ten here: the displayed value is the raw one, rounded.
+    let r = edit(&h, None, set(0, 0, ValueSpec::Scaled(1400.6)))
+        .await
+        .unwrap();
+    assert_eq!(r["value"], 1401);
+    let e = edit(&h, None, set(0, 0, ValueSpec::Scaled(f64::NAN)))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "invalid_argument");
+    let r = edit(&h, None, set(0, 2, ValueSpec::Text("Kick bus".into())))
+        .await
+        .unwrap();
+    assert_eq!(r["requested"], "Kick bus");
+    assert!(nt.cmds().contains(&0x53));
+    assert_eq!(
+        h.current().unwrap().preset.slots[0].value_strings[&2],
+        "Kick bus"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn setting_a_lua_program_rereads_the_slot() {
+    let sim = sim_with(vec![lua_slot("a.lua", "Rate")]);
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let r = edit(&h, None, set(0, 0, ValueSpec::Raw(2))).await.unwrap();
+    assert_eq!(r["value"], 2);
+    let m = h.current().unwrap();
+    assert_eq!(m.preset.slots[0].shape.parameters[1].info.name, "Cutoff");
+}
+
+#[tokio::test(start_paused = true)]
+async fn visual_style_patches_merge_with_what_the_slot_has() {
+    let sim = sim_with(vec![clock_slot()]);
+    sim.lock().unwrap().slots[0].extra.style = [3, 0, 1, 0, 2];
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let r = edit(
+        &h,
+        None,
+        Edit::SetVisualStyle {
+            slot: 0,
+            style: StylePatch {
+                line_below: Some(true),
+                ..StylePatch::default()
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        r["visual_style"],
+        serde_json::json!({"left_indent": 3, "right_indent": 0, "line_above": true, "line_below": true, "bracket": 2})
+    );
+    let e = edit(
+        &h,
+        None,
+        Edit::SetVisualStyle {
+            slot: 0,
+            style: StylePatch {
+                left_indent: Some(16),
+                ..StylePatch::default()
+            },
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "invalid_argument");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cv_and_i2c_mappings_and_turning_a_perf_item_off() {
+    let sim = sim_with(vec![clock_slot()]);
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let map = |kind, fields| Edit::SetMapping {
+        slot: 0,
+        parameter: by_number(0),
+        kind,
+        fields,
+    };
+    let r = edit(
+        &h,
+        None,
+        map(
+            MappingKind::Cv,
+            MappingFields {
+                input: Some(5),
+                unipolar: Some(true),
+                delta: Some(10),
+                ..MappingFields::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            r["mapping"]["cv"]["input"].clone(),
+            r["mapping"]["cv"]["delta"].clone()
+        ),
+        (5.into(), 10.into())
+    );
+    let r = edit(
+        &h,
+        None,
+        map(
+            MappingKind::I2c,
+            MappingFields {
+                cc: Some(200),
+                enabled: Some(true),
+                ..MappingFields::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["mapping"]["i2c"]["cc"], 200);
+    assert_eq!(r["mapping"]["cv"]["input"], 5, "other sections kept");
+
+    edit(
+        &h,
+        None,
+        map(
+            MappingKind::PerfPage,
+            MappingFields {
+                item: Some(2),
+                ..MappingFields::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(h.current().unwrap().preset.perf_items.len(), 1);
+    let r = edit(
+        &h,
+        None,
+        map(
+            MappingKind::PerfPage,
+            MappingFields {
+                item: Some(2),
+                enabled: Some(false),
+                ..MappingFields::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["perf_page_item"], serde_json::Value::Null);
+    assert!(h.current().unwrap().preset.perf_items.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn unconfirmable_edits_are_sent_and_say_so() {
+    use crate::edit::{DisplayMode, Remote};
+    let sim = sim_with(vec![clock_slot()]);
+    let (h, nt) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    for e in [
+        Edit::SavePreset { overwrite: false },
+        Edit::SetDisplayMode {
+            mode: DisplayMode::Overview,
+        },
+        Edit::RemoteControl {
+            action: Remote::Press(2),
+        },
+    ] {
+        let r = edit(&h, None, e).await.unwrap();
+        assert_eq!(
+            (r["sent"].clone(), r["confirmed"].clone()),
+            (true.into(), false.into())
+        );
+    }
+    let sent: Vec<Vec<u8>> = nt
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, m)| [0x36, 0x20, 0x78].contains(&m[6]))
+        .map(|(_, m)| m[6..m.len() - 1].to_vec())
+        .collect();
+    assert_eq!(sent, vec![vec![0x36, 1], vec![0x20, 2], vec![0x78, 1, 2]]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn moves_among_identical_slots_cannot_be_confirmed() {
+    let sim = sim_with(vec![clock_slot(), clock_slot(), attn_slot()]);
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let r = edit(&h, None, Edit::MoveAlgorithm { slot: 0, to: 1 })
+        .await
+        .unwrap();
+    assert_eq!(r["confirmed"], false);
+    // A name tells them apart.
+    edit(
+        &h,
+        None,
+        Edit::RenameSlot {
+            slot: 1,
+            name: "Second".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let r = edit(&h, None, Edit::MoveAlgorithm { slot: 1, to: 0 })
+        .await
+        .unwrap();
+    assert!(r.get("confirmed").is_none());
+    assert_eq!(h.current().unwrap().preset.slots[0].name, "Second");
+    // The NT ignores it: not confirmed, though the GUIDs would match.
+    sim.lock().unwrap().ignore_writes = true;
+    let e = edit(&h, None, Edit::MoveAlgorithm { slot: 0, to: 1 })
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "not_confirmed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn name_resets_and_ignored_renames() {
+    let mut slot = attn_slot();
+    slot.params.push(SimParam {
+        name: "Input",
+        max: 2,
+        unit: 1,
+        enums: vec![BUSES],
+    });
+    slot.values.push(1);
+    let sim = sim_with(vec![clock_slot(), slot]);
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    edit(
+        &h,
+        None,
+        Edit::RenameSlot {
+            slot: 0,
+            name: "Mine".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let r = edit(
+        &h,
+        None,
+        Edit::RenameSlot {
+            slot: 0,
+            name: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["name"], "Clock", "the algorithm's own name");
+    edit(
+        &h,
+        None,
+        Edit::RenameBus {
+            bus: 1,
+            name: "Kick ".into(),
+        },
+    )
+    .await
+    .unwrap();
+    sim.lock().unwrap().ignore_writes = true;
+    let e = edit(
+        &h,
+        None,
+        Edit::RenameSlot {
+            slot: 0,
+            name: "Clock 2".into(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "not_confirmed");
+    let e = edit(
+        &h,
+        None,
+        Edit::RenameSlot {
+            slot: 0,
+            name: "Mine".into(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "not_confirmed");
+    let e = edit(
+        &h,
+        None,
+        Edit::RenameBus {
+            bus: 1,
+            name: String::new(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "not_confirmed", "still Kick, not Input 1");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_edit_whose_client_went_away_is_not_made() {
+    let sim = sim_with(vec![clock_slot()]);
+    let (h, nt) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let (tx, rx) = oneshot::channel();
+    drop(rx);
+    h.edits_waiting.fetch_add(1, Ordering::SeqCst);
+    h.commands
+        .send(Command::Edit(
+            Box::new(EditRequest {
+                request: "gone".into(),
+                expect: None,
+                edit: set(0, 0, ValueSpec::Raw(10)),
+            }),
+            tx,
+        ))
+        .unwrap();
+    sleep(Duration::from_millis(100)).await;
+    assert!(!nt.cmds().contains(&0x46));
+    assert_eq!(h.edits_waiting.load(Ordering::SeqCst), 0);
 }

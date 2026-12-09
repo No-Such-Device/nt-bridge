@@ -147,6 +147,22 @@ fn every_tool_has_a_schema() {
         "list_algorithms",
         "changes_since",
         "refresh",
+        "set_parameter",
+        "set_mapping",
+        "rename_slot",
+        "set_visual_style",
+        "add_algorithm",
+        "remove_algorithm",
+        "move_algorithm",
+        "respecify_algorithm",
+        "rename_preset",
+        "load_preset",
+        "new_preset",
+        "rename_bus",
+        "reset_bus_name",
+        "save_preset",
+        "set_display_mode",
+        "remote_control",
     ] {
         assert!(
             names.iter().any(|n| n == want),
@@ -242,4 +258,77 @@ fn read_errors_map_to_codes() {
         "nt_error"
     );
     assert_eq!(c(ReadError::Malformed(0x43)), "nt_error");
+}
+
+#[test]
+fn set_parameter_takes_exactly_one_value() {
+    use crate::edit::ValueSpec;
+    assert_eq!(value_spec(Some(3), None, None).unwrap(), ValueSpec::Raw(3));
+    assert_eq!(
+        value_spec(None, Some(1.5), None).unwrap(),
+        ValueSpec::Scaled(1.5)
+    );
+    assert_eq!(
+        value_spec(None, None, Some("On".into())).unwrap(),
+        ValueSpec::Text("On".into())
+    );
+    for (v, x, t) in [
+        (None, None, None),
+        (Some(1), Some(1.0), None),
+        (Some(1), None, Some("On".to_string())),
+    ] {
+        assert_eq!(value_spec(v, x, t).unwrap_err().code, "invalid_argument");
+    }
+}
+
+#[test]
+fn remote_control_arguments() {
+    use crate::edit::Remote;
+    let args = |control, index, action, amount| RemoteArgs {
+        nt: None,
+        control,
+        index,
+        action,
+        amount,
+    };
+    let ok = |a| remote_action(&a).unwrap();
+    let bad = |a| remote_action(&a).unwrap_err().code;
+    assert_eq!(
+        ok(args(Control::Button, 3, Action::Press, None)),
+        Remote::Press(3)
+    );
+    assert_eq!(
+        ok(args(Control::Button, 3, Action::Release, None)),
+        Remote::Release(3)
+    );
+    assert_eq!(
+        ok(args(Control::Encoder, 1, Action::Turn, Some(-5))),
+        Remote::Turn {
+            encoder: 1,
+            delta: -5
+        }
+    );
+    assert_eq!(
+        ok(args(Control::Pot, 2, Action::Set, Some(4095))),
+        Remote::Pot {
+            pot: 2,
+            value: 4095
+        }
+    );
+    assert_eq!(
+        bad(args(Control::Encoder, 0, Action::Turn, None)),
+        "invalid_argument"
+    );
+    assert_eq!(
+        bad(args(Control::Pot, 0, Action::Set, Some(-1))),
+        "invalid_argument"
+    );
+    assert_eq!(
+        bad(args(Control::Button, 0, Action::Turn, Some(1))),
+        "invalid_argument"
+    );
+    assert_eq!(
+        bad(args(Control::Encoder, 0, Action::Press, None)),
+        "invalid_argument"
+    );
 }

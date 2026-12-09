@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 #[derive(Debug, Clone)]
 pub struct TrackerConfig {
@@ -262,6 +262,12 @@ impl Tracker {
         let mut last = *health.borrow();
         loop {
             tokio::select! {
+                // A waiting edit or refresh goes before the next sweep.
+                biased;
+                req = commands.recv() => match req {
+                    Some(c) => self.command(c).await,
+                    None => return,
+                },
                 _ = sweep.tick() => {
                     let due = std::mem::take(&mut self.structure_due);
                     self.sweep_logged(due).await;
@@ -301,10 +307,6 @@ impl Tracker {
                         last = now;
                     }
                 }
-                req = commands.recv() => match req {
-                    Some(c) => self.command(c).await,
-                    None => return,
-                },
             }
         }
     }
@@ -320,6 +322,12 @@ impl Tracker {
             }
             Command::Edit(req, reply) => {
                 self.edits_waiting.fetch_sub(1, Ordering::SeqCst);
+                // Its client has gone (the request was cancelled): nobody
+                // would learn what the edit did, so it is not made.
+                if reply.is_closed() {
+                    debug!(request = %req.request, "edit dropped: its client went away");
+                    return;
+                }
                 let r = self.apply(*req).await;
                 let _ = reply.send(r);
             }
@@ -418,6 +426,9 @@ impl Tracker {
         let waiting = self.edits_waiting.clone();
         let yield_now = move || give_way && waiting.load(Ordering::SeqCst) > 0;
         let stop: &(dyn Fn() -> bool + Send + Sync) = &yield_now;
+        if stop() {
+            return Ok(Swept::GaveWay);
+        }
         let count = reader.slot_count().await?;
         let name = reader.preset_name().await?;
         let mut headers = Vec::with_capacity(count.slots as usize);

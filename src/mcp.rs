@@ -1,8 +1,9 @@
 //! The Bridge's MCP tools (spec §8). Milestone 3: the read tools, served
 //! from the NT model, plus `refresh`.
 
-use crate::edit::{DisplayMode, Edit, EditRequest, MappingFields, MappingKind, Remote, ValueSpec};
-use crate::protocol::VisualStyle;
+use crate::edit::{
+    DisplayMode, Edit, EditRequest, MappingFields, MappingKind, Remote, StylePatch, ValueSpec,
+};
 use crate::registry::{NtEntry, NtStatus, Registry};
 use crate::view::{self, Expect, Paging, ParamRef, ToolError, code};
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -162,7 +163,8 @@ pub struct RenameSlotArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
     pub slot: usize,
-    /// The slot's display name; empty restores the algorithm's own name.
+    /// The slot's display name, up to 23 printable ASCII characters; empty
+    /// gives it the algorithm's own name back.
     pub name: String,
     pub expect: Option<Expect>,
 }
@@ -172,7 +174,7 @@ pub struct VisualStyleArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
     pub slot: usize,
-    /// Omitted fields keep their current value.
+    /// 0–15. Omitted fields keep their current value.
     pub left_indent: Option<u8>,
     pub right_indent: Option<u8>,
     pub line_above: Option<bool>,
@@ -474,16 +476,9 @@ impl NtMcp {
         Parameters(a): Parameters<SetParameterArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let value = match (a.value, a.scaled, a.text) {
-            (Some(v), None, None) => ValueSpec::Raw(v),
-            (None, Some(x), None) => ValueSpec::Scaled(x),
-            (None, None, Some(t)) => ValueSpec::Text(t),
-            _ => {
-                return reply(Err(ToolError::new(
-                    code::INVALID,
-                    "give exactly one of value, scaled or text",
-                )));
-            }
+        let value = match value_spec(a.value, a.scaled, a.text) {
+            Ok(v) => v,
+            Err(e) => return reply(Err(e)),
         };
         let edit = Edit::SetParameter {
             slot: a.slot,
@@ -535,29 +530,15 @@ impl NtMcp {
         Parameters(a): Parameters<VisualStyleArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let current = self
-            .registry
-            .find(a.nt.as_deref())
-            .and_then(|e| e.model())
-            .ok()
-            .and_then(|m| m.preset.slots.get(a.slot).and_then(|s| s.style));
-        let c = current.unwrap_or(VisualStyle {
-            left_indent: 0,
-            right_indent: 0,
-            line_above: false,
-            line_below: false,
-            bracket: 0,
-        });
-        let style = VisualStyle {
-            left_indent: a.left_indent.unwrap_or(c.left_indent),
-            right_indent: a.right_indent.unwrap_or(c.right_indent),
-            line_above: a.line_above.unwrap_or(c.line_above),
-            line_below: a.line_below.unwrap_or(c.line_below),
-            bracket: a.bracket.unwrap_or(c.bracket),
-        };
         let edit = Edit::SetVisualStyle {
             slot: a.slot,
-            style,
+            style: StylePatch {
+                left_indent: a.left_indent,
+                right_indent: a.right_indent,
+                line_above: a.line_above,
+                line_below: a.line_below,
+                bracket: a.bracket,
+            },
         };
         self.edit(a.nt.as_deref(), request_name(Some(&ctx)), a.expect, edit)
             .await
@@ -745,7 +726,23 @@ impl NtMcp {
     }
 }
 
-fn remote_action(a: &RemoteArgs) -> Result<Remote, ToolError> {
+pub(crate) fn value_spec(
+    value: Option<i32>,
+    scaled: Option<f64>,
+    text: Option<String>,
+) -> Result<ValueSpec, ToolError> {
+    match (value, scaled, text) {
+        (Some(v), None, None) => Ok(ValueSpec::Raw(v)),
+        (None, Some(x), None) => Ok(ValueSpec::Scaled(x)),
+        (None, None, Some(t)) => Ok(ValueSpec::Text(t)),
+        _ => Err(ToolError::new(
+            code::INVALID,
+            "give exactly one of value, scaled or text",
+        )),
+    }
+}
+
+pub(crate) fn remote_action(a: &RemoteArgs) -> Result<Remote, ToolError> {
     let bad = |m: &str| Err(ToolError::new(code::INVALID, m));
     match (a.control, a.action) {
         (Control::Button, Action::Press) => Ok(Remote::Press(a.index)),

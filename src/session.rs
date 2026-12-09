@@ -616,6 +616,9 @@ impl Task {
             if self.answers_ping(id).await {
                 return Err(SessionError::NoReply);
             }
+            if self.input_closed {
+                return Err(SessionError::Closed);
+            }
             self.mark_unresponsive();
             Err(SessionError::Unresponsive)
         } else {

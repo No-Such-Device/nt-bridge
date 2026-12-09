@@ -6,11 +6,10 @@
 
 use nt_bridge::discovery;
 use nt_bridge::edit::{
-    DisplayMode, Edit, EditRequest, MappingFields, MappingKind, MidiType, ValueSpec,
+    DisplayMode, Edit, EditRequest, MappingFields, MappingKind, MidiType, StylePatch, ValueSpec,
 };
 use nt_bridge::model::NtInfo;
 use nt_bridge::platform;
-use nt_bridge::protocol::VisualStyle;
 use nt_bridge::session::{Health, SessionConfig};
 use nt_bridge::tracker::{self, ModelHandle, TrackerConfig};
 use nt_bridge::view::ParamRef;
@@ -317,15 +316,29 @@ async fn main() -> anyhow::Result<()> {
     )
     .await;
     run.step(
+        "reset slot 0's name",
+        Edit::RenameSlot {
+            slot: 0,
+            name: String::new(),
+        },
+    )
+    .await;
+    run.step(
+        "rename slot 0 again",
+        Edit::RenameSlot {
+            slot: 0,
+            name: "Bridge LFO".into(),
+        },
+    )
+    .await;
+    run.step(
         "visual style slot 0",
         Edit::SetVisualStyle {
             slot: 0,
-            style: VisualStyle {
-                left_indent: 1,
-                right_indent: 0,
-                line_above: true,
-                line_below: false,
-                bracket: 0,
+            style: StylePatch {
+                left_indent: Some(1),
+                line_above: Some(true),
+                ..StylePatch::default()
             },
         },
     )

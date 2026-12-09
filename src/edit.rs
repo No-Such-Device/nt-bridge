@@ -59,7 +59,7 @@ pub struct MappingFields {
     pub gate: Option<bool>,
     /// CV: volts for the full range.
     pub volts: Option<u8>,
-    /// CV: delta.
+    /// CV: delta, 0–65535.
     pub delta: Option<i32>,
     /// MIDI: channel 0–15.
     pub channel: Option<u8>,
@@ -107,6 +107,45 @@ pub enum Remote {
     Pot { pot: u8, value: u16 },
 }
 
+/// A visual style change: omitted fields keep the slot's current values
+/// (merged in the tracker, against the model as it is when the edit runs).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StylePatch {
+    pub left_indent: Option<u8>,
+    pub right_indent: Option<u8>,
+    pub line_above: Option<bool>,
+    pub line_below: Option<bool>,
+    pub bracket: Option<u8>,
+}
+
+impl StylePatch {
+    /// The style this patch makes of `current`.
+    pub fn apply(&self, current: Option<VisualStyle>) -> Result<VisualStyle, ToolError> {
+        let c = current.unwrap_or(VisualStyle {
+            left_indent: 0,
+            right_indent: 0,
+            line_above: false,
+            line_below: false,
+            bracket: 0,
+        });
+        let style = VisualStyle {
+            left_indent: self.left_indent.unwrap_or(c.left_indent),
+            right_indent: self.right_indent.unwrap_or(c.right_indent),
+            line_above: self.line_above.unwrap_or(c.line_above),
+            line_below: self.line_below.unwrap_or(c.line_below),
+            bracket: self.bracket.unwrap_or(c.bracket),
+        };
+        // The NT's header carries indents 0–15 (`protocol::slot_header`).
+        if style.left_indent > 15 || style.right_indent > 15 {
+            return Err(invalid("indents are 0–15"));
+        }
+        if style.bracket > 127 {
+            return Err(invalid("bracket is 0–127"));
+        }
+        Ok(style)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Edit {
     SetParameter {
@@ -127,7 +166,7 @@ pub enum Edit {
     },
     SetVisualStyle {
         slot: usize,
-        style: VisualStyle,
+        style: StylePatch,
     },
     AddAlgorithm {
         guid: String,
@@ -338,7 +377,7 @@ pub mod wire {
             Remote::Press(i) if i <= 8 => vec![(0x78, vec![0x01, i])],
             Remote::Release(i) if i <= 8 => vec![(0x78, vec![0x02, i])],
             Remote::Turn { encoder, delta } if encoder <= 1 => {
-                if delta == 0 || delta.abs() > 6400 {
+                if delta == 0 || !(-6400..=6400).contains(&delta) {
                     return Err(invalid("turn by 1–6400 steps, up or down"));
                 }
                 let mut out = Vec::new();
@@ -448,19 +487,26 @@ pub fn change_mapping(
     let v8 = version >= 8;
     match kind {
         MappingKind::Cv => {
-            if let Some(s) = f.source {
-                d[0] = s & 0x7F;
-            }
-            if let Some(i) = f.input {
-                d[1] = i & 0x7F;
+            for (v, at, what) in [
+                (f.source, 0, "source"),
+                (f.input, 1, "input"),
+                (f.volts, 3, "volts"),
+            ] {
+                if let Some(v) = v {
+                    if v > 127 {
+                        return Err(invalid(format!("{what} is 0–127")));
+                    }
+                    d[at] = v;
+                }
             }
             bit(&mut d[2], 1, f.unipolar);
             bit(&mut d[2], 2, f.gate);
-            if let Some(v) = f.volts {
-                d[3] = v & 0x7F;
-            }
             if let Some(delta) = f.delta {
-                put16(&mut d, 4, delta)?;
+                // Read back unsigned (`protocol::mapping`).
+                if !(0..=0xFFFF).contains(&delta) {
+                    return Err(invalid("delta is 0–65535"));
+                }
+                d[4..7].copy_from_slice(&encode16(delta));
             }
         }
         MappingKind::Midi => {

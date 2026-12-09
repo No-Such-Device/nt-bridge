@@ -236,3 +236,102 @@ fn names_must_be_printable_ascii() {
     assert!(ascii("bus name", "Kick drum bus", 11).is_err());
     assert!(ascii("bus name", "Kïck", 11).is_err());
 }
+
+#[test]
+fn encoder_turns_are_bounded() {
+    for delta in [i32::MIN, -6401, 6401, i32::MAX] {
+        assert!(
+            wire::remote(Remote::Turn { encoder: 0, delta }).is_err(),
+            "{delta}"
+        );
+    }
+    let most = wire::remote(Remote::Turn {
+        encoder: 0,
+        delta: -6400,
+    })
+    .unwrap();
+    assert_eq!(most.len(), 100);
+}
+
+#[test]
+fn cv_fields_are_checked_not_wrapped() {
+    let d = vec![0u8; 25];
+    let cv = |f: MappingFields| change_mapping(8, &d, MappingKind::Cv, &f);
+    for f in [
+        MappingFields {
+            input: Some(128),
+            ..Default::default()
+        },
+        MappingFields {
+            source: Some(200),
+            ..Default::default()
+        },
+        MappingFields {
+            volts: Some(128),
+            ..Default::default()
+        },
+        MappingFields {
+            delta: Some(-1),
+            ..Default::default()
+        },
+        MappingFields {
+            delta: Some(65536),
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(cv(f.clone()).unwrap_err().code, "invalid_argument", "{f:?}");
+    }
+    // The whole unsigned range reads back as written.
+    let raw = cv(MappingFields {
+        delta: Some(65535),
+        ..Default::default()
+    })
+    .unwrap();
+    let (_, m) = protocol::mapping(&reply(8, &raw)).unwrap();
+    assert_eq!(m.cv.unwrap().delta, 65535);
+}
+
+#[test]
+fn style_patches_merge_and_check_ranges() {
+    let current = VisualStyle {
+        left_indent: 2,
+        right_indent: 1,
+        line_above: true,
+        line_below: false,
+        bracket: 3,
+    };
+    let s = StylePatch {
+        line_below: Some(true),
+        ..StylePatch::default()
+    }
+    .apply(Some(current))
+    .unwrap();
+    assert_eq!(
+        s,
+        VisualStyle {
+            line_below: true,
+            ..current
+        }
+    );
+    let none = StylePatch::default().apply(None).unwrap();
+    assert_eq!(
+        (none.left_indent, none.bracket, none.line_above),
+        (0, 0, false)
+    );
+    for p in [
+        StylePatch {
+            left_indent: Some(16),
+            ..StylePatch::default()
+        },
+        StylePatch {
+            right_indent: Some(200),
+            ..StylePatch::default()
+        },
+        StylePatch {
+            bracket: Some(128),
+            ..StylePatch::default()
+        },
+    ] {
+        assert!(p.apply(Some(current)).is_err(), "{p:?}");
+    }
+}

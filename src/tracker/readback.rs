@@ -73,9 +73,13 @@ impl Tracker {
                 .is_some_and(|sl| has_dynamic_shape(&sl.guid)),
             _ => false,
         };
-        let quiet = if self.tunnel.iter().any(program) {
+        // After a structural write the slot a value write lands on may be a
+        // new Lua Script slot the model does not hold yet.
+        let structure = self.tunnel.contains(&Scope::Structure);
+        let values = self.tunnel.iter().any(|s| matches!(s, Scope::Values(_)));
+        let quiet = if self.tunnel.iter().any(program) || (structure && values) {
             QUIET_PROGRAM
-        } else if self.tunnel.contains(&Scope::Structure) {
+        } else if structure {
             QUIET_STRUCTURAL
         } else {
             QUIET

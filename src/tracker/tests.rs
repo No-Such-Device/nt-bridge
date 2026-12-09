@@ -2380,3 +2380,35 @@ async fn a_program_chosen_on_the_module_is_read_when_it_loads() {
         "read within a few sweeps, not at the 10 s structure check"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_out_of_range_bypass_that_clamps_to_off_waits_for_the_load() {
+    let sim = sim_with(vec![bypassed_lua_slot()]);
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    edit(&h, None, set(0, 0, ValueSpec::Raw(-1))).await.unwrap();
+    let m = h.current().unwrap();
+    assert_eq!(m.preset.slots[0].name, "a.lua", "the edit saw the load");
+    let events = h.changes_since(0).events;
+    assert!(
+        events.iter().all(|e| e.source != Source::Outside),
+        "{events:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn edits_that_load_nothing_do_not_wait() {
+    // Bypassed, with its program already in (it carries the program's name).
+    let mut slot = bypassed_lua_slot();
+    slot.name = "a.lua";
+    let sim = sim_with(vec![slot]);
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let t0 = tokio::time::Instant::now();
+    edit(&h, None, set(0, 0, ValueSpec::Raw(0))).await.unwrap();
+    assert!(t0.elapsed() < LUA_LOAD, "unbypass with the program in");
+    // A Program value out of range that clamps to the one it holds.
+    let t0 = tokio::time::Instant::now();
+    edit(&h, None, set(0, 1, ValueSpec::Raw(-1))).await.unwrap();
+    assert!(t0.elapsed() < LUA_LOAD, "the same program");
+}

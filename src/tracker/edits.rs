@@ -9,7 +9,7 @@ use crate::edit::{
 use crate::model::{Change, NtModel, Preset, Source, diff};
 use crate::protocol::{PERF_ITEMS, PerfItem, unit};
 use crate::reader::{PROGRAM_PARAMETER, ReadError, Reader, has_dynamic_shape};
-use crate::session::{Health, Priority, Request};
+use crate::session::{Health, Priority, Request, SessionError};
 use crate::view::{self, ToolError, code};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -90,7 +90,7 @@ fn same_slots(expected: &[SlotId], model: &[crate::model::Slot]) -> bool {
 fn soft<T>(r: Result<T, ReadError>) -> Result<Option<T>, ToolError> {
     match r {
         Ok(v) => Ok(Some(v)),
-        Err(ReadError::Session(crate::session::SessionError::NoReply)) => Ok(None),
+        Err(ReadError::Session(SessionError::NoReply)) => Ok(None),
         Err(e) => Err(read_err(e)),
     }
 }
@@ -236,7 +236,6 @@ impl Tracker {
         }
     }
 
-    /// A full re-read after a structural write, put down to the client.
     /// Wait for a slot to take in a new program: its name becomes the
     /// program's, ~1 s after the write (measured on fw 1.21). Gives up after
     /// PROGRAM_LOAD, e.g. for a slot with a name of its own.
@@ -247,12 +246,14 @@ impl Tracker {
             sleep(PROGRAM_POLL).await;
             match reader.slot_header(slot).await {
                 Ok(h) if h.name != old_name => return,
-                Ok(_) => {}
+                // A poll the NT missed: keep looking, as settle does.
+                Ok(_) | Err(ReadError::Session(SessionError::NoReply)) => {}
                 Err(_) => return,
             }
         }
     }
 
+    /// A full re-read after a structural write, put down to the client.
     async fn reread(&mut self, source: &Source) -> Result<Vec<Change>, ToolError> {
         match self
             .sweep_as(true, source.clone(), Priority::Client, false)
@@ -545,11 +546,27 @@ impl Tracker {
         };
         let dynamic = has_dynamic_shape(&s.guid);
         let program = dynamic && p.info.name == PROGRAM_PARAMETER;
-        let unbypass = dynamic && Some(n) == bypass && bypassed && requested == Ok(0);
+        // The value the NT will hold: it clamps to the parameter's range.
+        let target = requested.as_ref().ok().map(|&v| {
+            if p.info.min <= p.info.max {
+                v.clamp(p.info.min, p.info.max)
+            } else {
+                v
+            }
+        });
+        let unbypass = dynamic && Some(n) == bypass && bypassed && target == Some(0);
         // What the NT will load: none while bypassed, none if the program
-        // stays the same.
-        let same = matches!((&requested, old), (Ok(v), Some(o)) if *v == o.raw);
-        let loads = (program && !bypassed && !same) || unbypass;
+        // stays the same, none on unbypass if the chosen one is in already
+        // (the slot carries its name).
+        let same = target.is_some() && target == old.map(|o| o.raw);
+        let loaded = s
+            .shape
+            .parameters
+            .iter()
+            .find(|q| q.info.name == PROGRAM_PARAMETER)
+            .and_then(|q| s.value_strings.get(&q.info.number))
+            .is_some_and(|t| t.trim() == old_name.trim());
+        let loads = (program && !bypassed && !same) || (unbypass && !loaded);
         self.send(msg).await?;
         let changes = if program || unbypass {
             // A new program (Lua Script, Three Pot) brings new parameters,

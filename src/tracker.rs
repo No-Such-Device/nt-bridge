@@ -228,8 +228,8 @@ struct Tracker {
     /// What tunnel writes can have changed, read back at `tunnel_due`.
     tunnel: BTreeSet<Scope>,
     tunnel_due: Option<Instant>,
-    /// The preset file the Bridge last saw a save of, and when.
-    last_save: Option<(String, Instant)>,
+    /// When the Bridge last saw a preset save land on the SD card.
+    last_save: Option<Instant>,
 }
 
 /// How a sweep ended.

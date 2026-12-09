@@ -1236,26 +1236,32 @@ impl Tracker {
         }
         // A FAT stamp counts in 2 s steps, and is no later than when the
         // last save was seen: saving the same file again within 2 s of that
-        // could leave the stamp as it was.
-        if let Some((p, seen)) = &self.last_save
-            && *p == path
-        {
-            tokio::time::sleep_until(*seen + FAT_STEP).await;
+        // could leave the stamp as it was. Any file: the card does not tell
+        // names apart by case, and other saves may come in between.
+        if let Some(seen) = self.last_save {
+            tokio::time::sleep_until(seen + FAT_STEP).await;
         }
         self.send(wire::save_preset(overwrite)).await?;
         let deadline = Instant::now() + SAVE;
         let mut last = before.clone();
         loop {
             sleep(PROGRAM_POLL).await;
-            // The card may be busy while the NT writes.
-            if let Ok(now) = crate::ops::stat(&self.session, &path).await {
+            // The card may be busy while the NT writes; a gone or silent NT
+            // ends the wait.
+            let listed = match crate::ops::stat(&self.session, &path).await {
+                Err(e) if [code::NT_ABSENT, code::NT_UNRESPONSIVE].contains(&e.code) => {
+                    return Err(e);
+                }
+                r => r,
+            };
+            if let Ok(now) = listed {
                 let changed = match (&before, &now) {
                     (None, Some(_)) => true,
                     (Some(b), Some(n)) => (&b.modified, b.size) != (&n.modified, n.size),
                     _ => false,
                 };
                 if changed {
-                    self.last_save = Some((path.clone(), Instant::now()));
+                    self.last_save = Some(Instant::now());
                     let n = now.as_ref().expect("changed means it is there");
                     return Ok(json!({
                         "path": path, "saved": true, "created": before.is_none(),

@@ -146,13 +146,15 @@ pub struct Event {
 }
 
 fn slot_label(s: &Slot) -> String {
-    format!("{} \"{}\"", s.guid, s.name)
+    format!("{} {:?} \"{}\"", s.guid, s.specifications, s.name)
 }
 
 /// The changes from `old` to `new`.
 ///
-/// A different preset name, or a different list of algorithms, is reported
-/// as one structural change rather than as hundreds of value changes.
+/// A different list of algorithms (added, removed, moved, or another preset
+/// loaded) is one structural change rather than hundreds of value changes.
+/// A renamed preset, or a re-specified slot, is reported as such alongside
+/// any value changes.
 pub fn diff(old: &Preset, new: &Preset) -> Vec<Change> {
     let mut out = Vec::new();
     if old.name != new.name {
@@ -161,14 +163,8 @@ pub fn diff(old: &Preset, new: &Preset) -> Vec<Change> {
             new: new.name.clone(),
         });
     }
-    let algorithms = |p: &Preset| {
-        p.slots
-            .iter()
-            .map(|s| (s.guid.clone(), s.specifications.clone()))
-            .collect::<Vec<_>>()
-    };
-    let structural = old.name != new.name || algorithms(old) != algorithms(new);
-    if structural {
+    let guids = |p: &Preset| p.slots.iter().map(|s| s.guid.clone()).collect::<Vec<_>>();
+    if guids(old) != guids(new) {
         let labels = |p: &Preset| p.slots.iter().map(slot_label).collect();
         out.push(Change::SlotsChanged {
             before: labels(old),
@@ -179,12 +175,13 @@ pub fn diff(old: &Preset, new: &Preset) -> Vec<Change> {
             diff_slot(i, a, b, &mut out);
         }
     }
-    for (bus, (a, b)) in old.bus_names.iter().zip(&new.bus_names).enumerate() {
+    for bus in 0..old.bus_names.len().max(new.bus_names.len()) {
+        let (a, b) = (old.bus_names.get(bus), new.bus_names.get(bus));
         if a != b {
             out.push(Change::BusNameChanged {
                 bus: bus + 1,
-                old: a.clone(),
-                new: b.clone(),
+                old: a.cloned().unwrap_or_default(),
+                new: b.cloned().unwrap_or_default(),
             });
         }
     }
@@ -210,7 +207,11 @@ pub fn diff(old: &Preset, new: &Preset) -> Vec<Change> {
 
 fn diff_slot(slot: usize, a: &Slot, b: &Slot, out: &mut Vec<Change>) {
     let shape_changed = !Arc::ptr_eq(&a.shape, &b.shape) && a.shape != b.shape;
-    if a.name != b.name || a.style != b.style || shape_changed {
+    if a.name != b.name
+        || a.style != b.style
+        || a.specifications != b.specifications
+        || shape_changed
+    {
         out.push(Change::SlotChanged {
             slot,
             guid: b.guid.clone(),
@@ -267,6 +268,8 @@ pub struct EventLog {
     events: VecDeque<Event>,
     capacity: usize,
     revision: u64,
+    /// The newest revision with at least one event evicted.
+    dropped_through: u64,
 }
 
 /// The answer to `changes_since`.
@@ -284,6 +287,7 @@ impl EventLog {
             events: VecDeque::new(),
             capacity: capacity.max(1),
             revision: 0,
+            dropped_through: 0,
         }
     }
 
@@ -298,8 +302,10 @@ impl EventLog {
         }
         self.revision += 1;
         for change in changes {
-            if self.events.len() == self.capacity {
-                self.events.pop_front();
+            if self.events.len() == self.capacity
+                && let Some(evicted) = self.events.pop_front()
+            {
+                self.dropped_through = evicted.revision;
             }
             self.events.push_back(Event {
                 revision: self.revision,
@@ -311,12 +317,8 @@ impl EventLog {
     }
 
     pub fn since(&self, revision: u64) -> Changes {
-        let oldest_kept = self
-            .events
-            .front()
-            .map_or(self.revision + 1, |e| e.revision);
-        // Complete only if every event after `revision` is still held.
-        let truncated = revision + 1 < oldest_kept && revision < self.revision;
+        // Complete only if no event after `revision` has been evicted.
+        let truncated = revision < self.dropped_through;
         Changes {
             revision: self.revision,
             events: self
@@ -393,6 +395,71 @@ mod tests {
         assert!(
             matches!(&d[0], Change::SlotsChanged { before, after } if before[0].starts_with("clck") && after[0].starts_with("attn"))
         );
+    }
+
+    #[test]
+    fn respecify_is_a_slot_change_and_rename_keeps_value_changes() {
+        let a = preset(vec![slot("clck", &[1])]);
+        let mut b = a.clone();
+        b.slots[0].specifications = vec![2];
+        b.slots[0].values.push(Value {
+            raw: 0,
+            disabled: false,
+        });
+        b.name = "Renamed".into();
+        b.slots[0].values[0].raw = 9;
+        let d = diff(&a, &b);
+        assert!(d.contains(&Change::PresetChanged {
+            old: "P".into(),
+            new: "Renamed".into()
+        }));
+        assert!(d.iter().any(|c| matches!(c, Change::SlotChanged { slot: 0, specifications, .. } if specifications == &vec![2])));
+        assert!(
+            d.iter()
+                .any(|c| matches!(c, Change::ValueChanged { parameter: 0, .. }))
+        );
+        assert!(!d.iter().any(|c| matches!(c, Change::SlotsChanged { .. })));
+    }
+
+    #[test]
+    fn bus_count_change_is_reported() {
+        let a = preset(vec![]);
+        let mut b = a.clone();
+        b.bus_names.push("Input 2".into());
+        assert_eq!(
+            diff(&a, &b),
+            vec![Change::BusNameChanged {
+                bus: 2,
+                old: String::new(),
+                new: "Input 2".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn value_string_change() {
+        let a = preset(vec![slot("lua ", &[0])]);
+        let mut b = a.clone();
+        b.slots[0].value_strings.insert(0, "beat.lua".into());
+        assert!(matches!(
+            &diff(&a, &b)[0],
+            Change::ValueStringChanged {
+                parameter: 0,
+                old: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn log_reports_truncation_when_a_revision_is_partly_evicted() {
+        let mut log = EventLog::new(3);
+        let e = |i| Change::PerfPageChanged { index: i };
+        log.record(Source::Outside, vec![e(1), e(2)]);
+        log.record(Source::Outside, vec![e(3), e(4)]);
+        assert!(log.since(0).truncated, "event 1 of revision 1 was evicted");
+        assert!(!log.since(1).truncated);
+        assert_eq!(log.since(1).events.len(), 2);
     }
 
     #[test]

@@ -21,7 +21,14 @@ struct SimSlot {
     name: &'static str,
     params: Vec<SimParam>,
     values: Vec<i32>,
+    /// CV input mapped to each parameter; 0 or missing = none.
+    mapped: Vec<u8>,
+    /// Display text of string-valued parameters (`0x50`).
+    strings: Vec<(usize, &'static str)>,
 }
+
+/// Enum strings that are the bus names.
+const BUSES: &str = "$buses";
 
 struct Sim {
     name: String,
@@ -49,6 +56,8 @@ fn clock_slot() -> SimSlot {
             },
         ],
         values: vec![1200, 0],
+        mapped: vec![],
+        strings: vec![],
     }
 }
 
@@ -63,6 +72,8 @@ fn attn_slot() -> SimSlot {
             enums: vec![],
         }],
         values: vec![50],
+        mapped: vec![],
+        strings: vec![],
     }
 }
 
@@ -134,8 +145,13 @@ fn reply(sim: &Sim, cmd: u8, p: &[u8]) -> Option<Vec<u8>> {
         0x49 => {
             let sp = slot(p[0] as usize)?.params.get(param(p))?;
             out.extend(&p[..4]);
-            out.push(sp.enums.len() as u8);
-            for e in &sp.enums {
+            let enums: Vec<&str> = if sp.enums == [BUSES] {
+                sim.buses.iter().map(String::as_str).collect()
+            } else {
+                sp.enums.clone()
+            };
+            out.push(enums.len() as u8);
+            for e in enums {
                 out.extend(e.as_bytes());
                 out.push(0);
             }
@@ -150,9 +166,23 @@ fn reply(sim: &Sim, cmd: u8, p: &[u8]) -> Option<Vec<u8>> {
             }
         }
         0x4B => {
+            let input = slot(p[0] as usize)?
+                .mapped
+                .get(param(p))
+                .copied()
+                .unwrap_or(0);
             out.extend(&p[..4]);
             out.push(8);
-            out.extend([0u8; 25]);
+            let mut d = [0u8; 25];
+            d[1] = input;
+            out.extend(d);
+        }
+        0x50 => {
+            let n = param(p);
+            let (_, text) = slot(p[0] as usize)?.strings.iter().find(|(i, _)| *i == n)?;
+            out.extend(&p[..4]);
+            out.extend(text.as_bytes());
+            out.push(0);
         }
         _ => return None,
     }
@@ -361,5 +391,119 @@ async fn refresh_reads_now_and_returns_the_revision() {
             .events
             .iter()
             .any(|e| matches!(e.change, Change::PresetChanged { .. }))
+    );
+}
+
+fn lua_slot(program: &'static str, second: &'static str) -> SimSlot {
+    SimSlot {
+        guid: "lua ",
+        name: "Lua Script",
+        params: vec![
+            SimParam {
+                name: "Program",
+                max: 100,
+                unit: 16,
+                enums: vec![],
+            },
+            SimParam {
+                name: second,
+                max: 100,
+                unit: 0,
+                enums: vec![],
+            },
+        ],
+        values: vec![0, 10],
+        mapped: vec![],
+        strings: vec![(0, program)],
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn removing_a_slot_does_not_leave_its_mappings_on_the_next() {
+    let mut mapped = clock_slot();
+    mapped.mapped = vec![5];
+    let sim = sim_with(vec![mapped, clock_slot()]);
+    let (h, _) = start(sim.clone(), TrackerConfig::default());
+    let m = h.ready().await.unwrap();
+    assert_eq!(m.preset.slots[0].mappings.len(), 1);
+    assert!(m.preset.slots[1].mappings.is_empty());
+    sim.lock().unwrap().slots.remove(0);
+    let c = wait_for_change(&h, 0, Duration::from_secs(3)).await;
+    assert!(matches!(&c.events[0].change, Change::SlotsChanged { .. }));
+    let m = h.current().unwrap();
+    assert_eq!(m.preset.slots.len(), 1);
+    assert!(
+        m.preset.slots[0].mappings.is_empty(),
+        "read again within one sweep, not 10 s later"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn lua_program_change_with_the_same_parameter_count_rereads_the_shape() {
+    let sim = sim_with(vec![lua_slot("a.lua", "Rate"), lua_slot("b.lua", "Depth")]);
+    let (h, _) = start(sim.clone(), TrackerConfig::default());
+    let m = h.ready().await.unwrap();
+    let name = |m: &NtModel, s: usize| m.preset.slots[s].shape.parameters[1].info.name.clone();
+    assert_eq!(
+        (name(&m, 0), name(&m, 1)),
+        ("Rate".into(), "Depth".into()),
+        "two Lua slots never share a shape"
+    );
+    {
+        let mut s = sim.lock().unwrap();
+        s.slots[0].strings = vec![(0, "c.lua")];
+        s.slots[0].params[1].name = "Cutoff";
+    }
+    let c = wait_for_change(&h, 0, Duration::from_secs(3)).await;
+    assert!(
+        c.events
+            .iter()
+            .any(|e| matches!(e.change, Change::SlotChanged { slot: 0, .. }))
+    );
+    assert_eq!(name(&h.current().unwrap(), 0), "Cutoff");
+}
+
+#[tokio::test(start_paused = true)]
+async fn bus_rename_updates_bus_enum_strings() {
+    let mut slot = attn_slot();
+    slot.params.push(SimParam {
+        name: "Input",
+        max: 2,
+        unit: 1,
+        enums: vec![BUSES],
+    });
+    slot.values.push(1);
+    let sim = sim_with(vec![slot]);
+    let (h, _) = start(sim.clone(), TrackerConfig::default());
+    h.ready().await.unwrap();
+    sim.lock().unwrap().buses[0] = "Kick".into();
+    wait_for_change(&h, 0, Duration::from_secs(12)).await;
+    let m = h.current().unwrap();
+    assert_eq!(
+        m.preset.slots[0].shape.parameters[1].enums,
+        vec!["Kick", "Output 1"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn initial_read_is_retried_until_the_nt_answers() {
+    let sim = sim_with(vec![clock_slot()]);
+    sim.lock().unwrap().silent.store(true, Ordering::SeqCst);
+    let (h, _) = start(sim.clone(), TrackerConfig::default());
+    sleep(Duration::from_secs(5)).await;
+    assert!(h.current().is_none());
+    let refresh = tokio::spawn({
+        let h = h.clone();
+        async move { h.refresh().await }
+    });
+    sim.lock().unwrap().silent.store(false, Ordering::SeqCst);
+    let m = tokio::time::timeout(Duration::from_secs(30), h.ready())
+        .await
+        .expect("initial read finishes once the NT answers")
+        .unwrap();
+    assert_eq!(m.preset.slots.len(), 1);
+    assert!(
+        refresh.await.unwrap().is_ok(),
+        "a refresh during the initial read waits for it"
     );
 }

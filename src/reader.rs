@@ -17,6 +17,16 @@ pub enum ReadError {
 /// Shapes already read, by algorithm guid and specifications.
 pub type ShapeCache = HashMap<(String, Vec<i32>), Arc<AlgorithmShape>>;
 
+/// Algorithms whose parameter list comes from the program they load (Lua
+/// Script and Three Pot): two slots of one can differ, and one slot changes
+/// shape when its "Program" parameter changes. Never cached.
+pub fn has_dynamic_shape(guid: &str) -> bool {
+    matches!(guid, "lua " | "spin")
+}
+
+/// The parameter that loads a program into a dynamic-shape algorithm.
+pub const PROGRAM_PARAMETER: &str = "Program";
+
 pub struct Reader<'a> {
     session: &'a Session,
     prio: Priority,
@@ -166,7 +176,8 @@ impl<'a> Reader<'a> {
             header.guid.clone(),
             header.specifications.clone().unwrap_or_default(),
         );
-        if let Some(s) = cache.get(&key) {
+        let cacheable = !has_dynamic_shape(&header.guid);
+        if cacheable && let Some(s) = cache.get(&key) {
             return Ok(s.clone());
         }
         let n = self
@@ -205,8 +216,35 @@ impl<'a> Reader<'a> {
             pages,
             output_mode_links,
         });
-        cache.insert(key, shape.clone());
+        if cacheable {
+            cache.insert(key, shape.clone());
+        }
         Ok(shape)
+    }
+
+    /// `shape` with its enum strings read again (a bus rename changes the
+    /// strings of bus parameters).
+    pub async fn refresh_enums(
+        &self,
+        slot: u8,
+        shape: &AlgorithmShape,
+    ) -> Result<Arc<AlgorithmShape>, ReadError> {
+        let mut shape = shape.clone();
+        for p in shape
+            .parameters
+            .iter_mut()
+            .filter(|p| p.info.unit == unit::ENUM)
+        {
+            p.enums = self
+                .decode(
+                    0x49,
+                    &Self::slot_param(slot, p.info.number),
+                    protocol::enum_strings,
+                )
+                .await?
+                .1;
+        }
+        Ok(Arc::new(shape))
     }
 
     /// Everything about one slot. `mappings: false` keeps the previous ones.

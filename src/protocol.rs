@@ -13,14 +13,18 @@ fn i16_at(p: &[u8], at: usize) -> Option<i32> {
     decode_i16(p.get(at..)?)
 }
 
+/// A string that must end with a NUL inside `b`; returns it and the bytes
+/// used, terminator included. `None` for a truncated payload.
+fn cstr_strict(b: &[u8]) -> Option<(String, usize)> {
+    let end = b.iter().position(|&c| c == 0)?;
+    Some((String::from_utf8_lossy(&b[..end]).into_owned(), end + 1))
+}
+
 /// Read `n` null-terminated strings from `at`.
 fn strings(p: &[u8], mut at: usize, n: usize) -> Option<(Vec<String>, usize)> {
     let mut v = Vec::with_capacity(n);
     for _ in 0..n {
-        let (s, used) = cstr(p.get(at..)?);
-        if used == 0 {
-            return None;
-        }
+        let (s, used) = cstr_strict(p.get(at..)?)?;
         v.push(s);
         at += used;
     }
@@ -226,8 +230,8 @@ pub struct ParamInfo {
 
 /// `0x43`.
 pub fn param_info(p: &[u8]) -> Option<ParamInfo> {
-    let (name, used) = cstr(p.get(14..)?);
-    let flags = p.get(14 + used).copied().unwrap_or(0);
+    let (name, used) = cstr_strict(p.get(14..)?)?;
+    let flags = *p.get(14 + used)?;
     Some(ParamInfo {
         number: u16_at(p, 1)?,
         name,
@@ -280,7 +284,7 @@ pub fn enum_strings(p: &[u8]) -> Option<(u16, Vec<String>)> {
 
 /// `0x50`.
 pub fn value_string(p: &[u8]) -> Option<(u16, String)> {
-    Some((u16_at(p, 1)?, cstr(p.get(4..)?).0))
+    Some((u16_at(p, 1)?, cstr_strict(p.get(4..)?)?.0))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -295,7 +299,7 @@ pub fn pages(p: &[u8]) -> Option<Vec<Page>> {
     let mut at = 2;
     let mut pages = Vec::with_capacity(n);
     for _ in 0..n {
-        let (name, used) = cstr(p.get(at..)?);
+        let (name, used) = cstr_strict(p.get(at..)?)?;
         at += used;
         let count = *p.get(at)? as usize;
         at += 1;
@@ -350,6 +354,10 @@ pub struct MidiMapping {
     pub relative: bool,
     pub min: i32,
     pub max: i32,
+    /// Mapping v8+: changing the parameter by MIDI switches the view to it.
+    pub view_change: bool,
+    /// Mapping v8+.
+    pub ignore_when_bypassed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -359,6 +367,8 @@ pub struct I2cMapping {
     pub symmetric: bool,
     pub min: i32,
     pub max: i32,
+    /// Mapping v8+.
+    pub ignore_when_bypassed: bool,
 }
 
 impl Mapping {
@@ -391,6 +401,7 @@ pub fn mapping(p: &[u8]) -> Option<(u16, Mapping)> {
             delta: u16_at(d, 4)?,
         });
         let (flags, flags2) = (d[8], d[9]);
+        let v8 = version >= 8;
         m.midi = Some(MidiMapping {
             cc: d[7],
             channel: (flags >> 3) & 0x0F,
@@ -400,6 +411,9 @@ pub fn mapping(p: &[u8]) -> Option<(u16, Mapping)> {
             relative: flags2 & 1 != 0,
             min: i16_at(d, 10)?,
             max: i16_at(d, 13)?,
+            // In v8 the view change is the inverse of MIDI flags bit 2.
+            view_change: v8 && flags & 4 == 0,
+            ignore_when_bypassed: v8 && flags2 & 2 != 0,
         });
         m.i2c = Some(I2cMapping {
             cc: d[16] | ((d[17] & 1) << 7),
@@ -407,6 +421,7 @@ pub fn mapping(p: &[u8]) -> Option<(u16, Mapping)> {
             symmetric: d[18] & 2 != 0,
             min: i16_at(d, 19)?,
             max: i16_at(d, 22)?,
+            ignore_when_bypassed: v8 && d[18] & 4 != 0,
         });
     }
     Some((number, m))
@@ -429,6 +444,10 @@ pub struct PerfItem {
 
 /// `0x57`: `<version> <index> <flags> [<slot> <param> <min> <max> <s> <s>]`.
 pub fn perf_item(p: &[u8]) -> Option<PerfItem> {
+    // Version 1 only (fw 1.21).
+    if *p.first()? != 1 {
+        return None;
+    }
     let index = *p.get(1)?;
     let used = p.get(2)? & 1 != 0;
     if !used {
@@ -643,7 +662,26 @@ mod tests {
             (midi.cc, midi.channel, midi.enabled, midi.max),
             (117, 15, true, 2400)
         );
+        assert!(midi.view_change && !midi.ignore_when_bypassed);
         assert!(m.is_active());
+    }
+
+    #[test]
+    fn truncated_strings_are_rejected() {
+        let mut p = vec![0];
+        p.extend(encode16(0));
+        p.push(2);
+        p.extend(b"Off\0On"); // second string has no terminator
+        assert!(enum_strings(&p).is_none());
+        let mut p = vec![0];
+        p.extend(encode16(7));
+        p.extend(encode16(0));
+        p.extend(encode16(1));
+        p.extend(encode16(0));
+        p.push(0);
+        p.extend(b"Out\0"); // flags byte missing
+        assert!(param_info(&p).is_none());
+        assert!(perf_item(&[2, 0, 0]).is_none(), "unknown perf item version");
     }
 
     #[test]

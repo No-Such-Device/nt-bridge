@@ -4,7 +4,8 @@
 
 use crate::codec::MidiMessage;
 use crate::model::{Change, Changes, EventLog, NtInfo, NtModel, Preset, Slot, Source, diff};
-use crate::reader::{ReadError, Reader, ShapeCache};
+use crate::protocol::SlotHeader;
+use crate::reader::{PROGRAM_PARAMETER, ReadError, Reader, ShapeCache, has_dynamic_shape};
 use crate::session::{Health, Priority, Session};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -93,6 +94,7 @@ pub fn spawn(session: Session, info: NtInfo, cfg: TrackerConfig) -> ModelHandle 
         model: None,
         model_tx,
         log: log.clone(),
+        needs_full_read: false,
     };
     tokio::spawn(tracker.run(refresh_rx));
     ModelHandle {
@@ -110,23 +112,55 @@ struct Tracker {
     model: Option<NtModel>,
     model_tx: watch::Sender<Option<Arc<NtModel>>>,
     log: Arc<Mutex<EventLog>>,
+    /// The next sweep must be a full one (after recovery from an outage).
+    needs_full_read: bool,
 }
 
 impl Tracker {
     async fn run(mut self, mut refresh: mpsc::UnboundedReceiver<RefreshReply>) {
         let mut health = self.session.watch_health();
         let mut other = self.session.subscribe();
+        // Refresh requests that arrive during the initial read wait for it.
+        let mut waiting: Vec<RefreshReply> = Vec::new();
         loop {
-            match self.initial().await {
+            let result = {
+                let read = self.initial();
+                tokio::pin!(read);
+                loop {
+                    tokio::select! {
+                        r = &mut read => break r,
+                        req = refresh.recv() => match req {
+                            Some(reply) => waiting.push(reply),
+                            // Every handle is gone: nobody wants this model.
+                            None => return,
+                        },
+                    }
+                }
+            };
+            match result {
                 Ok(()) => break,
                 Err(e) => {
                     warn!(error = %e, "initial read of the NT failed; retrying");
                     if self.session.health() == Health::Closed {
                         return;
                     }
-                    sleep(self.cfg.retry_delay).await;
+                    let pause = sleep(self.cfg.retry_delay);
+                    tokio::pin!(pause);
+                    loop {
+                        tokio::select! {
+                            () = &mut pause => break,
+                            req = refresh.recv() => match req {
+                                Some(reply) => waiting.push(reply),
+                                None => return,
+                            },
+                        }
+                    }
                 }
             }
+        }
+        let revision = self.revision();
+        for reply in waiting {
+            let _ = reply.send(Ok(revision));
         }
         let start = Instant::now();
         let mut sweep = interval_at(start + self.cfg.sweep_interval, self.cfg.sweep_interval);
@@ -163,7 +197,13 @@ impl Tracker {
                             Health::Closed => "absent",
                         };
                         self.record(Source::Outside, vec![Change::Health { state: state.into() }]);
+                        if now == Health::Closed {
+                            return;
+                        }
                         if last == Health::Unresponsive && now == Health::Responsive {
+                            // Anything may have changed meanwhile, and the
+                            // NT may have a new SysEx ID.
+                            self.needs_full_read = true;
                             self.sweep_logged(true).await;
                         }
                         last = now;
@@ -232,8 +272,17 @@ impl Tracker {
         }
     }
 
-    /// Re-read and report differences. A value sweep reads slot headers and
-    /// values; `structure` also reads mappings, bus names and perf items.
+    /// Publish the model as it now stands.
+    fn publish(&self) {
+        if let Some(m) = &self.model {
+            self.model_tx.send_replace(Some(Arc::new(m.clone())));
+        }
+    }
+
+    /// Re-read and report differences. A value sweep reads slot headers,
+    /// values and value strings; a structure check (`structure`, or any
+    /// change to the preset's name or list of algorithms) also reads
+    /// mappings, bus names and perf items.
     async fn sweep(&mut self, structure: bool) -> Result<(), ReadError> {
         let Some(model) = self.model.as_ref() else {
             return Ok(());
@@ -243,26 +292,45 @@ impl Tracker {
         let reader = Reader::new(&session, Priority::Background);
         let count = reader.slot_count().await?;
         let name = reader.preset_name().await?;
-        let renamed = name != old.name;
-        let structure = structure || renamed;
-        let mut slots = Vec::with_capacity(count.slots as usize);
+        let mut headers = Vec::with_capacity(count.slots as usize);
         for s in 0..count.slots {
-            let prev = old.slots.get(s as usize);
-            slots.push(self.sweep_slot(&reader, s, prev, structure).await?);
+            headers.push(reader.slot_header(s).await?);
         }
-        let (mut bus_names, perf_items) = if structure {
+        // Moving, adding or removing an algorithm moves mappings and perf
+        // items with it, and loading a preset replaces them.
+        let rearranged = headers.len() != old.slots.len()
+            || headers.iter().zip(&old.slots).any(|(h, p)| {
+                h.guid != p.guid
+                    || h.specifications.as_deref().unwrap_or_default() != p.specifications
+            });
+        let structure = structure || self.needs_full_read || rearranged || name != old.name;
+        let mut slots = Vec::with_capacity(headers.len());
+        for (s, header) in headers.into_iter().enumerate() {
+            let prev = if rearranged { None } else { old.slots.get(s) };
+            slots.push(
+                self.sweep_slot(&reader, s as u8, header, prev, structure)
+                    .await?,
+            );
+        }
+        let (bus_names, perf_items) = if structure {
             (reader.bus_names().await?, reader.perf_items().await?)
         } else {
             (old.bus_names.clone(), old.perf_items.clone())
         };
         if bus_names != old.bus_names && !old.bus_names.is_empty() {
-            // A bus rename changes the NT's enum strings for bus parameters.
+            // A bus rename changes the enum strings of bus parameters.
             self.cache.clear();
-            for s in 0..count.slots {
-                let header = reader.slot_header(s).await?;
-                slots[s as usize].shape = reader.shape(s, &header, &mut self.cache).await?;
+            for (s, slot) in slots.iter_mut().enumerate() {
+                let key = (slot.guid.clone(), slot.specifications.clone());
+                if let Some(shape) = self.cache.get(&key) {
+                    slot.shape = shape.clone();
+                    continue;
+                }
+                slot.shape = reader.refresh_enums(s as u8, &slot.shape).await?;
+                if !has_dynamic_shape(&slot.guid) {
+                    self.cache.insert(key, slot.shape.clone());
+                }
             }
-            bus_names = reader.bus_names().await?;
         }
         let new = Preset {
             name,
@@ -271,38 +339,66 @@ impl Tracker {
             perf_items,
         };
         let changes = diff(&old, &new);
+        let mut info_changed = false;
         if let Some(m) = self.model.as_mut() {
             m.preset = new;
-            m.info.io = count.io.or(m.info.io);
+            let info = NtInfo {
+                sysex_id: session.sysex_id(),
+                io: count.io.or(m.info.io),
+                ..m.info.clone()
+            };
+            info_changed = info != m.info;
+            m.info = info;
         }
+        self.needs_full_read = false;
         if changes.is_empty() {
+            if info_changed {
+                self.publish();
+            }
             return Ok(());
         }
         self.record(Source::Outside, changes);
+        if info_changed {
+            self.publish();
+        }
         Ok(())
     }
 
+    /// One slot. `prev` is the same slot as last read, if it still holds the
+    /// same algorithm with the same specifications.
     async fn sweep_slot(
         &mut self,
         reader: &Reader<'_>,
         s: u8,
+        header: SlotHeader,
         prev: Option<&Slot>,
         structure: bool,
     ) -> Result<Slot, ReadError> {
-        let header = reader.slot_header(s).await?;
         let specs = header.specifications.clone().unwrap_or_default();
-        let same = prev.filter(|p| p.guid == header.guid && p.specifications == specs);
-        let Some(prev) = same else {
-            return reader.slot(s, &mut self.cache, None, true).await;
+        let Some(prev) = prev.filter(|p| p.guid == header.guid && p.specifications == specs) else {
+            return self.read_slot(reader, s, header).await;
         };
         let values = reader.values(s).await?;
-        if values.len() != prev.shape.parameters.len() {
-            // The parameter list changed under the same algorithm (e.g. a
-            // Lua or Three Pot "Program" change): read the shape again.
-            self.cache.remove(&(header.guid.clone(), specs));
-            return reader.slot(s, &mut self.cache, None, true).await;
-        }
         let value_strings = reader.value_strings(s, &prev.shape).await?;
+        let program_changed = || {
+            prev.shape
+                .parameters
+                .iter()
+                .filter(|p| p.info.name == PROGRAM_PARAMETER)
+                .any(|p| {
+                    let n = p.info.number;
+                    prev.values.get(n as usize) != values.get(n as usize)
+                        || prev.value_strings.get(&n) != value_strings.get(&n)
+                })
+        };
+        // A different parameter count under the same algorithm, or a new
+        // program in Lua Script or Three Pot: the parameter list changed.
+        let reshaped = values.len() != prev.shape.parameters.len()
+            || (has_dynamic_shape(&header.guid) && (structure || program_changed()));
+        if reshaped {
+            self.cache.remove(&(header.guid.clone(), specs));
+            return self.read_slot(reader, s, header).await;
+        }
         let mappings = if structure {
             reader
                 .mappings(s, prev.shape.parameters.len() as u16)
@@ -316,6 +412,29 @@ impl Tracker {
             specifications: specs,
             style: header.style,
             shape: prev.shape.clone(),
+            values,
+            value_strings,
+            mappings,
+        })
+    }
+
+    /// Everything about one slot, its mappings included.
+    async fn read_slot(
+        &mut self,
+        reader: &Reader<'_>,
+        s: u8,
+        header: SlotHeader,
+    ) -> Result<Slot, ReadError> {
+        let shape = reader.shape(s, &header, &mut self.cache).await?;
+        let values = reader.values(s).await?;
+        let value_strings = reader.value_strings(s, &shape).await?;
+        let mappings = reader.mappings(s, shape.parameters.len() as u16).await?;
+        Ok(Slot {
+            guid: header.guid,
+            name: header.name,
+            specifications: header.specifications.unwrap_or_default(),
+            style: header.style,
+            shape,
             values,
             value_strings,
             mappings,

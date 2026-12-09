@@ -14,23 +14,48 @@ use std::time::{Duration, Instant};
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
         .init();
     let args: Vec<String> = std::env::args().collect();
     let secs: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(10);
-    let json = args.iter().position(|a| a == "--json").and_then(|i| args.get(i + 1)).cloned();
+    let json = args
+        .iter()
+        .position(|a| a == "--json")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
 
-    let nt = platform::list().into_iter().next().ok_or_else(|| anyhow::anyhow!("no NT found"))?;
+    let nt = platform::list()
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("no NT found"))?;
     let (session, _guard) = platform::open(&nt, 0, SessionConfig::default())?;
     let found = discovery::discover(&session, None, false).await;
-    let f = found.first().ok_or_else(|| anyhow::anyhow!("NT did not answer"))?;
+    let f = found
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("NT did not answer"))?;
     session.set_sysex_id(f.sysex_id).await?;
-    let info = NtInfo { name: nt.default_name(), identity: nt.identity(), sysex_id: f.sysex_id, firmware: f.version.clone(), io: None };
+    let info = NtInfo {
+        name: nt.default_name(),
+        identity: nt.identity(),
+        sysex_id: f.sysex_id,
+        firmware: f.version.clone(),
+        io: None,
+    };
 
     let t = Instant::now();
     let h = tracker::spawn(session.clone(), info, TrackerConfig::default());
-    let m = h.ready().await.ok_or_else(|| anyhow::anyhow!("tracker stopped"))?;
-    let params: usize = m.preset.slots.iter().map(|s| s.shape.parameters.len()).sum();
+    let m = h
+        .ready()
+        .await
+        .ok_or_else(|| anyhow::anyhow!("tracker stopped"))?;
+    let params: usize = m
+        .preset
+        .slots
+        .iter()
+        .map(|s| s.shape.parameters.len())
+        .sum();
     let mappings: usize = m.preset.slots.iter().map(|s| s.mappings.len()).sum();
     println!(
         "model of {} in {:.2} s: preset \"{}\", {} slots, {} parameters, {} active mappings, {} perf items, {} buses, {} algorithms, io {:?}",
@@ -63,7 +88,10 @@ async fn main() -> anyhow::Result<()> {
 
     let t = Instant::now();
     let rev = h.refresh().await?;
-    println!("full re-read (structure check) in {:.0} ms, revision {rev}", t.elapsed().as_secs_f64() * 1e3);
+    println!(
+        "full re-read (structure check) in {:.0} ms, revision {rev}",
+        t.elapsed().as_secs_f64() * 1e3
+    );
 
     println!("watching for {secs} s…");
     let mut seen = h.changes_since(0).revision;

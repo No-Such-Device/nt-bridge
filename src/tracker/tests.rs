@@ -48,6 +48,9 @@ struct Sim {
     buses: Vec<String>,
     silent: AtomicBool,
     plugin_loaded: bool,
+    /// A Lua program being loaded: slot, and when it is in (~1 s after the
+    /// write, as on the NT).
+    lua_load: Option<(usize, tokio::time::Instant)>,
     /// SD files by full path.
     sd: BTreeMap<String, Vec<u8>>,
     /// Plug-ins the last rescan found: (GUID, filename). A plug-in file's
@@ -137,11 +140,20 @@ fn write(sim: &mut Sim, cmd: u8, p: &[u8]) {
             if let (Some(sp), Some(val)) = (s.params.get(n), s.values.get_mut(n)) {
                 *val = v.clamp(0, sp.max);
             }
-            // A Lua Script program brings its own parameters.
-            if s.guid == "lua " && n == 0 {
-                let i = s.values[0] as usize % 3;
-                s.strings = vec![(0, ["a.lua", "b.lua", "c.lua"][i])];
-                s.params[1].name = ["Rate", "Depth", "Cutoff"][i];
+            // A Lua Script program brings its own parameters, a second
+            // later; a bypassed slot loads none until its bypass goes off.
+            if s.guid == "lua " {
+                let by_name = |name: &str| s.params.iter().position(|q| q.name == name);
+                let (program, bypass) = (by_name("Program"), by_name("Bypass"));
+                let bypassed = bypass.is_some_and(|b| s.values[b] != 0);
+                if Some(n) == program {
+                    let i = s.values[n] as usize % 3;
+                    s.strings = vec![(n, ["a.lua", "b.lua", "c.lua"][i])];
+                }
+                if (Some(n) == program || Some(n) == bypass) && !bypassed {
+                    let slot = p[0] as usize;
+                    sim.lua_load = Some((slot, tokio::time::Instant::now() + LUA_LOAD));
+                }
             }
         }
         0x53 => {
@@ -302,6 +314,28 @@ fn attn_slot() -> SimSlot {
 
 type SharedSim = Arc<Mutex<Sim>>;
 
+/// How long the NT takes to load a Lua program (measured: ~1 s).
+const LUA_LOAD: Duration = Duration::from_millis(1000);
+
+/// Finish a Lua program load that is due.
+fn lua_loaded(sim: &mut Sim) {
+    let Some((slot, at)) = sim.lua_load else {
+        return;
+    };
+    if tokio::time::Instant::now() < at {
+        return;
+    }
+    sim.lua_load = None;
+    if let Some(s) = sim.slots.get_mut(slot)
+        && let Some(n) = s.params.iter().position(|q| q.name == "Program")
+    {
+        let i = s.values[n] as usize % 3;
+        s.name = ["a.lua", "b.lua", "c.lua"][i];
+        // The program's own parameter comes after Program.
+        s.params[n + 1].name = ["Rate", "Depth", "Cutoff"][i];
+    }
+}
+
 fn sim_with(slots: Vec<SimSlot>) -> SharedSim {
     Arc::new(Mutex::new(Sim {
         name: "Huron".into(),
@@ -309,6 +343,7 @@ fn sim_with(slots: Vec<SimSlot>) -> SharedSim {
         buses: DEFAULT_BUSES.iter().map(|b| b.to_string()).collect(),
         silent: AtomicBool::new(false),
         plugin_loaded: false,
+        lua_load: None,
         sd: BTreeMap::new(),
         installed: vec![],
         rescan_fails: false,
@@ -532,6 +567,7 @@ fn start(sim: SharedSim, cfg: TrackerConfig) -> (ModelHandle, FakeNt) {
             sim.deferred.push((cmd, p.to_vec()));
             return vec![];
         }
+        lua_loaded(&mut sim);
         if cmd == 0x7A {
             let body = sd_card(&mut sim, p);
             return vec![(sim.reply_delay, codec::build(id, 0x7A, &body))];
@@ -1496,14 +1532,69 @@ async fn scaled_values_and_text_parameters() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn setting_a_lua_program_rereads_the_slot() {
+async fn setting_a_lua_program_waits_for_it_to_load() {
     let sim = sim_with(vec![lua_slot("a.lua", "Rate")]);
     let (h, _) = start(sim.clone(), quiet());
     h.ready().await.unwrap();
+    let t0 = tokio::time::Instant::now();
     let r = edit(&h, None, set(0, 0, ValueSpec::Raw(2))).await.unwrap();
     assert_eq!(r["value"], 2);
+    assert!(t0.elapsed() >= LUA_LOAD, "waited for the load");
+    assert!(t0.elapsed() < LUA_LOAD * 2, "but no longer");
     let m = h.current().unwrap();
     assert_eq!(m.preset.slots[0].shape.parameters[1].info.name, "Cutoff");
+    assert_eq!(
+        m.preset.slots[0].name, "c.lua",
+        "a slot takes its program's name"
+    );
+    // The new shape is the edit's doing, not something found later.
+    let events = h.changes_since(0).events;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.change, Change::SlotChanged { slot: 0, .. })),
+        "{events:?}"
+    );
+    assert!(
+        events.iter().all(|e| e.source != Source::Outside),
+        "{events:?}"
+    );
+}
+
+/// A Lua Script slot as the NT adds one: bypassed, with no program loaded.
+fn bypassed_lua_slot() -> SimSlot {
+    let mut s = lua_slot("a.lua", "Rate");
+    s.params.insert(
+        0,
+        SimParam {
+            name: "Bypass",
+            max: 1,
+            unit: 0,
+            enums: vec![],
+        },
+    );
+    s.values.insert(0, 1);
+    s.strings = vec![(1, "a.lua")];
+    s
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bypassed_lua_slot_loads_its_program_when_bypass_goes_off() {
+    let sim = sim_with(vec![bypassed_lua_slot()]);
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let r = edit(&h, None, set(0, 1, ValueSpec::Raw(1))).await.unwrap();
+    assert!(r["note"].as_str().unwrap().contains("bypassed"), "{r}");
+    let m = h.current().unwrap();
+    assert_eq!(
+        m.preset.slots[0].shape.parameters[2].info.name, "Rate",
+        "nothing loaded"
+    );
+    let r = edit(&h, None, set(0, 0, ValueSpec::Raw(0))).await.unwrap();
+    assert!(r.get("note").is_none());
+    let m = h.current().unwrap();
+    assert_eq!(m.preset.slots[0].shape.parameters[2].info.name, "Depth");
+    assert_eq!(m.preset.slots[0].name, "b.lua");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1972,16 +2063,12 @@ async fn a_tunnel_program_change_rereads_the_shape_as_the_tunnels() {
     let sim = sim_with(vec![lua_slot("a.lua", "Rate")]);
     let (h, _) = start(sim.clone(), quiet());
     h.ready().await.unwrap();
-    {
-        let mut s = sim.lock().unwrap();
-        s.slots[0].values[0] = 2;
-        s.slots[0].strings = vec![(0, "c.lua")];
-        s.slots[0].params[1].name = "Cutoff";
-    }
+    // The NT takes the write, and loads the program a second later.
     let mut w = p16(0, 0);
     w.extend(encode16(2));
+    write(&mut sim.lock().unwrap(), 0x46, &w);
     h.tunnel_wrote(0x46, &w);
-    sleep(Duration::from_millis(100)).await;
+    sleep(Duration::from_millis(3000)).await;
     let m = h.current().unwrap();
     assert_eq!(m.preset.slots[0].shape.parameters[1].info.name, "Cutoff");
     let events = h.changes_since(0).events;
@@ -2272,5 +2359,24 @@ async fn a_reboot_too_quick_to_see_is_absent_and_back_with_a_full_read() {
             .iter()
             .any(|e| matches!(&e.change, Change::ValueChanged { new, .. } if new.raw == 444)),
         "the full read reports what changed (quiet() has no sweeps of its own)"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_program_chosen_on_the_module_is_read_when_it_loads() {
+    let sim = sim_with(vec![lua_slot("a.lua", "Rate")]);
+    let (h, _) = start(sim.clone(), TrackerConfig::default());
+    h.ready().await.unwrap();
+    // Just after a sweep, chosen at the front panel: the value changes now,
+    // and the next sweep sees it before the program loads a second later.
+    sleep(Duration::from_millis(1100)).await;
+    let mut w = p16(0, 0);
+    w.extend(encode16(2));
+    write(&mut sim.lock().unwrap(), 0x46, &w);
+    sleep(Duration::from_millis(2500)).await;
+    let m = h.current().unwrap();
+    assert_eq!(
+        m.preset.slots[0].shape.parameters[1].info.name, "Cutoff",
+        "read within a few sweeps, not at the 10 s structure check"
     );
 }

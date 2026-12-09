@@ -16,6 +16,10 @@ pub(super) const QUIET: Duration = Duration::from_millis(50);
 /// The same after a structural write, which the NT applies late (a preset
 /// load takes about 250 ms, spec §6).
 pub(super) const QUIET_STRUCTURAL: Duration = Duration::from_millis(500);
+/// The same after a value write to a Lua Script or Three Pot slot: a new
+/// program loads ~1 s after the write (measured on fw 1.21), and its
+/// parameters must be put down to the tunnel, not found later as outside.
+pub(super) const QUIET_PROGRAM: Duration = Duration::from_millis(1500);
 
 /// What a write can have changed (the scope table of spec §6).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -60,12 +64,22 @@ pub fn scope(cmd: u8, payload: &[u8]) -> Option<Scope> {
 impl Tracker {
     /// Note a tunnel write; the read-back waits until the burst is over.
     pub(super) fn tunnel_wrote(&mut self, s: Scope) {
-        let quiet = if s == Scope::Structure || self.tunnel.contains(&Scope::Structure) {
+        self.tunnel.insert(s);
+        let program = |s: &Scope| match s {
+            Scope::Values(slot) => self
+                .model
+                .as_ref()
+                .and_then(|m| m.preset.slots.get(*slot as usize))
+                .is_some_and(|sl| has_dynamic_shape(&sl.guid)),
+            _ => false,
+        };
+        let quiet = if self.tunnel.iter().any(program) {
+            QUIET_PROGRAM
+        } else if self.tunnel.contains(&Scope::Structure) {
             QUIET_STRUCTURAL
         } else {
             QUIET
         };
-        self.tunnel.insert(s);
         self.tunnel_due = Some(tokio::time::Instant::now() + quiet);
     }
 

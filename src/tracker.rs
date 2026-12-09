@@ -647,8 +647,11 @@ impl Tracker {
         };
         // A different parameter count under the same algorithm, or a new
         // program in Lua Script or Three Pot: the parameter list changed.
+        // A program loads ~1 s after it is chosen, and the slot then takes
+        // its name: that is how a sweep sees a load it missed the start of.
         let reshaped = values.len() != prev.shape.parameters.len()
-            || (has_dynamic_shape(&header.guid) && (structure || program_changed()));
+            || (has_dynamic_shape(&header.guid)
+                && (structure || program_changed() || header.name != prev.name));
         if reshaped {
             self.cache.remove(&(header.guid.clone(), specs));
             return self.read_slot(reader, s, header).await.map(Some);

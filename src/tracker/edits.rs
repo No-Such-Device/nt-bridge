@@ -31,6 +31,12 @@ const SETTLE_LOAD: Duration = Duration::from_secs(10);
 /// empties it within about 30 ms (fw 1.21).
 const LOAD_START: Duration = Duration::from_secs(2);
 const SETTLE_POLL: Duration = Duration::from_millis(20);
+/// How long a Lua Script or Three Pot slot may take to load a program
+/// (~1 s measured), and how often to look.
+const PROGRAM_LOAD: Duration = Duration::from_secs(3);
+const PROGRAM_POLL: Duration = Duration::from_millis(100);
+/// The parameter that bypasses a slot.
+const BYPASS_PARAMETER: &str = "Bypass";
 
 /// What shows that a structural write has taken effect. The NT answers reads
 /// before it has applied such a write (about 25 ms after "new preset" on fw
@@ -231,6 +237,22 @@ impl Tracker {
     }
 
     /// A full re-read after a structural write, put down to the client.
+    /// Wait for a slot to take in a new program: its name becomes the
+    /// program's, ~1 s after the write (measured on fw 1.21). Gives up after
+    /// PROGRAM_LOAD, e.g. for a slot with a name of its own.
+    async fn await_program(&self, slot: u8, old_name: &str) {
+        let reader = Reader::new(&self.session, Priority::Client);
+        let deadline = Instant::now() + PROGRAM_LOAD;
+        while Instant::now() < deadline {
+            sleep(PROGRAM_POLL).await;
+            match reader.slot_header(slot).await {
+                Ok(h) if h.name != old_name => return,
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+    }
+
     async fn reread(&mut self, source: &Source) -> Result<Vec<Change>, ToolError> {
         match self
             .sweep_as(true, source.clone(), Priority::Client, false)
@@ -464,6 +486,18 @@ impl Tracker {
         let p = s.shape.parameters[n as usize].clone();
         let shape = s.shape.clone();
         let old = s.values.get(n as usize).copied();
+        let old_name = s.name.clone();
+        // A bypassed Lua Script slot loads no program (checked on hardware);
+        // turning its bypass off loads the one chosen.
+        let bypass = s
+            .shape
+            .parameters
+            .iter()
+            .find(|q| q.info.name == BYPASS_PARAMETER)
+            .map(|q| q.info.number);
+        let bypassed = bypass
+            .and_then(|b| s.values.get(b as usize))
+            .is_some_and(|v| v.raw != 0);
         if let Some(want) = expect_value
             && old.map(|v| v.raw) != Some(want)
         {
@@ -509,10 +543,20 @@ impl Tracker {
                 return Err(invalid(format!("{} takes a number, not text", p.info.name)));
             }
         };
-        let reshapes = has_dynamic_shape(&s.guid) && p.info.name == PROGRAM_PARAMETER;
+        let dynamic = has_dynamic_shape(&s.guid);
+        let program = dynamic && p.info.name == PROGRAM_PARAMETER;
+        let unbypass = dynamic && Some(n) == bypass && bypassed && requested == Ok(0);
+        // What the NT will load: none while bypassed, none if the program
+        // stays the same.
+        let same = matches!((&requested, old), (Ok(v), Some(o)) if *v == o.raw);
+        let loads = (program && !bypassed && !same) || unbypass;
         self.send(msg).await?;
-        let changes = if reshapes {
-            // A new program (Lua Script, Three Pot) brings new parameters.
+        let changes = if program || unbypass {
+            // A new program (Lua Script, Three Pot) brings new parameters,
+            // about a second after the write.
+            if loads {
+                self.await_program(slot8, &old_name).await;
+            }
             self.reread(source).await?
         } else {
             let session = self.session.clone();
@@ -568,6 +612,11 @@ impl Tracker {
         });
         if held.is_some_and(|v| v.disabled) {
             out["disabled"] = json!(true);
+        }
+        if program && bypassed {
+            out["note"] = json!(
+                "the slot is bypassed, so the NT loads no program: turn Bypass off to load it"
+            );
         }
         match requested {
             Ok(v) => {

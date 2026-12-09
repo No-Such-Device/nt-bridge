@@ -5,6 +5,7 @@
 //!   its notifications.
 //! - `virtual SECS`: create a virtual source for that long.
 //! - `reboot`: reboot the NT on SysEx ID 0 (its USB goes for ~250 ms).
+//! - `send F0 .. F7`: send raw bytes, given in hex, to the NT.
 #![allow(non_upper_case_globals)]
 
 use midir::{MidiInput, MidiOutput};
@@ -54,6 +55,22 @@ fn main() {
             let mut c = mo.connect(&port, "probe-r").unwrap();
             c.send(&[0xF0, 0x00, 0x21, 0x27, 0x6D, 0x00, 0x7F, 0xF7])
                 .unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Some("send") => {
+            // Raw bytes to the NT, given as hex: hotplug_probe send F0...F7
+            let bytes: Vec<u8> = args[2..]
+                .iter()
+                .map(|h| u8::from_str_radix(h, 16).expect("hex bytes"))
+                .collect();
+            let mo = MidiOutput::new("probe-s").unwrap();
+            let port = mo
+                .ports()
+                .into_iter()
+                .find(|p| mo.port_name(p).is_ok_and(|n| n.starts_with("disting NT")))
+                .expect("an NT");
+            let mut c = mo.connect(&port, "probe-s").unwrap();
+            c.send(&bytes).unwrap();
             std::thread::sleep(Duration::from_millis(200));
         }
         Some("virtual") => {

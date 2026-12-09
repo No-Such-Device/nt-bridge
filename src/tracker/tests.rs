@@ -139,6 +139,10 @@ fn write(sim: &mut Sim, cmd: u8, p: &[u8]) {
             let v = codec::decode_i16(&p[4..7]).unwrap_or(0) as i32;
             if let (Some(sp), Some(val)) = (s.params.get(n), s.values.get_mut(n)) {
                 *val = v.clamp(0, sp.max);
+                // An action parameter that sets itself back.
+                if sp.name == "Fire" {
+                    *val = 0;
+                }
             }
             // A Lua Script program brings its own parameters, a second
             // later; a bypassed slot loads none until its bypass goes off.
@@ -2411,4 +2415,25 @@ async fn edits_that_load_nothing_do_not_wait() {
     let t0 = tokio::time::Instant::now();
     edit(&h, None, set(0, 1, ValueSpec::Raw(-1))).await.unwrap();
     assert!(t0.elapsed() < LUA_LOAD, "the same program");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_action_parameter_that_resets_itself_is_not_refused() {
+    let mut slot = clock_slot();
+    slot.params.push(SimParam {
+        name: "Fire",
+        max: 1,
+        unit: 0,
+        enums: vec![],
+    });
+    slot.values.push(0);
+    let n = slot.params.len() - 1;
+    let sim = sim_with(vec![slot]);
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let r = edit(&h, None, set(0, n as u16, ValueSpec::Raw(1)))
+        .await
+        .unwrap();
+    assert_eq!(r["value"], 0);
+    assert_eq!(r["reset"], true, "{r}");
 }

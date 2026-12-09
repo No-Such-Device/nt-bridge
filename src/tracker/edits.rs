@@ -648,6 +648,14 @@ impl Tracker {
                     if expected != v {
                         out["clamped"] = json!(true);
                     }
+                } else if p.info.min == 0 && p.info.max == 1 && expected == 1 && held_raw == Some(0)
+                {
+                    // Some two-state parameters start an action and set
+                    // themselves back (which ones is up to the algorithm).
+                    out["reset"] = json!(true);
+                    out["note"] = json!(
+                        "the NT set it back to 0: it acts and resets itself; side_effects show what it changed"
+                    );
                 } else if held_raw == old.map(|o| o.raw) {
                     return Err(not_confirmed(
                         format!(

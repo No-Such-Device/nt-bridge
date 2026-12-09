@@ -451,7 +451,10 @@ impl NtMcp {
     }
 
     /// The session of a supported NT, for an operation.
-    fn session(&self, nt: Option<&str>) -> Result<(&NtEntry, crate::session::Session), ToolError> {
+    fn session(
+        &self,
+        nt: Option<&str>,
+    ) -> Result<(Arc<NtEntry>, crate::session::Session), ToolError> {
         let entry = self.registry.find(nt)?;
         entry.model()?;
         let session = entry.session.clone();
@@ -472,7 +475,7 @@ impl NtMcp {
             if let Some(m) = entry.model.as_ref().and_then(|h| h.current()) {
                 v["revision"] = json!(m.revision);
             }
-            with_status(entry, v)
+            with_status(&entry, v)
         }))
     }
 
@@ -484,7 +487,7 @@ impl NtMcp {
     ) -> CallToolResult {
         reply(self.registry.find(nt).and_then(|e| {
             let m = e.model()?;
-            f(&m).map(|v| with_status(e, v))
+            f(&m).map(|v| with_status(&e, v))
         }))
     }
 }
@@ -495,7 +498,7 @@ impl NtMcp {
         description = "List the disting NTs this Bridge knows, with name, serial, firmware, status (connected, absent, unresponsive, unsupported) and revision."
     )]
     pub async fn list_nts(&self) -> CallToolResult {
-        let nts: Vec<Value> = self.registry.all().iter().map(NtEntry::summary).collect();
+        let nts: Vec<Value> = self.registry.all().iter().map(|n| n.summary()).collect();
         CallToolResult::structured(json!({ "nts": nts }))
     }
 
@@ -734,7 +737,7 @@ impl NtMcp {
             e.model()?;
             let handle = e.model.as_ref().expect("model() checked it");
             Ok(with_status(
-                e,
+                &e,
                 view::changes(&handle.changes_since(a.revision)),
             ))
         }))

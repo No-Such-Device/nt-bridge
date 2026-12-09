@@ -81,35 +81,54 @@ impl NtEntry {
     }
 }
 
+/// The NTs served. It only grows: an NT that goes away stays, absent, and
+/// keeps its name for when it returns (spec §11).
 #[derive(Default)]
 pub struct Registry {
-    nts: Vec<NtEntry>,
+    nts: std::sync::RwLock<Vec<Arc<NtEntry>>>,
 }
 
 impl Registry {
     pub fn new(nts: Vec<NtEntry>) -> Registry {
-        Registry { nts }
+        Registry {
+            nts: std::sync::RwLock::new(nts.into_iter().map(Arc::new).collect()),
+        }
     }
 
-    pub fn all(&self) -> &[NtEntry] {
-        &self.nts
+    pub fn all(&self) -> Vec<Arc<NtEntry>> {
+        self.nts.read().unwrap().clone()
+    }
+
+    /// Serve an NT that appeared after the start.
+    pub fn add(&self, nt: NtEntry) {
+        self.nts.write().unwrap().push(Arc::new(nt));
+    }
+
+    /// The NT with this identity (USB serial), if it was ever seen.
+    pub fn by_identity(&self, identity: &str) -> Option<Arc<NtEntry>> {
+        self.nts
+            .read()
+            .unwrap()
+            .iter()
+            .find(|n| n.identity == identity)
+            .cloned()
     }
 
     /// The NT named `name` (or with that serial). Without a name, the only
     /// supported NT.
-    pub fn find(&self, name: Option<&str>) -> Result<&NtEntry, ToolError> {
+    pub fn find(&self, name: Option<&str>) -> Result<Arc<NtEntry>, ToolError> {
+        let nts = self.nts.read().unwrap();
         let names = || {
-            self.nts
-                .iter()
+            nts.iter()
                 .map(|n| n.name.as_str())
                 .collect::<Vec<_>>()
                 .join(", ")
         };
         match name {
-            Some(want) => self
-                .nts
+            Some(want) => nts
                 .iter()
                 .find(|n| n.name == want || n.identity == want)
+                .cloned()
                 .ok_or_else(|| {
                     ToolError::new(
                         code::NOT_FOUND,
@@ -117,11 +136,11 @@ impl Registry {
                     )
                 }),
             None => {
-                let supported: Vec<&NtEntry> =
-                    self.nts.iter().filter(|n| n.model.is_some()).collect();
+                let supported: Vec<&Arc<NtEntry>> =
+                    nts.iter().filter(|n| n.model.is_some()).collect();
                 match supported.as_slice() {
-                    [one] => Ok(one),
-                    [] if self.nts.is_empty() => {
+                    [one] => Ok(Arc::clone(one)),
+                    [] if nts.is_empty() => {
                         Err(ToolError::new(code::NT_ABSENT, "no NT is connected"))
                     }
                     [] => Err(ToolError::new(

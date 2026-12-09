@@ -57,6 +57,64 @@ pub fn list() -> Vec<UsbNt> {
     }
 }
 
+/// A change to the MIDI setup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetupEvent {
+    /// The source with this ID (as in `UsbNt::input_id`) went away: its
+    /// device was unplugged or rebooted. CoreMIDI may go on listing it.
+    SourceRemoved(String),
+    SourceAdded(String),
+    /// The end of a set of changes: time to look at the ports again.
+    Changed,
+}
+
+/// Which NTs are really there, from the port list and the setup events:
+/// CoreMIDI may go on listing a source it said went away.
+#[derive(Debug, Default)]
+pub struct Presence {
+    gone: std::collections::HashSet<String>,
+}
+
+impl Presence {
+    /// The NTs present after `events`, of those `listed`.
+    pub fn update(
+        &mut self,
+        events: impl IntoIterator<Item = SetupEvent>,
+        listed: Vec<UsbNt>,
+    ) -> Vec<UsbNt> {
+        for e in events {
+            match e {
+                SetupEvent::SourceRemoved(id) => {
+                    self.gone.insert(id);
+                }
+                SetupEvent::SourceAdded(id) => {
+                    self.gone.remove(&id);
+                }
+                SetupEvent::Changed => {}
+            }
+        }
+        listed
+            .into_iter()
+            .filter(|n| !self.gone.contains(&n.input_id))
+            .collect()
+    }
+}
+
+/// Reports each change to the MIDI setup: devices plugged in or out. Start
+/// it before opening any port; CoreMIDI only updates a process's list of
+/// ports if a run loop serves its notifications. `None` where there is no
+/// watcher (other platforms), so NTs are found at start only.
+pub fn watch() -> Option<mpsc::UnboundedReceiver<SetupEvent>> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::watch()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// Any MIDI port pair whose name contains `name`, treated as an NT port.
 /// For an NT the platform layer does not recognise, e.g. one behind a MIDI
 /// interface. No serial: the identity is the input port's ID.
@@ -106,6 +164,24 @@ pub struct PortGuard {
 
 /// Open an NT's ports and start its session.
 pub fn open(nt: &UsbNt, sysex_id: u8, cfg: SessionConfig) -> anyhow::Result<(Session, PortGuard)> {
+    let (out, input, guard) = ports(nt)?;
+    Ok((Session::spawn(out, input, sysex_id, cfg), guard))
+}
+
+/// Open an NT's ports again, for the session it had before it went away.
+pub fn reopen(nt: &UsbNt, session: &Session) -> anyhow::Result<PortGuard> {
+    let (out, input, guard) = ports(nt)?;
+    session.attach(out, input);
+    Ok(guard)
+}
+
+type Ports = (
+    Box<dyn MidiOut>,
+    mpsc::UnboundedReceiver<Vec<u8>>,
+    PortGuard,
+);
+
+fn ports(nt: &UsbNt) -> anyhow::Result<Ports> {
     let mut mi = MidiInput::new("nt-bridge")?;
     mi.ignore(Ignore::None);
     let ip = mi
@@ -129,8 +205,7 @@ pub fn open(nt: &UsbNt, sysex_id: u8, cfg: SessionConfig) -> anyhow::Result<(Ses
     let out = mo
         .connect(&op, "nt-bridge-out")
         .map_err(|e| anyhow::anyhow!("open NT output: {e}"))?;
-    let session = Session::spawn(Box::new(Out(out)), rx, sysex_id, cfg);
-    Ok((session, PortGuard { _input: input }))
+    Ok((Box::new(Out(out)), rx, PortGuard { _input: input }))
 }
 
 #[cfg(test)]
@@ -145,6 +220,25 @@ mod tests {
             input_id: "1".into(),
             output_id: "2".into(),
         }
+    }
+
+    #[test]
+    fn a_source_said_gone_is_gone_while_still_listed() {
+        let mut p = Presence::default();
+        let listed = || vec![nt(Some("11112-0077"), 0)];
+        // A reboot: removed, then added a quarter second later; CoreMIDI
+        // lists the source throughout.
+        let removed = [SetupEvent::SourceRemoved("1".into()), SetupEvent::Changed];
+        assert!(p.update(removed, listed()).is_empty());
+        assert!(
+            p.update([SetupEvent::Changed], listed()).is_empty(),
+            "until added"
+        );
+        let added = [SetupEvent::SourceAdded("1".into()), SetupEvent::Changed];
+        assert_eq!(p.update(added, listed()), listed());
+        // Other sources do not matter.
+        let other = [SetupEvent::SourceRemoved("9".into())];
+        assert_eq!(p.update(other, listed()), listed());
     }
 
     #[test]

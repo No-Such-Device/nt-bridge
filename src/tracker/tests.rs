@@ -2172,3 +2172,44 @@ async fn replacing_the_file_of_a_plugin_in_use_is_refused() {
     let e = edit(&h, None, install("PLUG.o", "plug")).await.unwrap_err();
     assert!(e.message.contains("in use by slot(s) [0]"), "{e:?}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_unplugged_nt_is_absent_and_read_in_full_when_it_returns() {
+    let sim = sim_with(vec![clock_slot()]);
+    let (h, nt) = start(sim.clone(), TrackerConfig::default());
+    h.ready().await.unwrap();
+    nt.unplug();
+    let c = wait_for_change(&h, 0, Duration::from_secs(5)).await;
+    assert_eq!(
+        c.events[0].change,
+        Change::Health {
+            state: "absent".into()
+        }
+    );
+    // The model is kept while it is away.
+    assert_eq!(h.current().unwrap().preset.slots.len(), 1);
+    let gone = c.revision;
+    sim.lock().unwrap().slots[0].values[0] = 444;
+    sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        h.changes_since(gone).events.len(),
+        0,
+        "nothing read while away"
+    );
+    nt.replug();
+    let c = wait_for_change(&h, gone, Duration::from_secs(5)).await;
+    assert_eq!(
+        c.events[0].change,
+        Change::Health {
+            state: "responsive".into()
+        }
+    );
+    sleep(Duration::from_secs(2)).await;
+    assert!(
+        h.changes_since(gone)
+            .events
+            .iter()
+            .any(|e| matches!(&e.change, Change::ValueChanged { new, .. } if new.raw == 444)),
+        "the full read on return reports what changed while it was away"
+    );
+}

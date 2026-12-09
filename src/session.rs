@@ -14,6 +14,9 @@ pub trait MidiOut: Send + 'static {
     fn send(&mut self, bytes: &[u8]) -> Result<(), String>;
 }
 
+/// An NT's MIDI ports: where to send, and the raw bytes it sends.
+pub type Port = (Box<dyn MidiOut>, mpsc::UnboundedReceiver<Vec<u8>>);
+
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
     pub reply_timeout: Duration,
@@ -174,6 +177,8 @@ struct Job {
 #[derive(Clone)]
 pub struct Session {
     jobs: mpsc::UnboundedSender<Job>,
+    /// New ports for an NT that came back (hotplug).
+    attach: mpsc::UnboundedSender<Port>,
     health: watch::Receiver<Health>,
     /// Since when a long operation (an SD download) has held the queue.
     busy: watch::Receiver<Option<std::time::SystemTime>>,
@@ -190,6 +195,7 @@ impl Session {
         cfg: SessionConfig,
     ) -> Session {
         let (jobs, jobs_rx) = mpsc::unbounded_channel();
+        let (attach, attach_rx) = mpsc::unbounded_channel();
         let (health_tx, health) = watch::channel(Health::Responsive);
         let (id_tx, id) = watch::channel(sysex_id);
         let (busy_tx, busy) = watch::channel(None);
@@ -202,6 +208,7 @@ impl Session {
             pending: VecDeque::new(),
             last_sysex_rx: Instant::now(),
             jobs_rx,
+            attach_rx,
             client: VecDeque::new(),
             background: VecDeque::new(),
             cfg,
@@ -218,11 +225,18 @@ impl Session {
         tokio::spawn(task.run());
         Session {
             jobs,
+            attach,
             health,
             busy,
             id,
             other,
         }
+    }
+
+    /// Give a session whose NT went away the ports of its return. Requests
+    /// sent while it was gone have failed; new ones go to the new ports.
+    pub fn attach(&self, out: Box<dyn MidiOut>, input: mpsc::UnboundedReceiver<Vec<u8>>) {
+        let _ = self.attach.send((out, input));
     }
 
     /// Since when a long operation has held the NT's queue: until it ends,
@@ -302,6 +316,7 @@ struct Task {
     pending: VecDeque<MidiMessage>,
     last_sysex_rx: Instant,
     jobs_rx: mpsc::UnboundedReceiver<Job>,
+    attach_rx: mpsc::UnboundedReceiver<Port>,
     client: VecDeque<Job>,
     background: VecDeque<Job>,
     cfg: SessionConfig,
@@ -325,13 +340,22 @@ impl Task {
             if self.input_closed {
                 self.set_health(Health::Closed);
                 self.fail_queued(SessionError::Closed, true);
-                match self.jobs_rx.recv().await {
-                    Some(job) => {
-                        let _ = job.done.send(Err(SessionError::Closed));
-                        continue;
-                    }
-                    None => return,
+                tokio::select! {
+                    job = self.jobs_rx.recv() => match job {
+                        Some(job) => {
+                            let _ = job.done.send(Err(SessionError::Closed));
+                            continue;
+                        }
+                        None => return,
+                    },
+                    Some((out, input)) = self.attach_rx.recv() => self.reattach(out, input),
                 }
+                continue;
+            }
+            // The NT was replugged before its old port was seen to close.
+            if let Ok((out, input)) = self.attach_rx.try_recv() {
+                self.fail_queued(SessionError::Closed, true);
+                self.reattach(out, input);
             }
             if let Some(job) = self.next_job() {
                 self.run_job(job).await;
@@ -360,6 +384,21 @@ impl Task {
 
     fn health(&self) -> Health {
         *self.health_tx.borrow()
+    }
+
+    fn reattach(&mut self, out: Box<dyn MidiOut>, input: mpsc::UnboundedReceiver<Vec<u8>>) {
+        self.out = out;
+        self.input = input;
+        self.input_closed = false;
+        self.framer = Framer::default();
+        self.pending.clear();
+        self.failed_pings = 0;
+        self.last_write = None;
+        self.long_next = false;
+        self.last_ping = Instant::now();
+        self.busy_tx.send_replace(None);
+        info!(sysex_id = self.id, "NT ports attached again");
+        self.set_health(Health::Responsive);
     }
 
     fn set_health(&self, h: Health) {
@@ -803,7 +842,25 @@ pub(crate) mod tests {
     pub(crate) struct FakeNt {
         pub log: Log,
         /// Bytes "from the NT" that answer nothing (clock, CCs).
-        pub inject: mpsc::UnboundedSender<Vec<u8>>,
+        pub inject: Injector,
+        plug: Plug,
+        to_nt: mpsc::UnboundedSender<Vec<u8>>,
+        session: Session,
+    }
+
+    /// The fake NT's side of its USB port: empty while unplugged.
+    pub(crate) type Plug = Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>;
+
+    #[derive(Clone)]
+    pub(crate) struct Injector(Plug);
+
+    impl Injector {
+        pub fn send(&self, bytes: Vec<u8>) -> Result<(), &'static str> {
+            match self.0.lock().unwrap().as_ref() {
+                Some(tx) => tx.send(bytes).map_err(|_| "closed"),
+                None => Err("unplugged"),
+            }
+        }
     }
 
     /// Pass as `nt_id` for a fake that leaves every SysEx ID to `respond`.
@@ -827,7 +884,9 @@ pub(crate) mod tests {
         let (from_nt, input) = mpsc::unbounded_channel::<Vec<u8>>();
         let log: Log = Arc::default();
         let log2 = log.clone();
-        let inject = from_nt.clone();
+        let plug: Plug = Arc::new(Mutex::new(Some(from_nt)));
+        let p2 = plug.clone();
+        let to_nt2 = to_nt.clone();
         tokio::spawn(async move {
             while let Some(m) = nt_rx.recv().await {
                 log2.lock().unwrap().push((Instant::now(), m.clone()));
@@ -844,7 +903,9 @@ pub(crate) mod tests {
                     continue;
                 }
                 for (delay, bytes) in respond(p.id, p.cmd, p.payload, n) {
-                    let tx = from_nt.clone();
+                    let Some(tx) = p2.lock().unwrap().clone() else {
+                        continue;
+                    };
                     tokio::spawn(async move {
                         tokio::time::sleep(delay).await;
                         let _ = tx.send(bytes);
@@ -853,7 +914,14 @@ pub(crate) mod tests {
             }
         });
         let session = Session::spawn(Box::new(FakeOut(to_nt)), input, 0, cfg);
-        (session, FakeNt { log, inject })
+        let nt = FakeNt {
+            log,
+            inject: Injector(plug.clone()),
+            plug,
+            to_nt: to_nt2,
+            session: session.clone(),
+        };
+        (session, nt)
     }
 
     pub(crate) fn now(id: u8, cmd: u8, payload: &[u8]) -> Vec<(Duration, Vec<u8>)> {
@@ -861,6 +929,19 @@ pub(crate) mod tests {
     }
 
     impl FakeNt {
+        /// Pull the USB cable: the session's input closes.
+        pub fn unplug(&self) {
+            self.plug.lock().unwrap().take();
+        }
+
+        /// Plug it back in, as the Bridge's hotplug watcher would.
+        pub fn replug(&self) {
+            let (tx, input) = mpsc::unbounded_channel();
+            *self.plug.lock().unwrap() = Some(tx);
+            self.session
+                .attach(Box::new(FakeOut(self.to_nt.clone())), input);
+        }
+
         /// Commands of the NT SysEx sent, in order.
         pub fn cmds(&self) -> Vec<u8> {
             self.log
@@ -1382,5 +1463,37 @@ pub(crate) mod tests {
             vec![0x41]
         );
         assert!(session.busy_since().is_none(), "and free after");
+    }
+
+    #[tokio::test]
+    async fn an_unplugged_nt_is_absent_until_its_ports_are_attached_again() {
+        let (session, nt) = fake(0, SessionConfig::default(), |id, cmd, _, _| {
+            if cmd == 0x22 {
+                now(id, 0x32, b"v1.21.0\0")
+            } else {
+                vec![]
+            }
+        });
+        let version = || session.request(Request::new(0x22, &[]), Priority::Client);
+        assert!(version().await.is_ok());
+        let mut health = session.watch_health();
+        nt.unplug();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            health.wait_for(|h| *h == Health::Closed),
+        )
+        .await
+        .expect("absent")
+        .unwrap();
+        assert!(matches!(version().await, Err(SessionError::Closed)));
+        nt.replug();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            health.wait_for(|h| *h == Health::Responsive),
+        )
+        .await
+        .expect("back")
+        .unwrap();
+        assert!(version().await.is_ok());
     }
 }

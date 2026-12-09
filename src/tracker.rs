@@ -255,10 +255,25 @@ impl Tracker {
                 Err(e) => {
                     warn!(error = %e, "initial read of the NT failed; retrying");
                     if self.session.health() == Health::Closed {
-                        for c in waiting {
+                        for c in std::mem::take(&mut waiting) {
                             c.fail(e.clone());
                         }
-                        return;
+                        // Gone before it was read: wait for it to come back.
+                        loop {
+                            tokio::select! {
+                                r = health.wait_for(|h| *h != Health::Closed) => {
+                                    if r.is_err() {
+                                        return;
+                                    }
+                                    break;
+                                }
+                                req = commands.recv() => match req {
+                                    Some(c) => c.fail(e.clone()),
+                                    None => return,
+                                },
+                            }
+                        }
+                        continue;
                     }
                     let pause = sleep(self.cfg.retry_delay);
                     tokio::pin!(pause);
@@ -323,12 +338,10 @@ impl Tracker {
                             Health::Closed => "absent",
                         };
                         self.record(Source::Outside, vec![Change::Health { state: state.into() }]);
-                        if now == Health::Closed {
-                            return;
-                        }
-                        if last == Health::Unresponsive && now == Health::Responsive {
-                            // Anything may have changed meanwhile, and the
-                            // NT may have a new SysEx ID.
+                        // Back from silence or from being unplugged: anything
+                        // may have changed meanwhile (spec §11), so read it
+                        // all and report the differences.
+                        if last != Health::Responsive && now == Health::Responsive {
                             self.needs_full_read = true;
                             self.sweep_logged(true).await;
                         }

@@ -1,13 +1,14 @@
 //! macOS: NT identity from CoreMIDI. The probe found the USB serial number in
 //! the device property `SerialNumber` (e.g. `11112-0077`).
 
-use super::UsbNt;
+use super::{SetupEvent, UsbNt};
 use core_foundation_sys::base::{CFRelease, CFTypeRef};
 use core_foundation_sys::string::{
     CFStringCreateWithCString, CFStringGetCString, CFStringRef, kCFStringEncodingUTF8,
 };
 use coremidi_sys::*;
 use std::ffi::CString;
+use tokio::sync::mpsc;
 
 /// Endpoint names that mark a disting NT.
 const NT_PORT: &str = "disting NT";
@@ -104,4 +105,69 @@ pub fn list() -> Vec<UsbNt> {
         }
     }
     nts
+}
+
+unsafe extern "C" fn notified(m: *const MIDINotification, tx: *mut std::ffi::c_void) {
+    // SAFETY: CoreMIDI passes a valid notification, and `tx` is the sender
+    // leaked in `watch`, which lives as long as the process.
+    let (id, tx) = unsafe {
+        (
+            (*m).messageID as u32,
+            &*(tx as *const mpsc::UnboundedSender<SetupEvent>),
+        )
+    };
+    let event = if id == kMIDIMsgSetupChanged {
+        SetupEvent::Changed
+    } else if id == kMIDIMsgObjectAdded || id == kMIDIMsgObjectRemoved {
+        // SAFETY: these messages are add/remove notifications.
+        let n = unsafe { &*(m as *const MIDIObjectAddRemoveNotification) };
+        // Checked on hardware: the removed source's ID can still be read
+        // here, while its `Offline` flag cannot be trusted yet.
+        if n.childType != kMIDIObjectType_Source {
+            return;
+        }
+        let Some(uid) = unique_id(n.child) else {
+            return;
+        };
+        if id == kMIDIMsgObjectAdded {
+            SetupEvent::SourceAdded(uid.to_string())
+        } else {
+            SetupEvent::SourceRemoved(uid.to_string())
+        }
+    } else {
+        return;
+    };
+    let _ = tx.send(event);
+}
+
+/// A thread with a CoreMIDI client and a run loop serving it.
+pub fn watch() -> Option<mpsc::UnboundedReceiver<SetupEvent>> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (ready_tx, ready) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("midi-setup".into())
+        .spawn(move || {
+            let tx = Box::into_raw(Box::new(tx)) as *mut std::ffi::c_void;
+            let name = CString::new("nt-bridge-watch").expect("no NUL");
+            let mut client: MIDIClientRef = 0;
+            // SAFETY: `name` is a valid C string; the client and the leaked
+            // sender live until the process ends.
+            let status = unsafe {
+                let cf = CFStringCreateWithCString(
+                    std::ptr::null(),
+                    name.as_ptr(),
+                    kCFStringEncodingUTF8,
+                );
+                let s = MIDIClientCreate(cf, Some(notified), tx, &mut client);
+                CFRelease(cf as CFTypeRef);
+                s
+            };
+            let _ = ready_tx.send(status == 0);
+            if status == 0 {
+                // SAFETY: runs this thread's run loop, which has the client.
+                unsafe { core_foundation_sys::runloop::CFRunLoopRun() };
+            }
+        })
+        .ok()?;
+    ready.recv().ok()?.then_some(rx)
 }

@@ -2,7 +2,7 @@
 //! token (spec §3, §10, §11).
 
 use crate::mcp::NtMcp;
-use crate::registry::{NtEntry, Registry};
+use crate::registry::Registry;
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::Next;
@@ -114,7 +114,7 @@ async fn nts(State(registry): State<Arc<Registry>>) -> Json<Value> {
     let list: Vec<Value> = registry
         .all()
         .iter()
-        .map(|n: &NtEntry| {
+        .map(|n| {
             json!({
                 "name": n.name,
                 "identity": n.identity,

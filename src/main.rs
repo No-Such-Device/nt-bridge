@@ -2,17 +2,18 @@ use clap::{Parser, Subcommand};
 use nt_bridge::config::{self, Config};
 use nt_bridge::discovery::{self, Found};
 use nt_bridge::model::NtInfo;
-use nt_bridge::platform::{self, PortGuard, UsbNt};
+use nt_bridge::platform::{self, PortGuard, SetupEvent, UsbNt};
 use nt_bridge::registry::{NtEntry, Registry};
 use nt_bridge::server::{self, ServeConfig};
 use nt_bridge::session::{Session, SessionConfig};
 use nt_bridge::tracker::{self, TrackerConfig};
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// Keeps the USB MIDI connection to disting NTs and makes them usable from
 /// elsewhere.
@@ -177,68 +178,20 @@ async fn serve(
         ..TrackerConfig::default()
     };
 
-    let mut entries = Vec::new();
-    let mut guards = Vec::new();
+    // Before any port is opened: CoreMIDI updates this process's port list
+    // only once a run loop serves its notifications.
+    let setup_changes = platform::watch();
+    let registry = Arc::new(Registry::default());
+    let mut guards = HashMap::new();
     for nt in ports(cli, cfg)? {
-        // One NT that cannot be opened must not stop the others.
-        let (session, guard, found) = match connect(cli, cfg, &nt).await {
-            Ok(c) => c,
-            Err(e) => {
-                warn!(port = %nt.port_name, identity = %nt.identity(), error = %e, "cannot open NT; skipped");
-                continue;
-            }
-        };
-        let Some(f) = found.first() else {
-            warn!(port = %nt.port_name, identity = %nt.identity(), "NT did not answer; skipped");
-            continue;
-        };
-        if found.len() > 1 {
-            // One session per port addresses one SysEx ID at a time.
-            warn!(
-                port = %nt.port_name,
-                ids = ?found.iter().map(|f| f.sysex_id).collect::<Vec<_>>(),
-                "several NTs on one port; serving only SysEx ID {}", f.sysex_id
-            );
+        if let Some((entry, guard)) = admit(cli, cfg, &nt, &registry, &tracker_cfg).await {
+            guards.insert(nt.identity(), guard);
+            registry.add(entry);
         }
-        if let Err(e) = session.set_sysex_id(f.sysex_id).await {
-            warn!(port = %nt.port_name, error = %e, "NT went away while starting; skipped");
-            continue;
-        }
-        let mut name = base_name(&nt, cfg);
-        if entries.iter().any(|e: &NtEntry| e.name == name) {
-            // Two serials ending in the same four characters.
-            let unique = format!("{name}-{}", nt.identity());
-            warn!(%name, %unique, "NT name already taken; using the serial");
-            name = unique;
-        }
-        let model = supported(f).then(|| {
-            let info = NtInfo {
-                name: name.clone(),
-                identity: nt.identity(),
-                sysex_id: f.sysex_id,
-                firmware: f.version.clone(),
-                io: None,
-            };
-            tracker::spawn(session.clone(), info, tracker_cfg.clone())
-        });
-        if model.is_none() {
-            warn!(%name, firmware = %f.version, "firmware older than 1.21: listed as unsupported");
-        }
-        info!(%name, identity = %nt.identity(), sysex_id = f.sysex_id, firmware = %f.version, "serving NT");
-        entries.push(NtEntry {
-            name,
-            identity: nt.identity(),
-            port: nt.port_name.clone(),
-            firmware: f.version.clone(),
-            session,
-            model,
-        });
-        guards.push(guard);
     }
-    if entries.is_empty() {
+    if registry.all().is_empty() {
         warn!("no NT found; serving an empty list");
     }
-    let registry = Arc::new(Registry::new(entries));
     let cancel = CancellationToken::new();
     let stop = cancel.clone();
     tokio::spawn(async move {
@@ -246,9 +199,139 @@ async fn serve(
         info!("stopping");
         stop.cancel();
     });
-    let result = server::serve(registry, serve_cfg, cancel).await;
-    drop(guards);
-    result
+    let watching = async {
+        match setup_changes {
+            Some(changes) => hotplug(cli, cfg, &registry, &tracker_cfg, changes, guards).await,
+            None => {
+                warn!("no MIDI setup watcher: NTs are found at start only");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    tokio::select! {
+        result = server::serve(registry.clone(), serve_cfg, cancel) => result,
+        () = watching => Ok(()),
+    }
+}
+
+/// Open an NT found on USB and start serving it, under a name no other NT
+/// has. `None` if it cannot be opened or does not answer.
+async fn admit(
+    cli: &Cli,
+    cfg: &Config,
+    nt: &UsbNt,
+    registry: &Registry,
+    tracker_cfg: &TrackerConfig,
+) -> Option<(NtEntry, PortGuard)> {
+    // One NT that cannot be opened must not stop the others.
+    let (session, guard, found) = match connect(cli, cfg, nt).await {
+        Ok(c) => c,
+        Err(e) => {
+            warn!(port = %nt.port_name, identity = %nt.identity(), error = %e, "cannot open NT; skipped");
+            return None;
+        }
+    };
+    let Some(f) = found.first() else {
+        warn!(port = %nt.port_name, identity = %nt.identity(), "NT did not answer; skipped");
+        return None;
+    };
+    if found.len() > 1 {
+        // One session per port addresses one SysEx ID at a time.
+        warn!(
+            port = %nt.port_name,
+            ids = ?found.iter().map(|f| f.sysex_id).collect::<Vec<_>>(),
+            "several NTs on one port; serving only SysEx ID {}", f.sysex_id
+        );
+    }
+    if let Err(e) = session.set_sysex_id(f.sysex_id).await {
+        warn!(port = %nt.port_name, error = %e, "NT went away while starting; skipped");
+        return None;
+    }
+    let mut name = base_name(nt, cfg);
+    if registry.all().iter().any(|e| e.name == name) {
+        // Two serials ending in the same four characters.
+        let unique = format!("{name}-{}", nt.identity());
+        warn!(%name, %unique, "NT name already taken; using the serial");
+        name = unique;
+    }
+    let model = supported(f).then(|| {
+        let info = NtInfo {
+            name: name.clone(),
+            identity: nt.identity(),
+            sysex_id: f.sysex_id,
+            firmware: f.version.clone(),
+            io: None,
+        };
+        tracker::spawn(session.clone(), info, tracker_cfg.clone())
+    });
+    if model.is_none() {
+        warn!(%name, firmware = %f.version, "firmware older than 1.21: listed as unsupported");
+    }
+    info!(%name, identity = %nt.identity(), sysex_id = f.sysex_id, firmware = %f.version, "serving NT");
+    let entry = NtEntry {
+        name,
+        identity: nt.identity(),
+        port: nt.port_name.clone(),
+        firmware: f.version.clone(),
+        session,
+        model,
+    };
+    Some((entry, guard))
+}
+
+/// Follow NTs being plugged in and out (spec §11). One that goes has its
+/// ports closed, so its session and tunnels see it absent; one that comes
+/// back gets new ports for the same session, and its tracker reads it in
+/// full; a new one is served like those found at start.
+async fn hotplug(
+    cli: &Cli,
+    cfg: &Config,
+    registry: &Registry,
+    tracker_cfg: &TrackerConfig,
+    mut changes: tokio::sync::mpsc::UnboundedReceiver<SetupEvent>,
+    mut guards: HashMap<String, PortGuard>,
+) {
+    let mut presence = platform::Presence::default();
+    while let Some(first) = changes.recv().await {
+        let mut events = vec![first];
+        while let Ok(e) = changes.try_recv() {
+            events.push(e);
+        }
+        let nts = match ports(cli, cfg) {
+            Ok(listed) => presence.update(events, listed),
+            Err(e) => {
+                warn!(error = %e, "cannot list MIDI ports after a setup change");
+                continue;
+            }
+        };
+        let present: HashSet<String> = nts.iter().map(UsbNt::identity).collect();
+        debug!(nts = ?present, "MIDI setup changed");
+        guards.retain(|identity, _| {
+            let here = present.contains(identity);
+            if !here {
+                info!(%identity, "NT unplugged");
+            }
+            here
+        });
+        for nt in nts {
+            let identity = nt.identity();
+            if guards.contains_key(&identity) {
+                continue;
+            }
+            if let Some(entry) = registry.by_identity(&identity) {
+                match platform::reopen(&nt, &entry.session) {
+                    Ok(guard) => {
+                        info!(name = %entry.name, %identity, "NT plugged in again");
+                        guards.insert(identity, guard);
+                    }
+                    Err(e) => warn!(name = %entry.name, error = %e, "cannot reopen NT"),
+                }
+            } else if let Some((entry, guard)) = admit(cli, cfg, &nt, registry, tracker_cfg).await {
+                guards.insert(identity, guard);
+                registry.add(entry);
+            }
+        }
+    }
 }
 
 /// Ctrl-C, or SIGTERM (e.g. from launchd or `kill`).

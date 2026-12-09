@@ -385,12 +385,20 @@ impl Tracker {
                 })
             }
             Edit::SendTuning { scl, kbm } => {
+                // Check both before sending either.
+                let mut msgs = vec![];
                 let mut sent = vec![];
                 for (cmd, text, what) in [(0x11, scl, "scl"), (0x12, kbm, "kbm")] {
                     if let Some(t) = text {
-                        self.send(wire::tuning(cmd, &t)?).await?;
+                        msgs.push(wire::tuning(cmd, &t)?);
                         sent.push(what);
                     }
+                }
+                if msgs.is_empty() {
+                    return Err(invalid("give scl, kbm or both"));
+                }
+                for m in msgs {
+                    self.send(m).await?;
                 }
                 json!({
                     "sent": sent, "confirmed": false,
@@ -1506,17 +1514,25 @@ impl Tracker {
     async fn find_sysex_id(&self) -> Result<bool, ToolError> {
         let old = self.session.sysex_id();
         let deadline = Instant::now() + SETTLE;
+        let absent = || ToolError::new(code::NT_ABSENT, "the NT is absent");
+        let left = || deadline.saturating_duration_since(Instant::now());
         loop {
             if self.session.health() == Health::Closed {
-                return Err(ToolError::new(code::NT_ABSENT, "the NT is absent"));
+                return Err(absent());
             }
-            if crate::discovery::probe(&self.session, old, Some(PROBE))
+            if crate::discovery::probe(&self.session, old, Some(PROBE.min(left())))
                 .await
                 .is_some()
             {
                 return Ok(false);
             }
             for id in crate::discovery::scan_order(Some(old)) {
+                if self.session.health() == Health::Closed {
+                    return Err(absent());
+                }
+                if left().is_zero() {
+                    break;
+                }
                 if id != old
                     && crate::discovery::probe(&self.session, id, None)
                         .await
@@ -1529,7 +1545,10 @@ impl Tracker {
                     return Ok(true);
                 }
             }
-            if Instant::now() >= deadline {
+            if self.session.health() == Health::Closed {
+                return Err(absent());
+            }
+            if left().is_zero() {
                 return Err(ToolError::new(
                     code::NT_UNRESPONSIVE,
                     "the NT answers at no SysEx ID after the revert",

@@ -1869,17 +1869,20 @@ async fn unconfirmable_edits_are_sent_and_say_so() {
     .await
     .unwrap();
     assert_eq!(r["sent"], serde_json::json!(["scl"]));
-    let e = edit(
-        &h,
-        None,
-        Edit::SendTuning {
-            scl: None,
-            kbm: Some("caf\u{e9}".into()),
-        },
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(e.code, "invalid_argument");
+    // A bad file refuses the whole call: the good one is not sent either.
+    for (scl, kbm) in [(Some("! b.scl\n"), Some("caf\u{e9}")), (None, None)] {
+        let e = edit(
+            &h,
+            None,
+            Edit::SendTuning {
+                scl: scl.map(Into::into),
+                kbm: kbm.map(Into::into),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.code, "invalid_argument");
+    }
     let sent: Vec<Vec<u8>> = nt
         .log
         .lock()

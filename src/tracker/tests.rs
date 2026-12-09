@@ -80,6 +80,8 @@ struct Sim {
     sysex_id: u8,
     /// How many times the settings were saved (`0x67` action 0).
     settings_saved: usize,
+    /// Each SD file's date stamp, as a count of 2 s steps.
+    stamps: BTreeMap<String, u32>,
 }
 
 /// The preset files on the simulated SD card.
@@ -177,6 +179,16 @@ fn write(sim: &mut Sim, cmd: u8, p: &[u8]) {
             }
         }
         0x67 if p == [0] => sim.settings_saved += 1,
+        // Save: option 1 keeps an existing file, 2 replaces it.
+        0x36 => {
+            let path = format!("/presets/{}.json", sim.name.trim_end());
+            if p == [1] && sim.sd.contains_key(&path) {
+                return;
+            }
+            let body = format!("{{\"name\":\"{}\"}}", sim.name);
+            sim.sd.insert(path.clone(), body.into_bytes());
+            *sim.stamps.entry(path).or_default() += 1;
+        }
         0x53 => {
             let Some(s) = sim.slots.get_mut(p[0] as usize) else {
                 return;
@@ -378,6 +390,7 @@ fn sim_with(slots: Vec<SimSlot>) -> SharedSim {
         stale_count: None,
         sysex_id: 0,
         settings_saved: 0,
+        stamps: BTreeMap::new(),
     }))
 }
 
@@ -576,14 +589,17 @@ fn sd_card(sim: &mut Sim, p: &[u8]) -> Vec<u8> {
     match op {
         crate::sd::op::LIST => {
             let dir = text(data);
-            if dir != "/" && dir != "/programs/plug-ins" {
+            if !["/", "/programs/plug-ins", "/presets"].contains(&dir.as_str()) {
                 return error("Unable to open directory");
             }
             let mut out = vec![0, op];
             for (path, bytes) in &sim.sd {
                 if let Some(name) = path.strip_prefix(&format!("{dir}/")) {
                     out.push(0x20);
-                    out.extend([0; 6]);
+                    // 2026-12-09, at 00:00:00 plus two seconds a stamp.
+                    let t = sim.stamps.get(path).copied().unwrap_or(0);
+                    out.extend([0x01, 0x3B, 0x09]);
+                    out.extend(encode16(t as i32));
                     out.extend(crate::sd::encode_u64(bytes.len() as u64));
                     out.extend(name.as_bytes());
                     out.push(0);
@@ -1801,7 +1817,6 @@ async fn unconfirmable_edits_are_sent_and_say_so() {
     let (h, nt) = start(sim.clone(), quiet());
     h.ready().await.unwrap();
     for e in [
-        Edit::SavePreset { overwrite: false },
         Edit::SetDisplayMode {
             mode: DisplayMode::Overview,
         },
@@ -1820,10 +1835,10 @@ async fn unconfirmable_edits_are_sent_and_say_so() {
         .lock()
         .unwrap()
         .iter()
-        .filter(|(_, m)| [0x36, 0x20, 0x78].contains(&m[6]))
+        .filter(|(_, m)| [0x20, 0x78].contains(&m[6]))
         .map(|(_, m)| m[6..m.len() - 1].to_vec())
         .collect();
-    assert_eq!(sent, vec![vec![0x36, 1], vec![0x20, 2], vec![0x78, 1, 2]]);
+    assert_eq!(sent, vec![vec![0x20, 2], vec![0x78, 1, 2]]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2691,4 +2706,49 @@ async fn a_new_sysex_id_is_followed_and_one_not_taken_is_not() {
     )
     .await
     .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_save_is_confirmed_by_the_file_and_its_date_stamp() {
+    let sim = sim_with(vec![clock_slot()]);
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let save = |overwrite| Edit::SavePreset { overwrite };
+    let r = edit(&h, None, save(false)).await.unwrap();
+    assert_eq!(
+        (
+            r["path"].as_str(),
+            r["saved"].as_bool(),
+            r["created"].as_bool()
+        ),
+        (Some("/presets/Huron.json"), Some(true), Some(true)),
+        "{r}"
+    );
+    assert_eq!(r["file"]["modified"], "2026-12-09T00:00:02");
+    // There now: refused without overwrite, and nothing is sent.
+    let e = edit(&h, None, save(false)).await.unwrap_err();
+    assert_eq!(e.code, "invalid_argument");
+    assert_eq!(
+        e.current.unwrap()["file"]["modified"],
+        "2026-12-09T00:00:02"
+    );
+    assert_eq!(sim.lock().unwrap().stamps["/presets/Huron.json"], 1);
+    // Saved again within 2 s of the last: the Bridge waits for the stamp
+    // to be able to change.
+    let t = Instant::now();
+    let r = edit(&h, None, save(true)).await.unwrap();
+    assert!(
+        t.elapsed() >= Duration::from_millis(1900),
+        "{:?}",
+        t.elapsed()
+    );
+    assert_eq!(
+        (r["created"].as_bool(), r["file"]["modified"].as_str()),
+        (Some(false), Some("2026-12-09T00:00:04")),
+        "{r}"
+    );
+    // A save that leaves no mark is not confirmed.
+    sim.lock().unwrap().ignore_writes = true;
+    let e = edit(&h, None, save(true)).await.unwrap_err();
+    assert_eq!(e.code, "not_confirmed");
 }

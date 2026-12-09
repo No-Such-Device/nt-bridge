@@ -38,6 +38,13 @@ const PROGRAM_LOAD: Duration = Duration::from_secs(3);
 const PROGRAM_POLL: Duration = Duration::from_millis(100);
 /// The parameter that bypasses a slot.
 const BYPASS_PARAMETER: &str = "Bypass";
+/// The setting naming the folder presets are saved in, and its default.
+const PRESET_FOLDER_SETTING: &str = "Preset save folder";
+const PRESET_FOLDER: &str = "/presets";
+/// How long a preset save may take to show on the SD card.
+const SAVE: Duration = Duration::from_secs(5);
+/// A FAT date stamp's step.
+const FAT_STEP: Duration = Duration::from_secs(2);
 /// How long one SysEx ID probe waits for an answer: longer than discovery's
 /// scan, which expects most IDs to be empty.
 const PROBE: Duration = Duration::from_millis(200);
@@ -334,13 +341,7 @@ impl Tracker {
             Edit::LoadPreset { path, append } => self.load(&path, append, &source).await?,
             Edit::NewPreset => self.new_preset(&source).await?,
             Edit::RenameBus { bus, name } => self.rename_bus(bus, &name, &source).await?,
-            Edit::SavePreset { overwrite } => {
-                self.send(wire::save_preset(overwrite)).await?;
-                json!({
-                    "sent": true, "confirmed": false,
-                    "note": "the NT does not answer a save; it cannot be confirmed",
-                })
-            }
+            Edit::SavePreset { overwrite } => self.save_preset(overwrite).await?,
             Edit::SetDisplayMode { mode } => {
                 self.send(wire::display_mode(mode)).await?;
                 json!({
@@ -1200,6 +1201,76 @@ impl Tracker {
             "preset": m.preset.name, "slots": self.slots_json(), "appended": append,
             "changes": changes_json(&changes),
         }))
+    }
+
+    /// Save the preset to `<preset save folder>/<name>.json`. The NT does
+    /// not answer; the file appearing, or its date stamp or size changing,
+    /// confirms it. An existing file is refused unless `overwrite`, as the
+    /// NT would keep it.
+    async fn save_preset(&mut self, overwrite: bool) -> Result<Value, ToolError> {
+        let path = {
+            let m = self.model_ref()?;
+            let folder = m
+                .settings
+                .iter()
+                .find(|s| s.info.name == PRESET_FOLDER_SETTING)
+                .map(|s| s.value.display.trim().to_string())
+                .filter(|f| f.starts_with('/'))
+                .unwrap_or_else(|| PRESET_FOLDER.to_string());
+            format!(
+                "{}/{}.json",
+                folder.trim_end_matches('/'),
+                m.preset.name.trim_end()
+            )
+        };
+        let file = |e: &crate::sd::Entry| json!({ "modified": e.modified, "size": e.size });
+        let before = crate::ops::stat(&self.session, &path).await?;
+        if let Some(e) = &before
+            && !overwrite
+        {
+            return Err(ToolError {
+                code: code::INVALID,
+                message: format!("{path} exists; pass overwrite to replace it"),
+                current: Some(json!({ "path": path, "file": file(e) })),
+            });
+        }
+        // A FAT stamp counts in 2 s steps, and is no later than when the
+        // last save was seen: saving the same file again within 2 s of that
+        // could leave the stamp as it was.
+        if let Some((p, seen)) = &self.last_save
+            && *p == path
+        {
+            tokio::time::sleep_until(*seen + FAT_STEP).await;
+        }
+        self.send(wire::save_preset(overwrite)).await?;
+        let deadline = Instant::now() + SAVE;
+        let mut last = before.clone();
+        loop {
+            sleep(PROGRAM_POLL).await;
+            // The card may be busy while the NT writes.
+            if let Ok(now) = crate::ops::stat(&self.session, &path).await {
+                let changed = match (&before, &now) {
+                    (None, Some(_)) => true,
+                    (Some(b), Some(n)) => (&b.modified, b.size) != (&n.modified, n.size),
+                    _ => false,
+                };
+                if changed {
+                    self.last_save = Some((path.clone(), Instant::now()));
+                    let n = now.as_ref().expect("changed means it is there");
+                    return Ok(json!({
+                        "path": path, "saved": true, "created": before.is_none(),
+                        "file": file(n),
+                    }));
+                }
+                last = now;
+            }
+            if Instant::now() >= deadline {
+                return Err(not_confirmed(
+                    "the preset file did not appear or change; show_screen shows the NT's message",
+                    json!({ "path": path, "file": last.as_ref().map(file) }),
+                ));
+            }
+        }
     }
 
     async fn new_preset(&mut self, source: &Source) -> Result<Value, ToolError> {

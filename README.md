@@ -141,3 +141,5 @@ a scratch preset; some write to it:
 | `model_watch` | the live model and its events |
 | `tunnel_check` | the tunnel against a running `serve` |
 | `hotplug_probe` | how CoreMIDI shows devices coming and going; `reboot` reboots the NT |
+| `program_probe` | how long a Lua Script slot takes to load a program |
+| `silence_probe` | repeats the unpaced writes that once preceded the NT going silent |

@@ -76,6 +76,26 @@ pub struct Entry {
     pub name: String,
     pub directory: bool,
     pub size: u64,
+    /// When it was last written, by the NT's clock (no time zone), to the
+    /// 2 s a FAT stamp holds: `2026-12-09T14:05:32`. None when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified: Option<String>,
+}
+
+fn u21(b: &[u8]) -> u32 {
+    b.iter().fold(0, |a, &x| (a << 7) | (x & 0x7F) as u32)
+}
+
+/// A FAT date and time as ISO 8601; `None` for a zero or impossible date.
+pub fn fat_stamp(date: u32, time: u32) -> Option<String> {
+    let (day, month, year) = (date & 0x1F, (date >> 5) & 0x0F, 1980 + ((date >> 9) & 0x7F));
+    let (hour, minute, second) = ((time >> 11) & 0x1F, (time >> 5) & 0x3F, 2 * (time & 0x1F));
+    if !(1..=12).contains(&month) || day == 0 || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}"
+    ))
 }
 
 /// FAT attribute bit for a directory.
@@ -89,6 +109,7 @@ pub fn parse_list(p: &[u8]) -> Option<Vec<Entry>> {
     let mut out = Vec::new();
     while rest.len() > 17 {
         let attr = rest[0] & 0x3F;
+        let modified = fat_stamp(u21(&rest[1..4]), u21(&rest[4..7]));
         let size = decode_u64(&rest[7..17])?;
         let (name, used) = crate::codec::cstr(&rest[17..]);
         if name.is_empty() {
@@ -98,6 +119,7 @@ pub fn parse_list(p: &[u8]) -> Option<Vec<Entry>> {
             name,
             directory: attr & DIRECTORY != 0,
             size,
+            modified,
         });
         rest = &rest[17 + used..];
     }
@@ -152,7 +174,14 @@ mod tests {
         let mut p = vec![0x00, op::LIST];
         for (attr, size, name) in [(0x10u8, 0u64, "presets"), (0x20, 1234, "a.json")] {
             p.push(attr);
-            p.extend([0; 6]);
+            if size == 0 {
+                p.extend([0; 6]);
+            } else {
+                // 2026-12-09 14:05:32: date 0x5D89, time 0x70B0.
+                let (d, t) = (0x5D89u32, 0x70B0u32);
+                p.extend([(d >> 14) as u8, (d >> 7 & 0x7F) as u8, (d & 0x7F) as u8]);
+                p.extend([(t >> 14) as u8, (t >> 7 & 0x7F) as u8, (t & 0x7F) as u8]);
+            }
             p.extend(encode_u64(size));
             p.extend(name.as_bytes());
             p.push(0);
@@ -163,12 +192,14 @@ mod tests {
                 Entry {
                     name: "presets".into(),
                     directory: true,
-                    size: 0
+                    size: 0,
+                    modified: None,
                 },
                 Entry {
                     name: "a.json".into(),
                     directory: false,
-                    size: 1234
+                    size: 1234,
+                    modified: Some("2026-12-09T14:05:32".into()),
                 },
             ]
         );

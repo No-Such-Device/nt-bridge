@@ -189,6 +189,7 @@ pub fn spawn(session: Session, info: NtInfo, cfg: TrackerConfig) -> ModelHandle 
         edits_waiting: edits_waiting.clone(),
         structure_due: false,
         settings_due: false,
+        last_save: None,
         session,
         info,
         cfg,
@@ -227,6 +228,8 @@ struct Tracker {
     /// What tunnel writes can have changed, read back at `tunnel_due`.
     tunnel: BTreeSet<Scope>,
     tunnel_due: Option<Instant>,
+    /// The preset file the Bridge last saw a save of, and when.
+    last_save: Option<(String, Instant)>,
 }
 
 /// How a sweep ended.

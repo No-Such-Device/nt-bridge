@@ -642,7 +642,7 @@ impl NtMcp {
     }
 
     #[tool(
-        description = "List a directory on the NT's SD card: names, sizes, which are directories. Directories end in /."
+        description = "List a directory on the NT's SD card: names, sizes, when each was last written (by the NT's clock), which are directories. Directories end in /."
     )]
     pub async fn list_sd(&self, Parameters(a): Parameters<ListSdArgs>) -> CallToolResult {
         let paging = Paging::new(a.offset, a.limit, 100);
@@ -653,11 +653,15 @@ impl NtMcp {
             let entries: Vec<Value> = page
                 .into_iter()
                 .map(|e| {
-                    if e.directory {
+                    let mut v = if e.directory {
                         json!({ "name": format!("{}/", e.name) })
                     } else {
                         json!({ "name": e.name, "size": e.size })
+                    };
+                    if let Some(m) = e.modified {
+                        v["modified"] = json!(m);
                     }
+                    v
                 })
                 .collect();
             Ok(json!({ "path": path, "entries": entries, "page": info }))
@@ -1018,7 +1022,7 @@ impl NtMcp {
     }
 
     #[tool(
-        description = "Save the current preset to the SD card under its name. Cannot be confirmed (the NT does not answer). Without overwrite, an existing file of that name is kept."
+        description = "Save the current preset to the SD card as <preset save folder>/<name>.json. Confirmed by the file appearing, or its date stamp or size changing. A file of that name is refused unless `overwrite`."
     )]
     pub async fn save_preset(
         &self,

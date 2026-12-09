@@ -24,6 +24,18 @@ _Avoid_: user, consumer
 The stable name the **Bridge** gives an **NT**, which **Remote clients** use to address it. Behind it, an **NT** is identified by its MIDI port together with its SysEx ID, because two **NTs** on separate cables can share a SysEx ID.
 _Avoid_: SysEx ID, device ID (as the client-facing identity)
 
-**NT mirror**:
-The **Bridge**'s live representation of one **NT**'s state (preset, slots, parameters), kept in step with the **NT** and shared by every **Remote client** of that **NT**.
-_Avoid_: cache, model, snapshot
+**NT model**:
+The **Bridge**'s own representation of one **NT**'s state: its identity and settings, its algorithm library and its current preset. It changes only from what the **Bridge** observes of the **NT**, and every **Remote client** of that **NT** shares it.
+_Avoid_: mirror, cache, snapshot
+
+**Slot**:
+One position in an **NT**'s preset, holding one running algorithm with its specifications, custom name, values and mappings. Slots are in processing order, and a slot is addressed by its position.
+_Avoid_: algorithm index, instance
+
+**Algorithm shape**:
+The parameter layout of a **Slot**: its parameters with their ranges, units, scaling and enum strings, its pages, and its output-mode links. It is fixed when the algorithm is added (by algorithm, specifications and firmware) and stays the same while the algorithm runs, unless the algorithm is re-specified.
+_Avoid_: metadata, schema, parameter list
+
+**Confirmed change**:
+A change the **Bridge** sent to an **NT** and then read back, reported with what the **NT** actually holds afterwards, including side effects on other parameters.
+_Avoid_: ack, write (when the read-back is meant)

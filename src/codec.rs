@@ -145,6 +145,7 @@ pub struct Framer {
     max_sysex: usize,
     sysex: Option<Vec<u8>>,
     sysex_len: usize,
+    sysex_bytes: u64,
     running: Option<u8>,
     short: Vec<u8>,
 }
@@ -169,6 +170,7 @@ impl Framer {
             max_sysex,
             sysex: None,
             sysex_len: 0,
+            sysex_bytes: 0,
             running: None,
             short: Vec::new(),
         }
@@ -177,6 +179,12 @@ impl Framer {
     /// Whether a SysEx is partly received.
     pub fn in_sysex(&self) -> bool {
         self.sysex.is_some()
+    }
+
+    /// Total SysEx bytes seen so far (`F0`, payload data, and closing `F7`).
+    /// Real-time bytes (`F8`–`FF`) inside a SysEx do not advance this counter.
+    pub fn sysex_bytes(&self) -> u64 {
+        self.sysex_bytes
     }
 
     /// Drop any partial message (e.g. the port went away).
@@ -197,6 +205,7 @@ impl Framer {
             }
             if let Some(buf) = self.sysex.as_mut() {
                 if b == 0xF7 {
+                    self.sysex_bytes += 1;
                     let len = self.sysex_len + 1;
                     let mut buf = self.sysex.take().unwrap_or_default();
                     if len > self.max_sysex {
@@ -209,6 +218,7 @@ impl Framer {
                 }
                 if b < 0x80 {
                     self.sysex_len += 1;
+                    self.sysex_bytes += 1;
                     if self.sysex_len <= self.max_sysex {
                         buf.push(b);
                     }
@@ -223,6 +233,7 @@ impl Framer {
             if b == 0xF0 {
                 self.sysex = Some(vec![0xF0]);
                 self.sysex_len = 1;
+                self.sysex_bytes += 1;
                 self.short.clear();
                 self.running = None;
                 continue;

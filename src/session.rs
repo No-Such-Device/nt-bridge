@@ -374,16 +374,13 @@ impl Task {
     }
 
     fn frame(&mut self, bytes: &[u8]) {
-        let was_in_sysex = self.framer.in_sysex();
+        let before = self.framer.sysex_bytes();
         let mut out = Vec::new();
         let mut discards = Vec::new();
         self.framer.push(bytes, &mut out, &mut discards);
-        // Only SysEx counts as activity: MIDI clock or CCs must not hold off a
-        // timeout or settling.
-        if was_in_sysex
-            || self.framer.in_sysex()
-            || out.iter().any(|m| matches!(m, MidiMessage::Sysex(_)))
-        {
+        // Only SysEx bytes count as activity: MIDI clock or CCs (even mid-SysEx)
+        // must not hold off a timeout or settling.
+        if self.framer.sysex_bytes() != before {
             self.last_sysex_rx = Instant::now();
         }
         for d in discards {
@@ -1193,6 +1190,29 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(codec::cstr(&second.payload().unwrap()[4..]).0, "NEW");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn download_times_out_when_sysex_stalls_mid_frame_despite_clock() {
+        let (s, nt) = fake(0, SessionConfig::default(), |_, _, _, _| vec![]);
+        let tx = nt.inject.clone();
+        clock(&nt);
+        let t0 = Instant::now();
+        let req = tokio::time::timeout(
+            Duration::from_secs(60),
+            s.request(Request::new(0x7A, b"\x02/a.json\0"), Priority::Client),
+        );
+        let partial = async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            tx.send(vec![0xF0, 0, 0x21, 0x27, 0x6D, 0, 0x7A, 0x00, 0x02])
+                .unwrap();
+        };
+        let (r, ()) = tokio::join!(req, partial);
+        let r = r.expect("stalled mid-frame download ignored its idle timeout");
+        assert_eq!(r.unwrap_err(), SessionError::Timeout);
+        assert!(t0.elapsed() < Duration::from_secs(12));
+        assert_eq!(nt.cmds(), vec![0x7A], "SD operations are never retried");
+        assert_eq!(s.health(), Health::Responsive);
     }
 
     #[tokio::test(start_paused = true)]

@@ -188,6 +188,10 @@ impl<'a> Reader<'a> {
             let info = self
                 .decode(0x43, &Self::slot_param(slot, p), protocol::param_info)
                 .await?;
+            if info.number != p {
+                // The model addresses parameters by position.
+                return Err(ReadError::Malformed(0x43));
+            }
             let enums = if info.unit == unit::ENUM {
                 self.decode(0x49, &Self::slot_param(slot, p), protocol::enum_strings)
                     .await?

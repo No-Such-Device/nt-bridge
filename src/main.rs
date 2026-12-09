@@ -179,7 +179,14 @@ async fn serve(
     let mut entries = Vec::new();
     let mut guards = Vec::new();
     for nt in ports(cli, cfg)? {
-        let (session, guard, found) = connect(cli, cfg, &nt).await?;
+        // One NT that cannot be opened must not stop the others.
+        let (session, guard, found) = match connect(cli, cfg, &nt).await {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(port = %nt.port_name, identity = %nt.identity(), error = %e, "cannot open NT; skipped");
+                continue;
+            }
+        };
         let Some(f) = found.first() else {
             warn!(port = %nt.port_name, identity = %nt.identity(), "NT did not answer; skipped");
             continue;
@@ -192,8 +199,17 @@ async fn serve(
                 "several NTs on one port; serving only SysEx ID {}", f.sysex_id
             );
         }
-        session.set_sysex_id(f.sysex_id).await?;
-        let name = base_name(&nt, cfg);
+        if let Err(e) = session.set_sysex_id(f.sysex_id).await {
+            warn!(port = %nt.port_name, error = %e, "NT went away while starting; skipped");
+            continue;
+        }
+        let mut name = base_name(&nt, cfg);
+        if entries.iter().any(|e: &NtEntry| e.name == name) {
+            // Two serials ending in the same four characters.
+            let unique = format!("{name}-{}", nt.identity());
+            warn!(%name, %unique, "NT name already taken; using the serial");
+            name = unique;
+        }
         let model = supported(f).then(|| {
             let info = NtInfo {
                 name: name.clone(),
@@ -225,14 +241,36 @@ async fn serve(
     let cancel = CancellationToken::new();
     let stop = cancel.clone();
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            info!("stopping");
-            stop.cancel();
-        }
+        shutdown_signal().await;
+        info!("stopping");
+        stop.cancel();
     });
     let result = server::serve(registry, serve_cfg, cancel).await;
     drop(guards);
     result
+}
+
+/// Ctrl-C, or SIGTERM (e.g. from launchd or `kill`).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[tokio::main]

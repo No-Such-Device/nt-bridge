@@ -1,6 +1,7 @@
 use super::*;
 use axum::body::{Body, to_bytes};
 use axum::http::Request as HttpRequest;
+use axum::response::Response;
 use tower::ServiceExt;
 
 fn cfg(listen: &str, token: Option<&str>) -> ServeConfig {
@@ -160,4 +161,142 @@ async fn mcp_refuses_a_foreign_host_on_loopback() {
         .unwrap();
     let res = app.oneshot(req).await.unwrap();
     assert!(res.status().is_client_error(), "{}", res.status());
+}
+
+fn post_mcp(host: &str, auth: Option<&str>, body: String) -> HttpRequest<Body> {
+    let mut req = HttpRequest::post("/mcp")
+        .header(header::HOST, host)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream");
+    if let Some(a) = auth {
+        req = req.header(header::AUTHORIZATION, a);
+    }
+    req.body(Body::from(body)).unwrap()
+}
+
+fn initialize() -> String {
+    json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+        "protocolVersion":"2025-11-25","capabilities":{},
+        "clientInfo":{"name":"test","version":"0"}}})
+    .to_string()
+}
+
+#[tokio::test]
+async fn token_on_the_lan_any_host_and_scheme_case() {
+    let reg = crate::mcp::tests::registry(true);
+    let app = router(
+        reg,
+        &cfg("0.0.0.0:3848", Some("s3cret")),
+        CancellationToken::new(),
+    );
+    let status = |r: Response| r.status();
+    let res = app
+        .clone()
+        .oneshot(post_mcp("bridge.local:3848", None, initialize()))
+        .await
+        .unwrap();
+    assert_eq!(
+        status(res),
+        StatusCode::UNAUTHORIZED,
+        "POST /mcp needs the token too"
+    );
+    let res = app
+        .clone()
+        .oneshot(post_mcp(
+            "bridge.local:3848",
+            Some("bearer s3cret"),
+            initialize(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        status(res),
+        StatusCode::OK,
+        "any Host on the LAN; scheme case-insensitive"
+    );
+    let res = app
+        .clone()
+        .oneshot(post_mcp(
+            "bridge.local:3848",
+            Some("Bearer s3cret "),
+            initialize(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        status(res),
+        StatusCode::UNAUTHORIZED,
+        "the token is compared exactly"
+    );
+    let res = app
+        .clone()
+        .oneshot(post_mcp(
+            "bridge.local:3848",
+            Some("Basic s3cret"),
+            initialize(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(status(res), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn loopback_refuses_browser_origins_and_foreign_hosts_everywhere() {
+    let reg = crate::mcp::tests::registry(true);
+    let app = router(reg, &cfg("127.0.0.1:3848", None), CancellationToken::new());
+    let mut req = post_mcp("127.0.0.1:3848", None, initialize());
+    req.headers_mut()
+        .insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+    assert_eq!(
+        app.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let req = HttpRequest::get("/nts")
+        .header(header::HOST, "evil.example:3848")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    for host in ["localhost:3848", "[::1]:3848", "127.0.0.1"] {
+        let req = HttpRequest::get("/nts")
+            .header(header::HOST, host)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::OK,
+            "{host}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bodies_over_the_limit_are_refused() {
+    let reg = crate::mcp::tests::registry(true);
+    let mut c = cfg("127.0.0.1:3848", None);
+    c.max_body = 1024;
+    let app = router(reg, &c, CancellationToken::new());
+    let big = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"ping","params":{{"pad":"{}"}}}}"#,
+        "x".repeat(4096)
+    );
+    let res = app
+        .oneshot(post_mcp("127.0.0.1:3848", None, big))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[test]
+fn comparison_and_scheme() {
+    assert!(same(b"abc", b"abc"));
+    assert!(!same(b"abd", b"abc"));
+    assert!(!same(b"abcd", b"abc"));
+    assert!(!same(b"ab", b"abc"));
+    assert!(!same(b"", b"abc"));
+    assert_eq!(bearer("BEARER  tok"), Some("tok"));
+    assert_eq!(bearer("Bearer"), None);
+    assert_eq!(bearer("Token tok"), None);
 }

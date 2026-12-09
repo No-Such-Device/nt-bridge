@@ -46,9 +46,22 @@ pub fn check(cfg: &ServeConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Equal in time whatever the first difference.
-fn same(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+/// `given == token`, in time that depends only on the token's length.
+fn same(given: &[u8], token: &[u8]) -> bool {
+    let mut diff = u8::from(given.len() != token.len());
+    for (i, t) in token.iter().enumerate() {
+        diff |= t ^ given.get(i).copied().unwrap_or(0);
+    }
+    diff == 0
+}
+
+/// The credential of an `Authorization: Bearer <token>` header (scheme
+/// case-insensitive).
+fn bearer(v: &str) -> Option<&str> {
+    let (scheme, credential) = v.split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then(|| credential.trim_start_matches(' '))
 }
 
 async fn auth(State(token): State<Arc<str>>, req: Request, next: Next) -> Response {
@@ -56,14 +69,41 @@ async fn auth(State(token): State<Arc<str>>, req: Request, next: Next) -> Respon
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
-    if given.is_some_and(|g| same(g.trim().as_bytes(), token.as_bytes())) {
+        .and_then(bearer);
+    if given.is_some_and(|g| same(g.as_bytes(), token.as_bytes())) {
         return next.run(req).await;
     }
     (
         StatusCode::UNAUTHORIZED,
         [(header::WWW_AUTHENTICATE, "Bearer")],
         Json(json!({ "code": "unauthorized", "message": "missing or wrong bearer token" })),
+    )
+        .into_response()
+}
+
+/// On loopback: only loopback Host names, and no browser Origin, so a web
+/// page (directly or by DNS rebinding) cannot reach the NTs.
+async fn loopback_only(req: Request, next: Next) -> Response {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let name = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => host.split(':').next().unwrap_or(""),
+    };
+    let host_ok = matches!(name, "localhost" | "127.0.0.1" | "::1");
+    let origin_ok = !req.headers().contains_key(header::ORIGIN);
+    if host_ok && origin_ok {
+        return next.run(req).await;
+    }
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "code": "forbidden",
+            "message": "on loopback the Bridge takes only loopback Host names and no browser Origin",
+        })),
     )
         .into_response()
 }
@@ -99,10 +139,13 @@ pub fn router(registry: Arc<Registry>, cfg: &ServeConfig, cancel: CancellationTo
         LocalSessionManager::default().into(),
         mcp_cfg,
     );
-    let app = Router::new()
+    let mut app = Router::new()
         .route("/nts", get(nts))
         .with_state(registry)
         .route_service("/mcp", mcp);
+    if cfg.listen.ip().is_loopback() {
+        app = app.layer(axum::middleware::from_fn(loopback_only));
+    }
     match &cfg.token {
         Some(t) => app.layer(axum::middleware::from_fn_with_state(
             Arc::<str>::from(t.as_str()),
@@ -120,7 +163,9 @@ pub async fn serve(
 ) -> anyhow::Result<()> {
     check(&cfg)?;
     let app = router(registry, &cfg, cancel.child_token());
-    let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
+    let listener = tokio::net::TcpListener::bind(cfg.listen)
+        .await
+        .map_err(|e| anyhow::anyhow!("cannot listen on {}: {e}", cfg.listen))?;
     tracing::info!(listen = %cfg.listen, auth = cfg.token.is_some(), "serving /mcp and /nts");
     axum::serve(listener, app)
         .with_graceful_shutdown(async move { cancel.cancelled().await })

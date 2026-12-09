@@ -177,6 +177,8 @@ fn parameters_by_number_name_and_occurrence() {
         parameter(s, &r(Some(6), None, None)).unwrap_err().code,
         code::NOT_FOUND
     );
+    let e = parameter(s, &r(None, Some("Gain"), Some(0))).unwrap_err();
+    assert_eq!(e.message, "occurrence counts from 1");
 }
 
 #[test]
@@ -230,7 +232,7 @@ fn slot_paging_and_detail() {
 #[test]
 fn parameter_search_and_library() {
     let m = model();
-    let v = search(&m, "GAIN", None, Paging::new(None, None, 50));
+    let v = search(&m, "GAIN", None, Paging::new(None, None, 50)).unwrap();
     assert_eq!(v["page"]["total"], 2);
     assert_eq!(v["matches"][1]["slot_name"], "Carol Clock");
     let v = algorithms(&m, Some("lf"), Paging::new(None, None, 50));
@@ -271,4 +273,21 @@ fn errors_serialize_with_code() {
     );
     e.current = Some(json!(1));
     assert_eq!(e.to_json()["current"], 1);
+}
+
+#[test]
+fn search_in_a_missing_slot_is_not_found() {
+    let m = model();
+    let e = search(&m, "gain", Some(9), Paging::new(None, None, 50)).unwrap_err();
+    assert_eq!(e.code, code::NOT_FOUND);
+    let v = search(&m, "gain", Some(0), Paging::new(None, None, 50)).unwrap();
+    assert_eq!(v["page"]["total"], 2);
+}
+
+#[test]
+fn a_parameter_number_past_the_shape_does_not_panic() {
+    let m = model();
+    let s = &m.preset.slots[0];
+    assert_eq!(parameter_json(&m, s, 99, true), json!({ "number": 99 }));
+    assert_eq!(display(&m, s, 99), None);
 }

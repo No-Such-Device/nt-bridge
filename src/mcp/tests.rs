@@ -154,3 +154,92 @@ fn every_tool_has_a_schema() {
         );
     }
 }
+
+fn entry(name: &str, model: Option<ModelHandle>) -> NtEntry {
+    let (session, _) = fake(0, SessionConfig::default(), |_, _, _, _| vec![]);
+    NtEntry {
+        name: name.into(),
+        identity: format!("serial-{name}"),
+        port: "disting NT".into(),
+        firmware: "1.21.0".into(),
+        session,
+        model,
+    }
+}
+
+#[tokio::test]
+async fn nt_selection() {
+    let none = NtMcp::new(Arc::new(Registry::new(vec![])));
+    let v = err(none.show_preset(Parameters(NtArgs { nt: None })).await);
+    assert_eq!(v["code"], "nt_absent");
+
+    let two = NtMcp::new(Arc::new(Registry::new(vec![
+        entry("a", Some(ModelHandle::fixed(crate::view::tests::model()))),
+        entry("b", Some(ModelHandle::fixed(crate::view::tests::model()))),
+    ])));
+    let v = err(two.show_preset(Parameters(NtArgs { nt: None })).await);
+    assert_eq!(v["code"], "not_found");
+    assert!(v["message"].as_str().unwrap().contains("a, b"));
+    ok(two
+        .show_preset(Parameters(NtArgs {
+            nt: Some("b".into()),
+        }))
+        .await);
+    ok(two
+        .show_preset(Parameters(NtArgs {
+            nt: Some("serial-a".into()),
+        }))
+        .await);
+}
+
+#[tokio::test]
+async fn before_the_initial_read_tools_say_so() {
+    let mcp = NtMcp::new(Arc::new(Registry::new(vec![entry(
+        "a",
+        Some(ModelHandle::pending()),
+    )])));
+    let v = err(mcp.show_preset(Parameters(NtArgs { nt: None })).await);
+    assert_eq!(v["code"], "nt_unresponsive");
+    assert!(v["message"].as_str().unwrap().contains("first time"));
+}
+
+#[tokio::test]
+async fn refresh_without_a_tracker_reports_the_nt_absent() {
+    let mcp = NtMcp::new(registry(true));
+    let v = err(mcp.refresh(Parameters(NtArgs { nt: None })).await);
+    assert_eq!(v["code"], "nt_absent");
+}
+
+#[tokio::test(start_paused = true)]
+async fn replies_from_an_unresponsive_nt_carry_its_status() {
+    let reg = registry(true);
+    let session = reg.all()[0].session.clone();
+    let _ = session
+        .request(
+            crate::session::Request::new(0x60, &[]),
+            crate::session::Priority::Client,
+        )
+        .await;
+    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    assert_eq!(reg.all()[0].status(), NtStatus::Unresponsive);
+    let mcp = NtMcp::new(reg);
+    let v = ok(mcp.show_preset(Parameters(NtArgs { nt: None })).await);
+    assert_eq!(v["status"], "unresponsive", "the model is served, flagged");
+}
+
+#[test]
+fn read_errors_map_to_codes() {
+    use crate::reader::ReadError;
+    use crate::session::SessionError;
+    let c = |e| ToolError::from_read(&e).code;
+    assert_eq!(
+        c(ReadError::Session(SessionError::Timeout)),
+        "nt_unresponsive"
+    );
+    assert_eq!(c(ReadError::Session(SessionError::Closed)), "nt_absent");
+    assert_eq!(
+        c(ReadError::Session(SessionError::Nt("x".into()))),
+        "nt_error"
+    );
+    assert_eq!(c(ReadError::Malformed(0x43)), "nt_error");
+}

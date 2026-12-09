@@ -67,7 +67,13 @@ impl Config {
         if c.sweep_interval_ms.is_some_and(|ms| ms < 100) {
             anyhow::bail!("sweep_interval_ms must be at least 100");
         }
+        let mut names = std::collections::BTreeSet::new();
         for (id, nt) in &c.nts {
+            if let Some(n) = &nt.name
+                && !names.insert(n.as_str())
+            {
+                anyhow::bail!("NT name \"{n}\" is given twice");
+            }
             if nt.sysex_id.is_some_and(|s| s > 126) {
                 anyhow::bail!("nts.\"{id}\".sysex_id must be 0–126");
             }
@@ -148,6 +154,7 @@ mod tests {
         assert!(Config::parse("sweep_interval_ms = 10").is_err());
         assert!(Config::parse("[nts.x]\nsysex_id = 127").is_err());
         assert!(Config::parse("lisen = \"x\"").is_err());
+        assert!(Config::parse("[nts.a]\nname = \"x\"\n[nts.b]\nname = \"x\"").is_err());
     }
 
     #[test]

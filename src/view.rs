@@ -26,6 +26,20 @@ pub mod code {
 }
 
 impl ToolError {
+    /// The error for a failed read of the NT.
+    pub fn from_read(e: &crate::reader::ReadError) -> ToolError {
+        use crate::reader::ReadError;
+        use crate::session::SessionError;
+        let c = match e {
+            ReadError::Session(SessionError::Timeout | SessionError::Unresponsive) => {
+                code::NT_UNRESPONSIVE
+            }
+            ReadError::Session(SessionError::Closed) => code::NT_ABSENT,
+            ReadError::Session(_) | ReadError::Malformed(_) => code::NT_ERROR,
+        };
+        ToolError::new(c, e.to_string())
+    }
+
     pub fn new(code: &'static str, message: impl Into<String>) -> ToolError {
         ToolError {
             code,
@@ -199,13 +213,17 @@ pub fn parameter(s: &Slot, r: &ParamRef) -> Result<u16, ToolError> {
         ));
     };
     let want = name.trim().to_lowercase();
-    let occurrence = r.occurrence.unwrap_or(1).max(1) as usize;
+    let occurrence = r.occurrence.unwrap_or(1) as usize;
+    if occurrence == 0 {
+        return Err(ToolError::new(code::NOT_FOUND, "occurrence counts from 1"));
+    }
     let matches: Vec<u16> = s
         .shape
         .parameters
         .iter()
-        .filter(|p| p.info.name.trim().to_lowercase() == want)
-        .map(|p| p.info.number)
+        .enumerate()
+        .filter(|(_, p)| p.info.name.trim().to_lowercase() == want)
+        .map(|(n, _)| n as u16)
         .collect();
     if let Some(n) = matches.get(occurrence - 1) {
         return Ok(*n);
@@ -274,7 +292,9 @@ fn mapping_json(s: &Slot, number: u16) -> Option<Value> {
 
 /// One parameter: compact, or with `detail` its whole definition.
 fn parameter_json(model: &NtModel, s: &Slot, number: u16, detail: bool) -> Value {
-    let p = &s.shape.parameters[number as usize];
+    let Some(p) = s.shape.parameters.get(number as usize) else {
+        return json!({ "number": number });
+    };
     let v = s.values.get(number as usize);
     let mut o = Map::new();
     o.insert("number".into(), json!(number));
@@ -406,16 +426,24 @@ pub fn parameter_view(model: &NtModel, index: usize, s: &Slot, number: u16) -> V
 }
 
 /// `search_parameters`: parameters whose name contains `query`.
-pub fn search(model: &NtModel, query: &str, only_slot: Option<usize>, paging: Paging) -> Value {
+pub fn search(
+    model: &NtModel,
+    query: &str,
+    only_slot: Option<usize>,
+    paging: Paging,
+) -> Result<Value, ToolError> {
+    if let Some(i) = only_slot {
+        slot(model, i, None)?;
+    }
     let want = query.trim().to_lowercase();
     let mut hits = Vec::new();
     for (i, s) in model.preset.slots.iter().enumerate() {
         if only_slot.is_some_and(|o| o != i) {
             continue;
         }
-        for p in &s.shape.parameters {
+        for (n, p) in s.shape.parameters.iter().enumerate() {
             if p.info.name.to_lowercase().contains(&want) {
-                let mut v = parameter_json(model, s, p.info.number, false);
+                let mut v = parameter_json(model, s, n as u16, false);
                 v["slot"] = json!(i);
                 v["slot_name"] = json!(s.name);
                 hits.push(v);
@@ -423,7 +451,7 @@ pub fn search(model: &NtModel, query: &str, only_slot: Option<usize>, paging: Pa
         }
     }
     let (page, info) = paging.apply(hits);
-    json!({ "revision": model.revision, "page": info, "matches": page })
+    Ok(json!({ "revision": model.revision, "page": info, "matches": page }))
 }
 
 /// `list_algorithms`: the library, optionally filtered by name or GUID.

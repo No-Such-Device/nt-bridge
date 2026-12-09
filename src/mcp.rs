@@ -2,7 +2,7 @@
 //! from the NT model, plus `refresh`.
 
 use crate::registry::{NtEntry, NtStatus, Registry};
-use crate::view::{self, Expect, Paging, ParamRef, ToolError, code};
+use crate::view::{self, Expect, Paging, ParamRef, ToolError};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::CallToolResult;
@@ -179,7 +179,7 @@ impl NtMcp {
     pub async fn search_parameters(&self, Parameters(a): Parameters<SearchArgs>) -> CallToolResult {
         let paging = Paging::new(a.offset, a.limit, 50);
         self.read(a.nt.as_deref(), |m| {
-            Ok(view::search(m, &a.query, a.slot, paging))
+            view::search(m, &a.query, a.slot, paging)
         })
     }
 
@@ -222,13 +222,13 @@ impl NtMcp {
             return reply(Err(e));
         }
         let handle = entry.model.as_ref().expect("model() checked it");
-        reply(match handle.refresh().await {
-            Ok(revision) => Ok(json!({ "revision": revision })),
-            Err(e) => Err(match entry.status() {
-                NtStatus::Absent => ToolError::new(code::NT_ABSENT, e.to_string()),
-                _ => ToolError::new(code::NT_UNRESPONSIVE, e.to_string()),
-            }),
-        })
+        reply(
+            handle
+                .refresh()
+                .await
+                .map(|revision| json!({ "revision": revision }))
+                .map_err(|e| ToolError::from_read(&e)),
+        )
     }
 }
 

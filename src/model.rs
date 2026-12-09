@@ -317,8 +317,9 @@ impl EventLog {
     }
 
     pub fn since(&self, revision: u64) -> Changes {
-        // Complete only if no event after `revision` has been evicted.
-        let truncated = revision < self.dropped_through;
+        // Complete only if no event after `revision` has been evicted. A
+        // revision from the future means the Bridge restarted: re-read.
+        let truncated = revision < self.dropped_through || revision > self.revision;
         Changes {
             revision: self.revision,
             events: self
@@ -458,6 +459,7 @@ mod tests {
         log.record(Source::Outside, vec![e(1), e(2)]);
         log.record(Source::Outside, vec![e(3), e(4)]);
         assert!(log.since(0).truncated, "event 1 of revision 1 was evicted");
+        assert!(log.since(9).truncated, "a revision from before a restart");
         assert!(!log.since(1).truncated);
         assert_eq!(log.since(1).events.len(), 2);
     }

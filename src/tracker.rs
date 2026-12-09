@@ -81,6 +81,18 @@ impl ModelHandle {
         }
     }
 
+    /// A handle whose initial read has not finished.
+    #[cfg(test)]
+    pub(crate) fn pending() -> ModelHandle {
+        let (_, model_rx) = watch::channel(None);
+        let (refresh, _) = mpsc::unbounded_channel();
+        ModelHandle {
+            model: model_rx,
+            log: Arc::new(Mutex::new(EventLog::new(10))),
+            refresh,
+        }
+    }
+
     /// Re-read everything now. Returns the revision afterwards.
     pub async fn refresh(&self) -> Result<u64, ReadError> {
         let (tx, rx) = oneshot::channel();

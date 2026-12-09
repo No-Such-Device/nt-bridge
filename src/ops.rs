@@ -402,23 +402,35 @@ pub async fn rename(session: &Session, from: &str, to: &str) -> Result<Value, To
     if from == to {
         return Err(invalid("from and to are the same path"));
     }
+    if from.len() + to.len() > PATH_MAX {
+        return Err(invalid(format!(
+            "the two paths together are over {PATH_MAX} characters"
+        )));
+    }
     let (from_l, to_l) = (from.to_ascii_lowercase(), to.to_ascii_lowercase());
     if to_l.starts_with(&format!("{from_l}/")) {
         return Err(invalid("a directory cannot move into itself"));
     }
+    // The same entry, ignoring case: only the case of its own name can
+    // change here, not that of the directories above it.
     let case_only = from_l == to_l;
     let entry = stat(session, from)
         .await?
         .ok_or_else(|| ToolError::new(code::NOT_FOUND, format!("no file or directory {from}")))?;
+    let (_, to_name) = split(to)?;
+    if case_only && entry.name == to_name {
+        return Err(invalid(format!(
+            "{from} is already called {to_name}; the case of the directories above it is not changed by renaming it"
+        )));
+    }
     if !case_only && stat(session, to).await?.is_some() {
         return Err(invalid(format!("{to} exists")));
     }
     let data = [from.as_bytes(), &[0], to.as_bytes(), &[0]].concat();
     sd(session, sd::request(sd::op::RENAME, &data)).await?;
-    let (_, name) = split(to)?;
     let landed = stat(session, to)
         .await?
-        .is_some_and(|e| e.name == name && e.directory == entry.directory);
+        .is_some_and(|e| e.name == to_name && e.directory == entry.directory);
     let left = case_only || stat(session, from).await?.is_none();
     if !(landed && left) {
         return Err(ToolError::new(

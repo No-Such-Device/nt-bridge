@@ -445,6 +445,7 @@ impl Task {
         self.failed_pings = 0;
         self.last_write = None;
         self.long_next = false;
+        self.hold_until = None;
         self.last_ping = Instant::now();
         self.busy_tx.send_replace(None);
         info!(sysex_id = self.id, "NT ports attached again");
@@ -567,9 +568,12 @@ impl Task {
         loop {
             let deadline = match wait {
                 Wait::Fixed(d) => start + d,
+                // The download is one SysEx: while it is being framed, the
+                // gap limit applies; until it starts, the first-bytes one.
+                // Other SysEx that comes and goes changes neither.
                 Wait::Idle { first, idle, total } => {
-                    let by = if self.last_sysex_rx > start {
-                        self.last_sysex_rx + idle
+                    let by = if self.framer.in_sysex() {
+                        self.last_sysex_rx.max(start) + idle
                     } else {
                         start + first
                     };
@@ -649,10 +653,18 @@ impl Task {
         Ok(())
     }
 
-    /// Wait out a hold (after an SD remount).
+    /// Wait out a hold (after an SD remount), passing on what arrives
+    /// meanwhile.
     async fn hold(&mut self) {
-        if let Some(t) = self.hold_until.take() {
-            sleep_until(t).await;
+        let Some(t) = self.hold_until.take() else {
+            return;
+        };
+        while !self.input_closed {
+            match self.step(t).await {
+                Step::Msg(m) => self.unsolicited(m),
+                Step::Progress => {}
+                Step::Timeout | Step::Closed => return,
+            }
         }
     }
 
@@ -695,7 +707,13 @@ impl Task {
                 tunnel,
             } => {
                 let r = self.run_normal(cmd, &payload, tunnel).await;
-                if cmd == 0x7A && payload.first() == Some(&sd::op::REMOUNT) {
+                let remounted = cmd == 0x7A
+                    && payload.first() == Some(&sd::op::REMOUNT)
+                    && r.as_ref().is_ok_and(|r| {
+                        r.payload()
+                            .is_some_and(|p| p.starts_with(&[0, sd::op::REMOUNT]))
+                    });
+                if remounted {
                     self.hold_until = Some(Instant::now() + self.cfg.remount_settle);
                 }
                 r
@@ -1320,14 +1338,13 @@ pub(crate) mod tests {
                 .unwrap_or_else(|e| panic!("{cmd:#x}: {e}"));
             assert!(r.messages.is_empty(), "{cmd:#x}");
             assert_eq!(t.elapsed(), Duration::from_millis(ms), "{cmd:#x}");
-            // The next request is answered straight away (after a remount,
-            // once its hold is over).
-            let hold = if cmd == 0x7A { 1000 } else { 0 };
+            // The next request is answered straight away (a remount that
+            // goes unanswered holds nothing).
             let t = Instant::now();
             s.request(Request::new(0x22, &[]), Priority::Client)
                 .await
                 .unwrap();
-            assert_eq!(t.elapsed(), Duration::from_millis(hold), "after {cmd:#x}");
+            assert_eq!(t.elapsed(), Duration::ZERO, "after {cmd:#x}");
         }
         assert_eq!(s.health(), Health::Responsive);
         // Each sent once: no retries, no pings.
@@ -1369,6 +1386,29 @@ pub(crate) mod tests {
             assert_eq!(t.elapsed(), Duration::ZERO);
         }
         assert_eq!(nt.cmds(), vec![0x7A, 0x7A, 0x22, 0x7A, 0x7A, 0x22]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_remount_the_nt_refuses_holds_nothing() {
+        let (s, _) = fake(0, SessionConfig::default(), |id, cmd, _, _| match cmd {
+            0x7A => now(id, 0x7A, b"\x01Remount failed\0"),
+            0x22 => now(id, 0x32, b"v1.21.0\0x\0"),
+            _ => vec![],
+        });
+        let remount = crate::sd::request(sd::op::REMOUNT, &[0]);
+        s.request(Request::tunnel(0x7A, &remount), Priority::Client)
+            .await
+            .unwrap();
+        assert!(
+            s.request(Request::new(0x7A, &remount), Priority::Client)
+                .await
+                .is_err()
+        );
+        let t = Instant::now();
+        s.request(Request::new(0x22, &[]), Priority::Client)
+            .await
+            .unwrap();
+        assert_eq!(t.elapsed(), Duration::ZERO);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1468,17 +1508,22 @@ pub(crate) mod tests {
                 (0x7A, op::DELETE) => {
                     vec![(Duration::from_secs(40), codec::build(id, 0x7A, &[0, 3]))]
                 }
-                (0x7A, op::DOWNLOAD) => vec![(
-                    Duration::from_secs(30),
-                    codec::build(
-                        id,
-                        0x7A,
-                        &[
-                            0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                            0, 4, 1,
-                        ],
+                (0x7A, op::DOWNLOAD) => vec![
+                    // Other SysEx while the card is busy does not start the
+                    // download's gap limit.
+                    (Duration::from_secs(5), codec::build(id, 0x09, b"lua\0")),
+                    (
+                        Duration::from_secs(30),
+                        codec::build(
+                            id,
+                            0x7A,
+                            &[
+                                0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                0, 0, 0, 4, 1,
+                            ],
+                        ),
                     ),
-                )],
+                ],
                 _ => vec![],
             }
         });

@@ -104,6 +104,11 @@ fn parent(path: &str) -> String {
     }
 }
 
+/// The stored path that is `path`, ignoring case as the NT's FAT card does.
+fn find<'a>(mut keys: impl Iterator<Item = &'a String>, path: &str) -> Option<String> {
+    keys.find(|k| k.eq_ignore_ascii_case(path)).cloned()
+}
+
 /// A card whose directories can change: listings show them, and make
 /// directory, rename and remount work as on the NT.
 fn card_full(dirs: &[&str], fail_at: usize) -> (Session, Card, Dirs) {
@@ -124,44 +129,33 @@ fn card_full(dirs: &[&str], fail_at: usize) -> (Session, Card, Dirs) {
         let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
         let mut files = f.lock().unwrap();
         let mut dirs = d.lock().unwrap();
-        let exists = |files: &BTreeMap<String, Vec<u8>>, dirs: &[String], path: &str| {
-            let l = path.to_ascii_lowercase();
-            files
-                .keys()
-                .chain(dirs.iter())
-                .any(|k| k.to_ascii_lowercase() == l)
+        // Paths compare ignoring case, as on the NT's FAT card.
+        let under = |k: &str, dir: &str| -> Option<String> {
+            let prefix = if dir == "/" {
+                "/".to_string()
+            } else {
+                format!("{dir}/")
+            };
+            (k.len() > prefix.len() && k[..prefix.len()].eq_ignore_ascii_case(&prefix))
+                .then(|| k[prefix.len()..].to_string())
         };
         match op {
             sd::op::LIST => {
-                let dir = text(data);
-                if !dirs.contains(&dir) {
+                let Some(dir) = find(dirs.iter(), &text(data)) else {
                     return error("Unable to open directory");
-                }
-                let prefix = if dir == "/" {
-                    "/".to_string()
-                } else {
-                    format!("{dir}/")
                 };
                 let mut body = vec![0, sd::op::LIST];
-                for sub in dirs.iter() {
-                    if let Some(name) = sub.strip_prefix(&prefix)
-                        && !name.is_empty()
+                let entries = dirs
+                    .iter()
+                    .map(|d| (d, 0x10u8, 0u64))
+                    .chain(files.iter().map(|(f, b)| (f, 0x20, b.len() as u64)));
+                for (path, attr, size) in entries {
+                    if let Some(name) = under(path, &dir)
                         && !name.contains('/')
                     {
-                        body.push(0x10);
+                        body.push(attr);
                         body.extend([0; 6]);
-                        body.extend(sd::encode_u64(0));
-                        body.extend(name.as_bytes());
-                        body.push(0);
-                    }
-                }
-                for (path, bytes) in files.iter() {
-                    if let Some(name) = path.strip_prefix(&prefix)
-                        && !name.contains('/')
-                    {
-                        body.push(0x20);
-                        body.extend([0; 6]);
-                        body.extend(sd::encode_u64(bytes.len() as u64));
+                        body.extend(sd::encode_u64(size));
                         body.extend(name.as_bytes());
                         body.push(0);
                     }
@@ -178,18 +172,22 @@ fn card_full(dirs: &[&str], fail_at: usize) -> (Session, Card, Dirs) {
             },
             sd::op::DELETE => {
                 let path = text(data);
-                let prefix = format!("{path}/");
-                let empty = !files
-                    .keys()
-                    .chain(dirs.iter())
-                    .any(|k| k.starts_with(&prefix));
-                if files.remove(&path).is_some() {
-                    reply(&[0, sd::op::DELETE])
-                } else if empty && let Some(i) = dirs.iter().position(|d| *d == path) {
-                    dirs.remove(i);
-                    reply(&[0, sd::op::DELETE])
-                } else {
-                    error("Unable to delete file")
+                if let Some(k) = find(files.keys(), &path) {
+                    files.remove(&k);
+                    return reply(&[0, sd::op::DELETE]);
+                }
+                let empty = |d: &str| {
+                    !files
+                        .keys()
+                        .chain(dirs.iter())
+                        .any(|k| under(k, d).is_some())
+                };
+                match find(dirs.iter(), &path) {
+                    Some(d) if d != "/" && empty(&d) => {
+                        dirs.retain(|x| *x != d);
+                        reply(&[0, sd::op::DELETE])
+                    }
+                    _ => error("Unable to delete file"),
                 }
             }
             sd::op::UPLOAD => {
@@ -214,27 +212,47 @@ fn card_full(dirs: &[&str], fail_at: usize) -> (Session, Card, Dirs) {
             }
             sd::op::MKDIR => {
                 let path = text(data);
-                if exists(&files, &dirs, &path) || !dirs.contains(&parent(&path)) {
-                    return error("Unable to create folder");
+                let taken = find(files.keys().chain(dirs.iter()), &path).is_some();
+                match find(dirs.iter(), &parent(&path)) {
+                    Some(p) if !taken => {
+                        let name = &path[path.rfind('/').unwrap() + 1..];
+                        dirs.push(if p == "/" {
+                            format!("/{name}")
+                        } else {
+                            format!("{p}/{name}")
+                        });
+                        reply(&[0, sd::op::MKDIR])
+                    }
+                    _ => error("Unable to create folder"),
                 }
-                dirs.push(path);
-                reply(&[0, sd::op::MKDIR])
             }
             sd::op::RENAME => {
-                let mut parts = data.split(|&b| b == 0);
+                assert_eq!(data.last(), Some(&0), "from\\0to\\0");
+                let mut parts = data[..data.len() - 1].split(|&b| b == 0);
                 let (from, to) = (text(parts.next().unwrap()), text(parts.next().unwrap()));
-                let case_only = from.eq_ignore_ascii_case(&to);
-                if !exists(&files, &dirs, &from)
-                    || (!case_only && exists(&files, &dirs, &to))
-                    || !dirs.contains(&parent(&to))
-                {
+                assert!(parts.next().is_none());
+                let Some(from_key) = find(files.keys().chain(dirs.iter()), &from) else {
+                    return error("Rename error");
+                };
+                let Some(to_dir) = find(dirs.iter(), &parent(&to)) else {
+                    return error("Rename error");
+                };
+                let name = &to[to.rfind('/').unwrap() + 1..];
+                let to_key = if to_dir == "/" {
+                    format!("/{name}")
+                } else {
+                    format!("{to_dir}/{name}")
+                };
+                let same = from_key.eq_ignore_ascii_case(&to_key);
+                if !same && find(files.keys().chain(dirs.iter()), &to_key).is_some() {
                     return error("Rename error");
                 }
-                let moved = |p: &str| {
-                    (p == from).then(|| to.clone()).or_else(|| {
-                        p.strip_prefix(&format!("{from}/"))
-                            .map(|r| format!("{to}/{r}"))
-                    })
+                let moved = |k: &str| {
+                    if *k == from_key {
+                        Some(to_key.clone())
+                    } else {
+                        under(k, &from_key).map(|r| format!("{to_key}/{r}"))
+                    }
                 };
                 *files = std::mem::take(&mut *files)
                     .into_iter()
@@ -247,7 +265,10 @@ fn card_full(dirs: &[&str], fail_at: usize) -> (Session, Card, Dirs) {
                 }
                 reply(&[0, sd::op::RENAME])
             }
-            sd::op::REMOUNT => reply(&[0, sd::op::REMOUNT]),
+            sd::op::REMOUNT => {
+                assert_eq!(data, [0], "7A 06 00");
+                reply(&[0, sd::op::REMOUNT])
+            }
             _ => error("Unknown operation"),
         }
     });
@@ -456,6 +477,15 @@ async fn files_and_directories_are_renamed_and_moved() {
     assert_eq!(e.code, code::NOT_FOUND, "no such directory");
     let e = rename(&s, "/d", "/d/sub2/d").await.unwrap_err();
     assert_eq!(e.code, code::INVALID, "into itself");
+    // The same entry by another case of its directory: nothing to rename.
+    let e = rename(&s, "/d/C.TXT", "/D/C.TXT").await.unwrap_err();
+    assert_eq!(e.code, code::INVALID);
+    // Its own case changes, written with another case of its directory.
+    rename(&s, "/d/C.TXT", "/D/c.txt").await.unwrap();
+    assert!(files.lock().unwrap().contains_key("/d/c.txt"));
+    let long = format!("/{}", "x".repeat(600));
+    let e = rename(&s, &long, &format!("{long}y")).await.unwrap_err();
+    assert_eq!(e.code, code::INVALID, "too long together");
     for (from, to) in [("/", "/x"), ("/d", "/"), ("/d", "/d")] {
         let e = rename(&s, from, to).await.unwrap_err();
         assert_eq!(e.code, code::INVALID, "{from} -> {to}");

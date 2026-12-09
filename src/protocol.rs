@@ -491,10 +491,271 @@ pub fn unit_strings(p: &[u8]) -> Option<Vec<String>> {
     Some(strings(p, 1, n)?.0)
 }
 
+// ---------------------------------------------------------------------------
+// Module settings (`0x63`–`0x67`, settings protocol v1)
+
+/// Setting value types (`0x64`): these hold text or bits; the others a
+/// number with its display text.
+pub mod setting_type {
+    /// A name, padded with spaces to its maximum length.
+    pub const NAME: u8 = 4;
+    /// A path; read-only.
+    pub const PATH: u8 = 5;
+    /// A 64-bit set.
+    pub const BITS: u8 = 6;
+}
+
+/// Setting flags (`0x64`).
+pub mod setting_flag {
+    /// A change restarts the audio engine.
+    pub const RESTART: u8 = 1;
+    /// A change takes effect after a reboot.
+    pub const REBOOT: u8 = 2;
+    pub const READ_ONLY: u8 = 4;
+}
+
+/// One entry of a settings menu group, in menu order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingChild {
+    Group(u8),
+    Setting(u16),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingGroup {
+    pub id: u8,
+    pub name: String,
+    pub children: Vec<SettingChild>,
+}
+
+/// `0x63`: how many settings there are, and the menu groups that hold
+/// them (group 0 is the root). `None` for a protocol version other than 1.
+pub fn setting_groups(p: &[u8]) -> Option<(u16, Vec<SettingGroup>)> {
+    if p.first() != Some(&1) {
+        return None;
+    }
+    let count = u16_at(p, 1)?;
+    let n = *p.get(4)? as usize;
+    let mut at = 5;
+    let mut groups = Vec::with_capacity(n);
+    for _ in 0..n {
+        let id = *p.get(at)?;
+        let (name, used) = cstr_strict(p.get(at + 1..)?)?;
+        at += 1 + used;
+        let k = *p.get(at)? as usize;
+        at += 1;
+        let mut children = Vec::with_capacity(k);
+        for _ in 0..k {
+            let (kind, child) = (*p.get(at)?, *p.get(at + 1)?);
+            children.push(if kind == 1 {
+                SettingChild::Group(child)
+            } else {
+                SettingChild::Setting(child as u16)
+            });
+            at += 2;
+        }
+        groups.push(SettingGroup { id, name, children });
+    }
+    Some((count, groups))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SettingInfo {
+    pub id: u16,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: u8,
+    pub unit: u8,
+    pub flags: u8,
+    pub min: i32,
+    pub max: i32,
+    pub default: i32,
+    /// For names: the most characters.
+    pub max_length: i32,
+    /// For unit 1: the value's labels, from `min`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub enums: Vec<String>,
+}
+
+/// `0x64`: one setting's description.
+pub fn setting_info(p: &[u8]) -> Option<SettingInfo> {
+    let (name, used) = cstr_strict(p.get(18..)?)?;
+    let unit = *p.get(13)?;
+    let enums = if unit == 1 {
+        let n = *p.get(18 + used)? as usize;
+        strings(p, 19 + used, n)?.0
+    } else {
+        vec![]
+    };
+    Some(SettingInfo {
+        id: u16_at(p, 0)?,
+        name,
+        kind: *p.get(12)?,
+        unit,
+        flags: *p.get(14)?,
+        min: i16_at(p, 3)?,
+        max: i16_at(p, 6)?,
+        default: i16_at(p, 9)?,
+        max_length: i16_at(p, 15)?,
+        enums,
+    })
+}
+
+/// A setting's value: a number (or a set, as bits) and how the NT shows it,
+/// or text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SettingValue {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw: Option<i64>,
+    pub display: String,
+}
+
+/// `0x65`: a setting's ID and value, read as its type says.
+pub fn setting_value(p: &[u8], kind: u8) -> Option<(u16, SettingValue)> {
+    let id = u16_at(p, 0)?;
+    let v = match kind {
+        setting_type::NAME | setting_type::PATH => SettingValue {
+            raw: None,
+            // Names are padded with spaces.
+            display: cstr_strict(p.get(3..)?)?.0.trim_end().to_string(),
+        },
+        setting_type::BITS => {
+            // Ten little-endian 7-bit limbs.
+            let limbs = p.get(3..13)?;
+            let bits = limbs
+                .iter()
+                .enumerate()
+                .fold(0u64, |acc, (i, &b)| acc | (((b & 0x7F) as u64) << (7 * i)));
+            SettingValue {
+                raw: Some(bits as i64),
+                display: format!("{bits:#x}"),
+            }
+        }
+        _ => SettingValue {
+            raw: Some(i16_at(p, 3)? as i64),
+            display: cstr(p.get(6..)?).0,
+        },
+    };
+    Some((id, v))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::codec::encode16;
+
+    /// A reply as captured from the NT (fw 1.21.0beta), from its command
+    /// byte's payload on.
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn settings_as_the_nt_sends_them() {
+        let (count, groups) = setting_groups(&hex(
+            "0100004015004d656e75000301010102011201507265736574730002003c003d0253657474696e6773000b010301070108010a010b010c010d010e01100111003803446973706c6179000b0000000100020003000400050006003e0104010501060442797061737300020007000805506572666f726d616e6365207061676500030009000a000b064578706572742073657474696e67730006000c000d000e000f001000110755490007001200130014001500160017001808456e67696e6500040019001a001b0109094e54582d3843560003001c001d001e0a476c6f62616c730001001f0b53746172747570000100200c506c75672d696e73000100210d53656c65637420427573000100220e4d494449000c0023002400250026002700280029002a002b002c002d010f0f466f7277617264696e670007002e002f00300031003200330034104932430002003500361155534200010037124d697363000201130114134d494449206d6f6e69746f720002003a003f14493243206d6f6e69746f720001003b",
+        ))
+        .unwrap();
+        assert_eq!(count, 64);
+        assert_eq!(groups.len(), 21);
+        assert_eq!(groups[0].name, "Menu");
+        assert_eq!(
+            groups[0].children,
+            vec![
+                SettingChild::Group(1),
+                SettingChild::Group(2),
+                SettingChild::Group(18)
+            ]
+        );
+        assert_eq!(groups[7].name, "UI");
+        assert!(groups[7].children.contains(&SettingChild::Setting(23)));
+        assert!(
+            setting_groups(&hex("02000040")).is_none(),
+            "another version"
+        );
+
+        let i = setting_info(&hex(
+            "00001700000000000100000000010000000041646420616c676f726974686d7320627970617373656400024e6f0059657300",
+        ))
+        .unwrap();
+        assert_eq!(
+            (i.id, i.name.as_str(), i.kind, i.unit, i.min, i.max),
+            (23, "Add algorithms bypassed", 0, 1, 0, 1)
+        );
+        assert_eq!(i.enums, vec!["No", "Yes"]);
+        let v = setting_value(&hex("00001700000159657300"), i.kind).unwrap();
+        assert_eq!(
+            v,
+            (
+                23,
+                SettingValue {
+                    raw: Some(1),
+                    display: "Yes".into()
+                }
+            )
+        );
+
+        let rate = setting_info(&hex(
+            "00001900000000000400000203010100000053616d706c652072617465000533326b487a0034342e316b487a0034386b487a0038382e326b487a0039366b487a00",
+        ))
+        .unwrap();
+        assert_eq!(rate.flags, setting_flag::RESTART);
+        assert_eq!(rate.enums.len(), 5);
+
+        let tuning = setting_info(&hex(
+            "00001f00031000037400033801050000000054756e696e6720413d00",
+        ))
+        .unwrap();
+        assert_eq!((tuning.min, tuning.max, tuning.default), (400, 500, 440));
+        assert_eq!(
+            setting_value(&hex("00001f00033834343000"), tuning.kind)
+                .unwrap()
+                .1,
+            SettingValue {
+                raw: Some(440),
+                display: "440".into()
+            }
+        );
+
+        let bits = setting_info(&hex(
+            "00001e0000000000000000000600000000004368616e6e656c20656e61626c657300",
+        ))
+        .unwrap();
+        assert_eq!(bits.kind, setting_type::BITS);
+        assert_eq!(
+            setting_value(&hex("00001e7f010000000000000000"), bits.kind)
+                .unwrap()
+                .1
+                .raw,
+            Some(0xFF)
+        );
+
+        let path = setting_info(&hex(
+            "00003800000000000000000005120400017f417564696f207265636f7264696e677320666f6c64657200",
+        ))
+        .unwrap();
+        assert_eq!((path.kind, path.flags, path.max_length), (5, 4, 255));
+        assert_eq!(
+            setting_value(&hex("0000382f7265636f7264696e677300"), path.kind)
+                .unwrap()
+                .1,
+            SettingValue {
+                raw: None,
+                display: "/recordings".into()
+            }
+        );
+        assert_eq!(
+            setting_value(&hex("00003d4162632020202000"), setting_type::NAME)
+                .unwrap()
+                .1
+                .display,
+            "Abc",
+            "padding trimmed"
+        );
+    }
 
     #[test]
     fn slot_header_with_style_and_specs() {

@@ -31,7 +31,7 @@ Edits are confirmed: the Bridge writes, reads back, and replies with what the NT
 Pass `expect: {guid, specifications}` with slot edits so a slot that changed under you is refused (stale_expectation). \
 rename_preset and edits do not save the preset; save_preset does. \
 Action parameters (Randomise, Reset, Clear and the like) act when set from 0 to 1. Some then hold 1, so set 0 first to act again; others set themselves back to 0, which the reply marks `reset`. \
-A newly added algorithm starts with Bypass on, so it does nothing until Bypass is set off; a Lua Script slot also loads no program until then. Setting a Lua Script slot's Program loads a script about a second later, giving the slot new parameters (read them with show_slot). \
+When the NT's \"Add algorithms bypassed\" setting (show_settings) is Yes, a newly added algorithm starts with Bypass on and does nothing until Bypass is set off; a bypassed Lua Script slot also loads no program. Setting a Lua Script slot's Program loads a script about a second later, giving the slot new parameters (read them with show_slot). \
 Edits that change which buses slots read or write say so in `routing_changed`; show_routing shows the whole routing. \
 SD-card tools take absolute paths (list_sd with path / to start). A large read holds the NT for a while (about 32 KB/s); replies then carry `stale_since`. \
 Errors are {code, message, current?}.";
@@ -109,6 +109,17 @@ pub struct AlgorithmsArgs {
     pub query: Option<String>,
     pub offset: Option<usize>,
     /// Default 50.
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SettingsArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    /// Text the setting's name or menu group contains (case-insensitive).
+    pub query: Option<String>,
+    pub offset: Option<usize>,
+    /// Default 100.
     pub limit: Option<usize>,
 }
 
@@ -555,6 +566,16 @@ impl NtMcp {
         let paging = Paging::new(a.offset, a.limit, 50);
         self.read(a.nt.as_deref(), |m| {
             Ok(view::algorithms(m, a.query.as_deref(), paging))
+        })
+    }
+
+    #[tool(
+        description = "List the NT's own settings (its Settings menu, not the preset's): each one's menu group, value as the NT shows it, and options or range. Filter by name or group. Changes to them appear in changes_since."
+    )]
+    pub async fn show_settings(&self, Parameters(a): Parameters<SettingsArgs>) -> CallToolResult {
+        let paging = Paging::new(a.offset, a.limit, 100);
+        self.read(a.nt.as_deref(), |m| {
+            Ok(view::settings(m, a.query.as_deref(), paging))
         })
     }
 

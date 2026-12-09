@@ -51,6 +51,8 @@ struct Sim {
     /// A Lua program being loaded: slot, and when it is in (~1 s after the
     /// write, as on the NT).
     lua_load: Option<(usize, tokio::time::Instant)>,
+    /// The NT's settings: name, and value (unit 1: an index into No/Yes).
+    settings: Vec<(&'static str, u8, i32)>,
     /// SD files by full path.
     sd: BTreeMap<String, Vec<u8>>,
     /// Plug-ins the last rescan found: (GUID, filename). A plug-in file's
@@ -158,6 +160,13 @@ fn write(sim: &mut Sim, cmd: u8, p: &[u8]) {
                     let slot = p[0] as usize;
                     sim.lua_load = Some((slot, tokio::time::Instant::now() + LUA_LOAD));
                 }
+            }
+        }
+        0x66 => {
+            let id = codec::decode_i16(p).unwrap_or(0) as usize;
+            let v = codec::decode_i16(&p[3..]).unwrap_or(0);
+            if let Some(st) = sim.settings.get_mut(id) {
+                st.2 = v;
             }
         }
         0x53 => {
@@ -348,6 +357,7 @@ fn sim_with(slots: Vec<SimSlot>) -> SharedSim {
         silent: AtomicBool::new(false),
         plugin_loaded: false,
         lua_load: None,
+        settings: vec![("Add algorithms bypassed", 1, 1), ("Pot threshold", 0, 5)],
         sd: BTreeMap::new(),
         installed: vec![],
         rescan_fails: false,
@@ -373,6 +383,46 @@ fn reply(sim: &Sim, cmd: u8, p: &[u8]) -> Option<Vec<u8>> {
             out.push(0);
         }
         0x48 => out.extend(b"\x02\0Hz\0"),
+        // One menu group, "UI", under the root, holding every setting.
+        0x63 => {
+            out.push(1);
+            out.extend(encode16(sim.settings.len() as i32));
+            out.push(2);
+            out.extend(b"\0Menu\0\x01\x01\x01");
+            out.extend(b"\x01UI\0");
+            out.push(sim.settings.len() as u8);
+            for id in 0..sim.settings.len() {
+                out.extend([0, id as u8]);
+            }
+        }
+        0x64 => {
+            let id = codec::decode_i16(p)? as usize;
+            let (name, unit, _) = sim.settings.get(id)?;
+            out.extend(&p[..3]);
+            out.extend(encode16(0));
+            out.extend(encode16(if *unit == 1 { 1 } else { 10 }));
+            out.extend(encode16(0));
+            out.extend([0, *unit, 0]);
+            out.extend(encode16(0));
+            out.extend(name.as_bytes());
+            out.push(0);
+            if *unit == 1 {
+                out.extend(b"\x02No\0Yes\0");
+            }
+        }
+        0x65 => {
+            let id = codec::decode_i16(p)? as usize;
+            let (_, unit, v) = sim.settings.get(id)?;
+            out.extend(&p[..3]);
+            out.extend(encode16(*v));
+            let shown = if *unit == 1 {
+                ["No", "Yes"][*v as usize % 2].to_string()
+            } else {
+                v.to_string()
+            };
+            out.extend(shown.as_bytes());
+            out.push(0);
+        }
         0x30 => out.extend([0, 0, (LIBRARY.len() + sim.installed.len()) as u8]),
         0x31 if codec::decode_u21(p)? as usize >= LIBRARY.len() => {
             let (guid, file) = sim
@@ -2436,4 +2486,50 @@ async fn an_action_parameter_that_resets_itself_is_not_refused() {
         .unwrap();
     assert_eq!(r["value"], 0);
     assert_eq!(r["reset"], true, "{r}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn settings_are_read_and_their_changes_reported() {
+    let sim = sim_with(vec![clock_slot()]);
+    let (h, _) = start(sim.clone(), TrackerConfig::default());
+    let m = h.ready().await.unwrap();
+    assert_eq!(m.settings.len(), 2);
+    let s = &m.settings[0];
+    assert_eq!(
+        (
+            s.info.name.as_str(),
+            s.group.clone(),
+            s.value.display.as_str()
+        ),
+        ("Add algorithms bypassed", vec!["UI".to_string()], "Yes")
+    );
+    assert_eq!(s.info.enums, vec!["No", "Yes"]);
+    // Changed in the NT's menu: found at the next structure check.
+    sim.lock().unwrap().settings[1].2 = 7;
+    let c = wait_for_change(&h, 0, Duration::from_secs(12)).await;
+    assert!(
+        c.events.iter().any(|e| e.source == Source::Outside
+            && matches!(&e.change, Change::SettingChanged { id: 1, new, .. } if new.raw == Some(7))),
+        "{:?}",
+        c.events
+    );
+    assert_eq!(h.current().unwrap().settings[1].value.raw, Some(7));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tunnel_settings_write_is_the_tunnels() {
+    let sim = sim_with(vec![clock_slot()]);
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let mut w = encode16(0).to_vec();
+    w.extend(encode16(0));
+    write(&mut sim.lock().unwrap(), 0x66, &w);
+    h.tunnel_wrote(0x66, &w);
+    sleep(Duration::from_millis(200)).await;
+    let events = h.changes_since(0).events;
+    assert!(
+        events.iter().any(|e| e.source == Source::Tunnel
+            && matches!(&e.change, Change::SettingChanged { id: 0, new, .. } if new.display == "No")),
+        "{events:?}"
+    );
 }

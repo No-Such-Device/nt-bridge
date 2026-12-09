@@ -486,6 +486,55 @@ pub fn algorithms(model: &NtModel, query: Option<&str>, paging: Paging) -> Value
     json!({ "revision": model.revision, "page": info, "algorithms": page })
 }
 
+/// `show_settings`: the NT's settings, filtered by name or menu group.
+pub fn settings(model: &NtModel, query: Option<&str>, paging: Paging) -> Value {
+    use crate::protocol::{setting_flag, setting_type};
+    let want = query.map(|q| q.trim().to_lowercase());
+    let items: Vec<Value> = model
+        .settings
+        .iter()
+        .filter(|s| {
+            want.as_deref().is_none_or(|w| {
+                s.info.name.to_lowercase().contains(w)
+                    || s.group.iter().any(|g| g.to_lowercase().contains(w))
+            })
+        })
+        .map(|s| {
+            let mut v = json!({
+                "id": s.info.id,
+                "group": s.group.join(" > "),
+                "name": s.info.name,
+                "display": s.value.display,
+            });
+            if let Some(raw) = s.value.raw {
+                v["value"] = json!(raw);
+            }
+            if !s.info.enums.is_empty() {
+                v["options"] = json!(s.info.enums);
+            } else if s.info.kind < setting_type::NAME {
+                v["min"] = json!(s.info.min);
+                v["max"] = json!(s.info.max);
+                v["default"] = json!(s.info.default);
+            }
+            let flags: Vec<&str> = [
+                (setting_flag::RESTART, "restarts_audio"),
+                (setting_flag::REBOOT, "needs_reboot"),
+                (setting_flag::READ_ONLY, "read_only"),
+            ]
+            .iter()
+            .filter(|(f, _)| s.info.flags & f != 0)
+            .map(|&(_, n)| n)
+            .collect();
+            if !flags.is_empty() {
+                v["flags"] = json!(flags);
+            }
+            v
+        })
+        .collect();
+    let (page, info) = paging.apply(items);
+    json!({ "revision": model.revision, "page": info, "settings": page })
+}
+
 /// `changes_since`: `{revision, events: [{revision, kind, source, …}], truncated}`.
 pub fn changes(c: &Changes) -> Value {
     let events: Vec<Value> = c

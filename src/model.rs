@@ -2,7 +2,8 @@
 //! never sees bytes. Changes between two observations become events.
 
 use crate::protocol::{
-    IoLayout, LibraryEntry, Mapping, Page, ParamInfo, PerfItem, Value, VisualStyle,
+    IoLayout, LibraryEntry, Mapping, Page, ParamInfo, PerfItem, SettingInfo, SettingValue, Value,
+    VisualStyle,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
@@ -72,8 +73,21 @@ pub struct NtModel {
     pub info: NtInfo,
     pub unit_strings: Vec<String>,
     pub library: Vec<LibraryEntry>,
+    /// The NT's own settings (not the preset's), by ID.
+    pub settings: Vec<Setting>,
     pub preset: Preset,
     pub revision: u64,
+}
+
+/// One of the NT's settings (`0x63`–`0x65`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Setting {
+    #[serde(flatten)]
+    pub info: SettingInfo,
+    /// The menu groups it sits in, outermost first, the root left out
+    /// (`["Settings", "UI"]`).
+    pub group: Vec<String>,
+    pub value: SettingValue,
 }
 
 // ---------------------------------------------------------------------------
@@ -131,6 +145,12 @@ pub enum Change {
     },
     PerfPageChanged {
         index: u8,
+    },
+    SettingChanged {
+        id: u16,
+        name: String,
+        old: SettingValue,
+        new: SettingValue,
     },
     Health {
         state: String,
@@ -331,6 +351,21 @@ impl EventLog {
             truncated,
         }
     }
+}
+
+/// The settings whose values differ from `old` to `new` (both by ID).
+pub fn diff_settings(old: &[Setting], new: &[Setting]) -> Vec<Change> {
+    new.iter()
+        .filter_map(|n| {
+            let o = old.iter().find(|o| o.info.id == n.info.id)?;
+            (o.value != n.value).then(|| Change::SettingChanged {
+                id: n.info.id,
+                name: n.info.name.clone(),
+                old: o.value.clone(),
+                new: n.value.clone(),
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

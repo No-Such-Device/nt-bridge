@@ -62,6 +62,7 @@ fn model(slots: Vec<Slot>) -> NtModel {
         aux: 44,
     };
     NtModel {
+        settings: vec![],
         info: NtInfo {
             name: "nt".into(),
             identity: "x".into(),

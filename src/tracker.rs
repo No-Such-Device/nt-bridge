@@ -5,7 +5,9 @@
 
 use crate::codec::MidiMessage;
 use crate::edit::EditRequest;
-use crate::model::{Change, Changes, EventLog, NtInfo, NtModel, Preset, Slot, Source, diff};
+use crate::model::{
+    Change, Changes, EventLog, NtInfo, NtModel, Preset, Slot, Source, diff, diff_settings,
+};
 use crate::protocol::SlotHeader;
 use crate::reader::{PROGRAM_PARAMETER, ReadError, Reader, ShapeCache, has_dynamic_shape};
 use crate::session::{Health, Priority, Session, SessionError};
@@ -186,6 +188,7 @@ pub fn spawn(session: Session, info: NtInfo, cfg: TrackerConfig) -> ModelHandle 
     let tracker = Tracker {
         edits_waiting: edits_waiting.clone(),
         structure_due: false,
+        settings_due: false,
         session,
         info,
         cfg,
@@ -219,6 +222,8 @@ struct Tracker {
     edits_waiting: Arc<AtomicUsize>,
     /// A structure check gave way to an edit; the next sweep does it.
     structure_due: bool,
+    /// The settings are to be read again (each structure check).
+    settings_due: bool,
     /// What tunnel writes can have changed, read back at `tunnel_due`.
     tunnel: BTreeSet<Scope>,
     tunnel_due: Option<Instant>,
@@ -326,7 +331,10 @@ impl Tracker {
                     let due = std::mem::take(&mut self.structure_due);
                     self.sweep_logged(due).await;
                 }
-                _ = structure.tick() => self.sweep_logged(true).await,
+                _ = structure.tick() => {
+                    self.settings_due = true;
+                    self.sweep_logged(true).await;
+                }
                 msg = other.recv() => match msg {
                     Ok(MidiMessage::Short(m)) if m.first().is_some_and(|s| s & 0xF0 == 0xB0) => {
                         sleep(self.cfg.hint_delay).await;
@@ -383,6 +391,7 @@ impl Tracker {
         *last = now;
         if back {
             self.needs_full_read = true;
+            self.settings_due = true;
             self.sweep_logged(true).await;
         }
     }
@@ -395,10 +404,17 @@ impl Tracker {
         }
         match c {
             Command::Refresh(reply) => {
-                let r = self
+                let mut r = self
                     .sweep_as(true, Source::Outside, Priority::Client, false)
                     .await
-                    .map(|_| self.revision());
+                    .map(|_| ());
+                if r.is_ok() {
+                    r = self
+                        .sweep_settings(Source::Outside, Priority::Client, false)
+                        .await
+                        .map(|_| ());
+                }
+                let r = r.map(|_| self.revision());
                 let _ = reply.send(r);
             }
             Command::Tunnel(s) => {
@@ -442,6 +458,7 @@ impl Tracker {
         let reader = Reader::new(&self.session, Priority::Background);
         let unit_strings = reader.unit_strings().await?;
         let library = reader.library().await?;
+        let settings = reader.settings().await?;
         let (preset, count) = reader.preset(&mut self.cache).await?;
         self.info.io = count.io;
         info!(
@@ -454,6 +471,7 @@ impl Tracker {
             info: self.info.clone(),
             unit_strings,
             library,
+            settings,
             preset,
             revision: self.revision(),
         };
@@ -482,6 +500,16 @@ impl Tracker {
             .await
         {
             Ok(Swept::GaveWay) => self.structure_due |= structure,
+            Ok(Swept::Done(_)) if self.settings_due => {
+                match self
+                    .sweep_settings(Source::Outside, Priority::Background, true)
+                    .await
+                {
+                    Ok(Swept::Done(_)) => self.settings_due = false,
+                    Ok(Swept::GaveWay) => {}
+                    Err(e) => warn!(error = %e, "settings sweep failed"),
+                }
+            }
             Ok(Swept::Done(_)) => {}
             Err(e) => {
                 // Most often the preset changed during the sweep (a slot
@@ -591,6 +619,44 @@ impl Tracker {
         }
         if info_changed {
             self.publish();
+        }
+        Ok(Swept::Done(changes))
+    }
+
+    /// Read every setting's value again and report the differences, put
+    /// down to `source`. A background sweep (`give_way`) stops early,
+    /// applying nothing, when an edit is waiting.
+    async fn sweep_settings(
+        &mut self,
+        source: Source,
+        prio: Priority,
+        give_way: bool,
+    ) -> Result<Swept, ReadError> {
+        let Some(model) = self.model.as_ref() else {
+            return Ok(Swept::Done(vec![]));
+        };
+        let old = model.settings.clone();
+        let session = self.session.clone();
+        let reader = Reader::new(&session, prio);
+        let t = Instant::now();
+        let mut new = old.clone();
+        for s in &mut new {
+            if give_way && self.edits_waiting.load(Ordering::SeqCst) > 0 {
+                return Ok(Swept::GaveWay);
+            }
+            s.value = reader.setting_value(s.info.id, s.info.kind).await?;
+        }
+        let changes = diff_settings(&old, &new);
+        debug!(
+            settings = new.len(),
+            ms = t.elapsed().as_millis() as u64,
+            "settings read"
+        );
+        if let Some(m) = self.model.as_mut() {
+            m.settings = new;
+        }
+        if !changes.is_empty() {
+            self.record(source, changes.clone());
         }
         Ok(Swept::Done(changes))
     }

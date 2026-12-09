@@ -1,7 +1,10 @@
 //! Reading the NT into model parts through its session. Read-only.
 
-use crate::model::{AlgorithmShape, Parameter, Preset, Slot};
-use crate::protocol::{self, LibraryEntry, PerfItem, SlotCount, SlotHeader, Value, io, unit};
+use crate::model::{AlgorithmShape, Parameter, Preset, Setting, Slot};
+use crate::protocol::{
+    self, LibraryEntry, PerfItem, SettingChild, SettingGroup, SettingValue, SlotCount, SlotHeader,
+    Value, io, unit,
+};
 use crate::session::{Priority, Request, Session, SessionError};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -144,6 +147,41 @@ impl<'a> Reader<'a> {
 
     pub async fn slot_header(&self, slot: u8) -> Result<SlotHeader, ReadError> {
         self.decode(0x40, &[slot], protocol::slot_header).await
+    }
+
+    /// The NT's settings, by ID: the menu tree (`0x63`), then each one's
+    /// description (`0x64`) and value (`0x65`). Empty for a settings
+    /// protocol other than version 1.
+    pub async fn settings(&self) -> Result<Vec<Setting>, ReadError> {
+        let Some((count, groups)) = protocol::setting_groups(&self.ask(0x63, &[]).await?) else {
+            return Ok(vec![]);
+        };
+        let mut paths = HashMap::new();
+        setting_paths(&groups, 0, &mut vec![], &mut paths);
+        let mut out = Vec::with_capacity(count as usize);
+        for id in 0..count {
+            let p = crate::codec::encode16(id as i32);
+            let info = self.decode(0x64, &p, protocol::setting_info).await?;
+            let value = self.setting_value(id, info.kind).await?;
+            out.push(Setting {
+                group: paths.remove(&id).unwrap_or_default(),
+                info,
+                value,
+            });
+        }
+        Ok(out)
+    }
+
+    /// One setting's value (`0x65`); `kind` is its type.
+    pub async fn setting_value(&self, id: u16, kind: u8) -> Result<SettingValue, ReadError> {
+        let p = crate::codec::encode16(id as i32);
+        let (got, v) = self
+            .decode(0x65, &p, |r| protocol::setting_value(r, kind))
+            .await?;
+        if got != id {
+            return Err(ReadError::Malformed(0x65));
+        }
+        Ok(v)
     }
 
     pub async fn values(&self, slot: u8) -> Result<Vec<Value>, ReadError> {
@@ -341,5 +379,35 @@ impl<'a> Reader<'a> {
             },
             count,
         ))
+    }
+}
+/// Each setting's menu path, the root left out; the first place a setting
+/// appears wins. `path` is the groups above `group`.
+fn setting_paths(
+    groups: &[SettingGroup],
+    group: u8,
+    path: &mut Vec<String>,
+    out: &mut HashMap<u16, Vec<String>>,
+) {
+    let Some(g) = groups.iter().find(|g| g.id == group) else {
+        return;
+    };
+    // A malformed tree must not loop.
+    if path.len() > groups.len() {
+        return;
+    }
+    if group != 0 {
+        path.push(g.name.clone());
+    }
+    for c in &g.children {
+        match *c {
+            SettingChild::Setting(id) => {
+                out.entry(id).or_insert_with(|| path.clone());
+            }
+            SettingChild::Group(sub) => setting_paths(groups, sub, path, out),
+        }
+    }
+    if group != 0 {
+        path.pop();
     }
 }

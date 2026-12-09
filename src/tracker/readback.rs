@@ -34,6 +34,9 @@ pub enum Scope {
     Buses,
     /// Algorithms added, removed, moved or re-specified; a preset loaded.
     Structure,
+    /// The NT's settings: one written (`0x66`), or reverted or reset
+    /// (`0x67`).
+    Settings,
     /// A write the Bridge cannot classify: a full value sweep.
     Unknown,
 }
@@ -51,6 +54,7 @@ pub fn scope(cmd: u8, payload: &[u8]) -> Option<Scope> {
         0x47 => Some(Scope::PresetName),
         0x5A => Some(Scope::Buses),
         0x32..=0x35 | 0x37 | 0x38 | 0x3A => Some(Scope::Structure),
+        0x66 | 0x67 => Some(Scope::Settings),
         0x36 | 0x20 | 0x7F => None,
         _ => match codec::reply_class(cmd, payload) {
             ReplyClass::None | ReplyClass::Unknown { .. } | ReplyClass::Optional { .. } => {
@@ -103,6 +107,10 @@ impl Tracker {
 
     async fn read_scopes(&mut self, scopes: BTreeSet<Scope>) -> Result<(), ReadError> {
         debug!(?scopes, "read-back after tunnel writes");
+        if scopes.contains(&Scope::Settings) {
+            self.sweep_settings(Source::Tunnel, Priority::Background, false)
+                .await?;
+        }
         if scopes.contains(&Scope::Structure) {
             self.sweep_as(true, Source::Tunnel, Priority::Background, false)
                 .await?;

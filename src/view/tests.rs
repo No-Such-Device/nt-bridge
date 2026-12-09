@@ -102,6 +102,7 @@ pub(crate) fn model() -> NtModel {
     bus_names.extend((1..=44).map(|i| format!("Aux {i}")));
     bus_names[20] = "Kick".into();
     NtModel {
+        settings: vec![],
         info: NtInfo {
             name: "nt-0077".into(),
             identity: "11112-0077".into(),
@@ -290,4 +291,50 @@ fn a_parameter_number_past_the_shape_does_not_panic() {
     let s = &m.preset.slots[0];
     assert_eq!(parameter_json(&m, s, 99, true), json!({ "number": 99 }));
     assert_eq!(display(&m, s, 99), None);
+}
+
+#[test]
+fn settings_show_group_options_range_and_flags() {
+    use crate::model::Setting;
+    use crate::protocol::{SettingInfo, SettingValue};
+    let mut m = model();
+    let info = |id, name: &str, unit, flags, enums: &[&str]| SettingInfo {
+        id,
+        name: name.into(),
+        kind: 0,
+        unit,
+        flags,
+        min: 0,
+        max: 4,
+        default: 2,
+        max_length: 0,
+        enums: enums.iter().map(|e| e.to_string()).collect(),
+    };
+    m.settings = vec![
+        Setting {
+            info: info(23, "Add algorithms bypassed", 1, 0, &["No", "Yes"]),
+            group: vec!["Settings".into(), "UI".into()],
+            value: SettingValue {
+                raw: Some(1),
+                display: "Yes".into(),
+            },
+        },
+        Setting {
+            info: info(25, "Sample rate", 0, 1, &[]),
+            group: vec!["Settings".into(), "Engine".into()],
+            value: SettingValue {
+                raw: Some(2),
+                display: "48kHz".into(),
+            },
+        },
+    ];
+    let all = settings(&m, None, Paging::new(None, None, 100));
+    let s = &all["settings"];
+    assert_eq!(s[0]["group"], "Settings > UI");
+    assert_eq!(s[0]["options"], json!(["No", "Yes"]));
+    assert_eq!(s[0]["display"], "Yes");
+    assert_eq!(s[1]["max"], 4);
+    assert_eq!(s[1]["flags"], json!(["restarts_audio"]));
+    let ui = settings(&m, Some("ui"), Paging::new(None, None, 100));
+    assert_eq!(ui["settings"].as_array().unwrap().len(), 1, "by group");
 }

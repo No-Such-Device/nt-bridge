@@ -100,7 +100,7 @@ The tools (every one takes an optional `nt` when several NTs are served):
 | Area | Tools |
 |---|---|
 | NTs and changes | `list_nts`, `changes_since`, `refresh` |
-| Reading | `show_preset`, `show_slot`, `show_parameter`, `search_parameters`, `list_algorithms`, `show_routing` |
+| Reading | `show_preset`, `show_slot`, `show_parameter`, `search_parameters`, `list_algorithms`, `show_routing`, `show_settings` |
 | Values and mappings | `set_parameter`, `set_mapping`, `rename_slot`, `set_visual_style` |
 | Slots | `add_algorithm`, `remove_algorithm`, `move_algorithm`, `respecify_algorithm` |
 | Presets and buses | `new_preset`, `load_preset`, `save_preset`, `rename_preset`, `rename_bus`, `reset_bus_name`, `set_display_mode` |

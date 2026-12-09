@@ -261,7 +261,10 @@ impl Tracker {
                 | Edit::MoveAlgorithm { .. }
                 | Edit::RespecifyAlgorithm { .. }
         );
-        let routing_before = routes.then(|| crate::routing::derive(model));
+        let routing_before = routes.then(|| {
+            let moved = crate::routing::renumbering(model.preset.slots.len(), &req.edit);
+            (crate::routing::derive(model), moved)
+        });
         let source = Source::Client {
             request: req.request.clone(),
         };
@@ -326,8 +329,8 @@ impl Tracker {
                 })
             }
         };
-        if let (Some(before), Ok(m)) = (&routing_before, self.model_ref()) {
-            let changed = crate::routing::changed(before, &crate::routing::derive(m));
+        if let (Some((before, moved)), Ok(m)) = (&routing_before, self.model_ref()) {
+            let changed = crate::routing::changed(before, &crate::routing::derive(m), moved);
             if !changed.is_empty() {
                 reply["routing_changed"] = json!(changed);
             }

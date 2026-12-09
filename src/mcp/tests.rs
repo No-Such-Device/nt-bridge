@@ -91,6 +91,12 @@ async fn read_tools() {
         }))
         .await);
     assert_eq!(v["truncated"], false);
+
+    let v = ok(mcp.show_routing(Parameters(NtArgs { nt: None })).await);
+    for key in ["slots", "buses", "warnings", "revision"] {
+        assert!(v.get(key).is_some(), "{key} missing: {v}");
+    }
+    assert_eq!(v["slots"][0]["slot"], 0);
 }
 
 #[tokio::test]

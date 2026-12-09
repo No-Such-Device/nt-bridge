@@ -1955,3 +1955,39 @@ async fn a_mapping_edit_with_no_fields_is_refused() {
     assert_eq!(e.code, "invalid_argument", "{e:?}");
     assert_eq!(nt.cmds().len(), before, "nothing sent");
 }
+
+fn reader_slot(bus: i32) -> SimSlot {
+    let mut slot = attn_slot();
+    slot.params.push(SimParam {
+        name: "Input",
+        max: 28,
+        unit: 1,
+        enums: vec![BUSES],
+    });
+    slot.values.push(bus);
+    slot
+}
+
+#[tokio::test(start_paused = true)]
+async fn structural_edits_report_routing_changes_and_new_presets_do_not() {
+    let sim = sim_with(vec![reader_slot(1), reader_slot(3)]);
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let buses = |r: &serde_json::Value| -> Vec<u64> {
+        r["routing_changed"]
+            .as_array()
+            .map(|a| a.iter().map(|c| c["bus"].as_u64().unwrap()).collect())
+            .unwrap_or_default()
+    };
+    // Each bus keeps its one reader: nothing changes.
+    let r = edit(&h, None, Edit::MoveAlgorithm { slot: 1, to: 0 })
+        .await
+        .unwrap();
+    assert_eq!(buses(&r), Vec::<u64>::new(), "{r}");
+    let r = edit(&h, None, Edit::RemoveAlgorithm { slot: 0 })
+        .await
+        .unwrap();
+    assert_eq!(buses(&r), vec![3], "{r}");
+    let r = edit(&h, None, Edit::NewPreset).await.unwrap();
+    assert!(r.get("routing_changed").is_none(), "{r}");
+}

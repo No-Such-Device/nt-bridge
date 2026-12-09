@@ -108,6 +108,10 @@ const ALWAYS_REPLACE: &[&str] = &["quan", "cali"];
 /// Algorithms with no bus parameters to speak of.
 const NO_ROUTING: &[&str] = &["note"];
 
+/// Insert effects: no output parameter; each input but a sidechain is
+/// processed in place, replacing its bus.
+const INSERT: &[&str] = &["satu", "comp", "nsgt"];
+
 /// A parameter name without its channel prefix: "1:Input" → "Input".
 fn role(name: &str) -> &str {
     name.rsplit_once(':').map_or(name, |(_, r)| r)
@@ -147,111 +151,156 @@ pub fn default_bus_name(io: &IoLayout, bus: u16) -> String {
     }
 }
 
+/// The highest bus number; above it, bus parameters name other things
+/// (Multi-Switch macros).
+pub fn max_bus(io: &IoLayout) -> u16 {
+    io.inputs as u16 + io.outputs as u16 + io.aux as u16
+}
+
 fn bus_name(model: &NtModel, io: &IoLayout, bus: u16) -> String {
     model
         .preset
         .bus_names
-        .get(bus as usize - 1)
+        .get((bus as usize).wrapping_sub(1))
         .cloned()
         .unwrap_or_else(|| default_bus_name(io, bus))
 }
 
-/// How many consecutive buses a bus parameter covers: two when a "Width"
-/// on its page is set to Stereo (a mixer's send), else one.
-fn width(s: &Slot, n: u16) -> u16 {
-    let Some(page) = s.shape.pages.iter().find(|p| p.parameters.contains(&n)) else {
+/// The value of a parameter that is in force: on a page (when the slot has
+/// pages) and not disabled.
+fn active(s: &Slot, on_page: &Option<BTreeSet<u16>>, n: u16) -> Option<i32> {
+    if on_page.as_ref().is_some_and(|on| !on.contains(&n)) {
+        return None;
+    }
+    s.values
+        .get(n as usize)
+        .filter(|v| !v.disabled)
+        .map(|v| v.raw)
+}
+
+fn page_of(s: &Slot, n: u16) -> Option<&crate::protocol::Page> {
+    s.shape.pages.iter().find(|p| p.parameters.contains(&n))
+}
+
+fn is_input(flags: u8) -> bool {
+    flags & io::INPUT != 0 && flags & io::OUTPUT == 0
+}
+
+/// How many consecutive buses an output covers: two when it is a send
+/// whose "Width" (same channel prefix, same Send page) is set to Stereo.
+fn width(s: &Slot, on_page: &Option<BTreeSet<u16>>, n: u16) -> u16 {
+    let Some(page) = page_of(s, n).filter(|p| p.name.starts_with("Send")) else {
         return 1;
     };
+    let name = &s.shape.parameters[n as usize].info.name;
     let stereo = page.parameters.iter().any(|&w| {
         let Some(p) = s.shape.parameters.get(w as usize) else {
             return false;
         };
         role(&p.info.name) == "Width"
-            && s.values
-                .get(w as usize)
-                .and_then(|v| p.enums.get(v.raw as usize))
-                .is_some_and(|e| e == "Stereo")
+            && prefix(&p.info.name) == prefix(name)
+            && active(s, on_page, w)
+                .and_then(|v| usize::try_from(v).ok())
+                .and_then(|v| p.enums.get(v))
+                .is_some_and(|e| e.trim() == "Stereo")
     });
     if stereo { 2 } else { 1 }
 }
 
-/// The buses one slot reads and writes.
-pub fn slot_routing(index: usize, s: &Slot) -> SlotRouting {
-    let shape = &s.shape;
-    let (mut reads, mut writes) = (Vec::new(), Vec::new());
-    if NO_ROUTING.contains(&s.guid.as_str()) {
-        return SlotRouting {
-            slot: index,
-            name: s.name.clone(),
-            reads,
-            writes,
-        };
-    }
-    // Every parameter counts when the slot has no pages.
-    let on_page: Option<BTreeSet<u16>> = (!shape.pages.is_empty()).then(|| {
-        shape
-            .pages
-            .iter()
-            .flat_map(|p| p.parameters.iter().copied())
-            .collect()
-    });
-    // Output parameter → its mode parameter.
-    let mode_of: BTreeMap<u16, u16> = shape
-        .output_mode_links
+/// The bus an in-place output set to None replaces: the active input with
+/// its channel prefix, preferring one on its own page.
+fn in_place_source(s: &Slot, on_page: &Option<BTreeSet<u16>>, n: u16) -> Option<i32> {
+    let name = &s.shape.parameters[n as usize].info.name;
+    let page = page_of(s, n);
+    let candidates: Vec<(u16, i32)> = s
+        .shape
+        .parameters
         .iter()
-        .flat_map(|(m, outs)| outs.iter().map(move |o| (*o, *m)))
+        .filter(|q| is_input(q.info.io_flags) && prefix(&q.info.name) == prefix(name))
+        .filter_map(|q| Some((q.info.number, active(s, on_page, q.info.number)?)))
+        .filter(|(_, bus)| *bus > 0)
         .collect();
-    let value = |n: u16| s.values.get(n as usize).map(|v| v.raw);
-    let in_place = IN_PLACE.contains(&s.guid.as_str());
-    for p in &shape.parameters {
-        let n = p.info.number;
-        if on_page.as_ref().is_some_and(|on| !on.contains(&n)) {
-            continue;
-        }
-        let quirk = INPUT_QUIRKS
+    candidates
+        .iter()
+        .find(|(q, _)| page.is_some_and(|p| p.parameters.contains(q)))
+        .or(candidates.first())
+        .map(|(_, bus)| *bus)
+}
+
+/// The buses one slot reads and writes.
+pub fn slot_routing(index: usize, s: &Slot, io: &IoLayout) -> SlotRouting {
+    let shape = &s.shape;
+    let guid = s.guid.as_str();
+    let (mut reads, mut writes) = (Vec::new(), Vec::new());
+    let max = max_bus(io) as i32;
+    if !NO_ROUTING.contains(&guid) {
+        // Every parameter counts when the slot has no pages.
+        let on_page: Option<BTreeSet<u16>> = (!shape.pages.is_empty()).then(|| {
+            shape
+                .pages
+                .iter()
+                .flat_map(|p| p.parameters.iter().copied())
+                .collect()
+        });
+        // Output parameter → its mode parameter.
+        let mode_of: BTreeMap<u16, u16> = shape
+            .output_mode_links
             .iter()
-            .any(|(g, name)| *g == s.guid && *name == role(&p.info.name));
-        let flags = p.info.io_flags;
-        let output = flags & io::OUTPUT != 0 && !quirk;
-        let input = (flags & io::INPUT != 0 || quirk) && !output;
-        if !input && !output {
-            continue;
-        }
-        let Some(mut bus) = value(n) else { continue };
-        let mut mode = None;
-        if output {
-            let governed = mode_of.get(&n).and_then(|m| value(*m));
-            mode = Some(match governed {
-                Some(1) => Mode::Replace,
-                Some(_) => Mode::Add,
-                None if ALWAYS_REPLACE.contains(&s.guid.as_str()) => Mode::Replace,
-                None => Mode::Add,
-            });
-            if bus <= 0 && in_place {
-                // None: the result replaces the input it came from.
-                let source = shape.parameters.iter().find(|q| {
-                    q.info.io_flags & io::INPUT != 0
-                        && q.info.io_flags & io::OUTPUT == 0
-                        && prefix(&q.info.name) == prefix(&p.info.name)
-                });
-                bus = source.and_then(|q| value(q.info.number)).unwrap_or(0);
-                mode = Some(Mode::Replace);
+            .flat_map(|(m, outs)| outs.iter().map(move |o| (*o, *m)))
+            .collect();
+        for p in &shape.parameters {
+            let n = p.info.number;
+            let quirk = INPUT_QUIRKS
+                .iter()
+                .any(|(g, name)| *g == guid && *name == role(&p.info.name));
+            let flags = p.info.io_flags;
+            let output = flags & io::OUTPUT != 0 && !quirk;
+            let input = (flags & io::INPUT != 0 || quirk) && !output;
+            if !input && !output {
+                continue;
             }
-        }
-        if bus <= 0 {
-            continue;
-        }
-        for k in 0..width(s, n) {
-            let u = Use {
-                bus: bus as u16 + k,
-                parameter: n,
-                name: p.info.name.clone(),
-                mode,
+            let Some(mut bus) = active(s, &on_page, n) else {
+                continue;
             };
+            let mut mode = None;
             if output {
-                writes.push(u)
-            } else {
-                reads.push(u)
+                let governed = mode_of.get(&n).and_then(|m| active(s, &on_page, *m));
+                mode = Some(match governed {
+                    Some(1) => Mode::Replace,
+                    Some(_) => Mode::Add,
+                    None if ALWAYS_REPLACE.contains(&guid) => Mode::Replace,
+                    None => Mode::Add,
+                });
+                if bus == 0 && IN_PLACE.contains(&guid) {
+                    // None: the result replaces the input it came from.
+                    bus = in_place_source(s, &on_page, n).unwrap_or(0);
+                    mode = Some(Mode::Replace);
+                }
+            }
+            // 0 is none; above the last bus are macros and the like.
+            if !(1..=max).contains(&bus) {
+                continue;
+            }
+            let width = if output { width(s, &on_page, n) } else { 1 };
+            for b in (bus..bus + width as i32).filter(|b| *b <= max) {
+                let u = Use {
+                    bus: b as u16,
+                    parameter: n,
+                    name: p.info.name.clone(),
+                    mode,
+                };
+                if output {
+                    writes.push(u);
+                } else {
+                    let sidechain = p.info.name.to_lowercase().contains("sidechain");
+                    if INSERT.contains(&guid) && !sidechain {
+                        writes.push(Use {
+                            mode: Some(Mode::Replace),
+                            ..u.clone()
+                        });
+                    }
+                    reads.push(u);
+                }
             }
         }
     }
@@ -271,7 +320,7 @@ pub fn derive(model: &NtModel) -> Routing {
         .slots
         .iter()
         .enumerate()
-        .map(|(i, s)| slot_routing(i, s))
+        .map(|(i, s)| slot_routing(i, s, &io))
         .collect();
     let mut steps: BTreeMap<u16, Vec<Step>> = BTreeMap::new();
     let mut warnings = Vec::new();
@@ -336,20 +385,13 @@ pub fn derive(model: &NtModel) -> Routing {
 }
 
 /// Buses whose reads and writes differ between two derivations: the
-/// "routing changed" side effect of an edit. Slots are compared by name and
-/// parameter, so a move that leaves every bus's order alone changes nothing.
-pub fn changed(before: &Routing, after: &Routing) -> Vec<BusChange> {
+/// "routing changed" side effect of an edit. `moved` gives each old slot's
+/// new position (None when it was removed), so slots are compared by
+/// identity: a move that leaves every bus in order changes nothing, and two
+/// alike slots swapping places does.
+pub fn changed(before: &Routing, after: &Routing, moved: &[Option<usize>]) -> Vec<BusChange> {
     let flows = |r: &Routing| -> BTreeMap<u16, Vec<Step>> {
         r.buses.iter().map(|b| (b.bus, b.steps.clone())).collect()
-    };
-    let key = |r: &Routing, steps: &[Step]| -> Vec<(String, &'static str, u16)> {
-        steps
-            .iter()
-            .map(|st| {
-                let name = r.slots.get(st.slot).map(|s| s.name.clone());
-                (name.unwrap_or_default(), st.access, st.parameter)
-            })
-            .collect()
     };
     let (a, b) = (flows(before), flows(after));
     let buses: BTreeSet<u16> = a.keys().chain(b.keys()).copied().collect();
@@ -358,13 +400,53 @@ pub fn changed(before: &Routing, after: &Routing) -> Vec<BusChange> {
         .filter_map(|bus| {
             let x = a.get(&bus).cloned().unwrap_or_default();
             let y = b.get(&bus).cloned().unwrap_or_default();
-            (key(before, &x) != key(after, &y)).then_some(BusChange {
+            let renumbered: Vec<_> = x
+                .iter()
+                .map(|st| {
+                    let slot = moved.get(st.slot).copied().flatten();
+                    (slot, st.access, st.parameter)
+                })
+                .collect();
+            let now: Vec<_> = y
+                .iter()
+                .map(|st| (Some(st.slot), st.access, st.parameter))
+                .collect();
+            (renumbered != now).then_some(BusChange {
                 bus,
                 before: x,
                 after: y,
             })
         })
         .collect()
+}
+
+/// Where each of `len` slots ends up after an edit: the slot renumbering a
+/// structural edit makes, for `changed`.
+pub fn renumbering(len: usize, edit: &crate::edit::Edit) -> Vec<Option<usize>> {
+    use crate::edit::Edit;
+    let mut order: Vec<Option<usize>> = (0..len).map(Some).collect();
+    match *edit {
+        Edit::AddAlgorithm { position, .. } => {
+            let at = position.unwrap_or(len).min(len);
+            order.insert(at, None);
+        }
+        Edit::RemoveAlgorithm { slot } if slot < len => {
+            order.remove(slot);
+        }
+        Edit::MoveAlgorithm { slot, to } if slot < len && to < len => {
+            let s = order.remove(slot);
+            order.insert(to, s);
+        }
+        _ => {}
+    }
+    // `order` lists, by new position, the old slot there; invert it.
+    let mut moved = vec![None; len];
+    for (new, old) in order.into_iter().enumerate() {
+        if let Some(old) = old {
+            moved[old] = Some(new);
+        }
+    }
+    moved
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

@@ -1,4 +1,5 @@
 use super::*;
+use crate::edit::Edit;
 use crate::model::{AlgorithmShape, NtInfo, Parameter, Preset};
 use crate::protocol::{Page, ParamInfo, Value};
 use std::sync::Arc;
@@ -219,9 +220,12 @@ fn a_replace_over_an_unread_write_warns() {
 fn a_move_that_keeps_every_bus_in_order_changes_no_routing() {
     let a = model(vec![osc("A", 21, 1), vca("B", 21, 13, 0), osc("C", 22, 1)]);
     let b = model(vec![osc("C", 22, 1), osc("A", 21, 1), vca("B", 21, 13, 0)]);
-    assert!(changed(&derive(&a), &derive(&b)).is_empty());
+    let up = renumbering(3, &Edit::MoveAlgorithm { slot: 2, to: 0 });
+    assert_eq!(up, vec![Some(1), Some(2), Some(0)]);
+    assert!(changed(&derive(&a), &derive(&b), &up).is_empty());
     let c = model(vec![vca("B", 21, 13, 0), osc("A", 21, 1), osc("C", 22, 1)]);
-    let ch = changed(&derive(&a), &derive(&c));
+    let swap = renumbering(3, &Edit::MoveAlgorithm { slot: 1, to: 0 });
+    let ch = changed(&derive(&a), &derive(&c), &swap);
     assert_eq!(ch.len(), 1);
     assert_eq!(ch[0].bus, 21);
     let after: Vec<_> = ch[0].after.iter().map(|s| (s.slot, s.access)).collect();
@@ -314,4 +318,196 @@ fn quantizers_replace_without_a_mode_parameter() {
     let s = slot("quan", &[("Input", IN, 21), ("Output", OUT, 22)], &[], &[]);
     let r = derive(&model(vec![s]));
     assert_eq!(r.slots[0].writes[0].mode, Some(Mode::Replace));
+}
+
+fn with_pages(mut s: Slot, pages: &[(&str, &[u16])]) -> Slot {
+    let mut shape = (*s.shape).clone();
+    shape.pages = pages
+        .iter()
+        .map(|(n, p)| Page {
+            name: (*n).into(),
+            parameters: p.to_vec(),
+        })
+        .collect();
+    s.shape = Arc::new(shape);
+    s
+}
+
+fn stereo_enum(mut s: Slot, n: usize, names: &[&str]) -> Slot {
+    let mut shape = (*s.shape).clone();
+    shape.parameters[n].enums = names.iter().map(|e| (*e).into()).collect();
+    s.shape = Arc::new(shape);
+    s
+}
+
+#[test]
+fn disabled_bus_parameters_are_not_routing() {
+    let mut s = slot(
+        "clck",
+        &[("Clock input", IN, 1), ("Output", OUT, 21)],
+        &[],
+        &[],
+    );
+    s.values[0].disabled = true;
+    let r = derive(&model(vec![s]));
+    assert!(r.slots[0].reads.is_empty(), "the internal source is in use");
+    assert_eq!(r.slots[0].writes.len(), 1);
+}
+
+#[test]
+fn values_beyond_the_last_bus_are_not_buses() {
+    let s = slot(
+        "musw",
+        &[("In control source", 0, 65), ("Reset source", 0, 70000)],
+        &[],
+        &[],
+    );
+    let r = derive(&model(vec![s]));
+    assert!(r.slots[0].reads.is_empty(), "macros, and nonsense");
+    assert!(r.warnings.is_empty());
+}
+
+fn mixer(dest: i32, width: i32, width2: i32, padded: bool) -> Slot {
+    let s = slot(
+        "mix2",
+        &[
+            ("Left output", OUT, 19),
+            ("1:Destination", OUT, dest),
+            ("1:Width", 0, width),
+            ("2:Destination", OUT, 40),
+            ("2:Width", 0, width2),
+            ("1:Input left", IN, 5),
+        ],
+        &[],
+        &[],
+    );
+    // The NT may pad enum strings with spaces.
+    let names: &[&str] = if padded {
+        &["Mono  ", "Stereo  "]
+    } else {
+        &["Mono", "Stereo"]
+    };
+    let s = stereo_enum(stereo_enum(s, 2, names), 4, names);
+    with_pages(
+        s,
+        &[
+            ("Common", &[0]),
+            ("Send 1", &[1, 2, 3, 4]),
+            ("Channel 1", &[5]),
+        ],
+    )
+}
+
+#[test]
+fn a_stereo_send_covers_two_buses_and_only_its_own() {
+    let w = |s: Slot| -> Vec<u16> {
+        derive(&model(vec![s])).slots[0]
+            .writes
+            .iter()
+            .map(|u| u.bus)
+            .collect()
+    };
+    assert_eq!(
+        w(mixer(27, 1, 0, false)),
+        vec![19, 27, 28, 40],
+        "send 2 is mono"
+    );
+    assert_eq!(
+        w(mixer(27, 1, 0, true)),
+        vec![19, 27, 28, 40],
+        "padded enum text"
+    );
+    assert_eq!(w(mixer(64, 1, 0, false)), vec![19, 64, 40], "no bus 65");
+    let r = derive(&model(vec![mixer(27, 1, 1, false)]));
+    assert_eq!(r.slots[0].reads.len(), 1, "an input is never widened");
+}
+
+#[test]
+fn in_place_takes_an_active_input_on_its_own_page() {
+    // A common CV input with no prefix, and the channel's own input.
+    let s = slot(
+        "vcam",
+        &[
+            ("Input", IN, 5),
+            ("Hidden input", IN, 9),
+            ("Input", IN, 0),
+            ("Input", IN, 3),
+            ("Output", OUT, 0),
+        ],
+        &[],
+        &[],
+    );
+    let s = with_pages(s, &[("Common", &[0]), ("Channel 1", &[2, 3, 4])]);
+    let r = derive(&model(vec![s]));
+    let w: Vec<_> = r.slots[0].writes.iter().map(|u| (u.bus, u.mode)).collect();
+    assert_eq!(
+        w,
+        vec![(3, Some(Mode::Replace))],
+        "not the common input, the hidden one or the one set to None"
+    );
+}
+
+#[test]
+fn insert_effects_replace_their_inputs_but_not_a_sidechain() {
+    let s = slot(
+        "comp",
+        &[("Input", IN, 21), ("Sidechain input", IN, 22)],
+        &[],
+        &[],
+    );
+    let m = model(vec![osc("A", 21, 1), osc("B", 22, 1), s, osc("C", 21, 1)]);
+    let r = derive(&m);
+    let w: Vec<_> = r.slots[2].writes.iter().map(|u| (u.bus, u.mode)).collect();
+    assert_eq!(w, vec![(21, Some(Mode::Replace))]);
+    assert_eq!(
+        r.warnings,
+        vec![Warning::LostWrite {
+            bus: 21,
+            slot: 2,
+            by: 3
+        }],
+        "C replaces the compressed signal before anything reads it"
+    );
+}
+
+#[test]
+fn note_has_no_routing_and_cali_replaces() {
+    let n = slot("note", &[("Output", OUT, 21)], &[], &[]);
+    let c = slot("cali", &[("Input", IN, 1), ("Output", OUT, 13)], &[], &[]);
+    let r = derive(&model(vec![n, c]));
+    assert!(r.slots[0].writes.is_empty());
+    assert_eq!(r.slots[1].writes[0].mode, Some(Mode::Replace));
+}
+
+#[test]
+fn a_slot_with_no_pages_counts_every_parameter() {
+    let s = with_pages(slot("x", &[("Input", IN, 3)], &[], &[]), &[]);
+    assert_eq!(derive(&model(vec![s])).slots[0].reads.len(), 1);
+}
+
+#[test]
+fn alike_slots_swapping_places_change_the_routing() {
+    let a = vca("Attenuverter", 21, 21, 1);
+    let b = vca("Attenuverter", 21, 21, 1);
+    let m = model(vec![osc("Osc", 21, 1), a, b]);
+    let swap = renumbering(3, &Edit::MoveAlgorithm { slot: 1, to: 2 });
+    assert_eq!(changed(&derive(&m), &derive(&m), &swap).len(), 1);
+}
+
+#[test]
+fn renumbering_for_add_and_remove() {
+    let add = Edit::AddAlgorithm {
+        guid: "x".into(),
+        specifications: None,
+        position: Some(1),
+    };
+    assert_eq!(renumbering(3, &add), vec![Some(0), Some(2), Some(3)]);
+    let end = Edit::AddAlgorithm {
+        guid: "x".into(),
+        specifications: None,
+        position: None,
+    };
+    assert_eq!(renumbering(2, &end), vec![Some(0), Some(1)]);
+    let rm = Edit::RemoveAlgorithm { slot: 1 };
+    assert_eq!(renumbering(3, &rm), vec![Some(0), None, Some(1)]);
 }

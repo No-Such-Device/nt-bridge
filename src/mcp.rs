@@ -31,7 +31,7 @@ Edits are confirmed: the Bridge writes, reads back, and replies with what the NT
 Pass `expect: {guid, specifications}` with slot edits so a slot that changed under you is refused (stale_expectation). \
 rename_preset and edits do not save the preset; save_preset does. \
 Action parameters (Randomise, Reset, Clear and the like) act when set from 0 to 1. Some then hold 1, so set 0 first to act again; others set themselves back to 0, which the reply marks `reset`. \
-A Lua Script slot starts with Bypass on and loads no program until Bypass is off; setting its Program loads a script about a second later, giving the slot new parameters (read them with show_slot). \
+A newly added algorithm starts with Bypass on, so it does nothing until Bypass is set off; a Lua Script slot also loads no program until then. Setting a Lua Script slot's Program loads a script about a second later, giving the slot new parameters (read them with show_slot). \
 Edits that change which buses slots read or write say so in `routing_changed`; show_routing shows the whole routing. \
 SD-card tools take absolute paths (list_sd with path / to start). A large read holds the NT for a while (about 32 KB/s); replies then carry `stale_since`. \
 Errors are {code, message, current?}.";

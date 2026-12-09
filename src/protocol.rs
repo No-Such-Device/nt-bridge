@@ -470,8 +470,9 @@ pub fn perf_item(p: &[u8]) -> Option<PerfItem> {
         parameter: u16_at(p, 4)?,
         min: i16_at(p, 7)?,
         max: i16_at(p, 10)?,
-        upper_label: labels[0].clone(),
-        lower_label: labels[1].clone(),
+        // The NT pads labels with spaces.
+        upper_label: labels[0].trim_end().to_string(),
+        lower_label: labels[1].trim_end().to_string(),
     })
 }
 
@@ -624,10 +625,14 @@ mod tests {
         p.extend(encode16(2));
         p.extend(encode16(300));
         p.extend(encode16(2400));
-        p.extend(b"Tempo\0clck\0");
+        // Labels as the NT pads them (fw 1.21).
+        p.extend(b"Tempo         \0clck          \0");
         let it = perf_item(&p).unwrap();
         assert_eq!((it.index, it.slot, it.parameter, it.max), (4, 13, 2, 2400));
-        assert_eq!(it.lower_label, "clck");
+        assert_eq!(
+            (it.upper_label.as_str(), it.lower_label.as_str()),
+            ("Tempo", "clck")
+        );
 
         let mut p = vec![1, 1, 2];
         p.extend(b"Input 1\0Aux 44\0");

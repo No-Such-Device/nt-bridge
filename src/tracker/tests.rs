@@ -5,6 +5,7 @@ use crate::codec::{self, encode16};
 use crate::model::Change;
 use crate::session::SessionConfig;
 use crate::session::tests::{FakeNt, fake};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone)]
@@ -25,6 +26,17 @@ struct SimSlot {
     mapped: Vec<u8>,
     /// Display text of string-valued parameters (`0x50`).
     strings: Vec<(usize, &'static str)>,
+    extra: SlotExtra,
+}
+
+/// What edits change on a simulated slot.
+#[derive(Clone, Default)]
+struct SlotExtra {
+    custom_name: Option<String>,
+    specs: Vec<i32>,
+    style: [u8; 5],
+    /// Whole 25-byte mappings written by edits, by parameter.
+    maps: BTreeMap<usize, Vec<u8>>,
 }
 
 /// Enum strings that are the bus names.
@@ -35,6 +47,193 @@ struct Sim {
     slots: Vec<SimSlot>,
     buses: Vec<String>,
     silent: AtomicBool,
+    plugin_loaded: bool,
+    /// Take writes without doing anything (to test unconfirmed edits).
+    ignore_writes: bool,
+    /// Perf page items as `0x58` wrote them.
+    perf: BTreeMap<u8, Vec<u8>>,
+    /// How long each reply takes.
+    reply_delay: Duration,
+    /// Like the NT: a structural write takes effect only after the next
+    /// read has been answered (from the old state).
+    lag: bool,
+    deferred: Vec<(u8, Vec<u8>)>,
+    /// A preset load under way, as the NT does it: the preset is emptied,
+    /// then after this many more replies the name and slots appear at once.
+    loading: Option<(usize, String, Vec<SimSlot>)>,
+    /// Answer the next slot count with this instead (a count read just
+    /// before a slot went).
+    stale_count: Option<u8>,
+}
+
+/// The preset files on the simulated SD card.
+fn preset_file(path: &str) -> Option<(String, Vec<SimSlot>)> {
+    (path == "/presets/Other.json").then(|| ("Other".to_string(), vec![attn_slot(), clock_slot()]))
+}
+
+const DEFAULT_BUSES: [&str; 2] = ["Input 1", "Output 1"];
+
+/// The algorithms the simulated NT can add: GUID, name, specification
+/// (min, max, default) if any, plug-in.
+type LibraryRow = (&'static str, &'static str, Option<(i32, i32, i32)>, bool);
+
+const LIBRARY: [LibraryRow; 3] = [
+    ("clck", "Clock", None, false),
+    ("attn", "Trim", Some((1, 4, 1)), false),
+    ("plug", "Plug", None, true),
+];
+
+fn template(guid: &str, specs: &[i32]) -> Option<SimSlot> {
+    let mut s = match guid {
+        "clck" => clock_slot(),
+        "attn" => {
+            let mut s = attn_slot();
+            let channels = specs.first().copied().unwrap_or(1).max(1) as usize;
+            s.params = vec![s.params[0].clone(); channels];
+            s.values = vec![50; channels];
+            s
+        }
+        "plug" => SimSlot {
+            guid: "plug",
+            name: "Plug",
+            params: vec![SimParam {
+                name: "Depth",
+                max: 10,
+                unit: 0,
+                enums: vec![],
+            }],
+            values: vec![0],
+            mapped: vec![],
+            strings: vec![],
+            extra: SlotExtra::default(),
+        },
+        _ => return None,
+    };
+    s.extra.specs = specs.to_vec();
+    Some(s)
+}
+
+/// Apply a write the way the NT would.
+fn write(sim: &mut Sim, cmd: u8, p: &[u8]) {
+    if sim.ignore_writes {
+        return;
+    }
+    let param = |p: &[u8]| codec::decode_u21(&p[1..4]).unwrap_or(0) as usize;
+    let text = |b: &[u8]| codec::cstr(b).0;
+    match cmd {
+        0x46 => {
+            let Some(s) = sim.slots.get_mut(p[0] as usize) else {
+                return;
+            };
+            let n = param(p);
+            let v = codec::decode_i16(&p[4..7]).unwrap_or(0) as i32;
+            if let (Some(sp), Some(val)) = (s.params.get(n), s.values.get_mut(n)) {
+                *val = v.clamp(0, sp.max);
+            }
+        }
+        0x4D..=0x4F => {
+            let Some(s) = sim.slots.get_mut(p[0] as usize) else {
+                return;
+            };
+            let n = param(p);
+            let range = match cmd {
+                0x4D => 0..7,
+                0x4E => 7..16,
+                _ => 16..25,
+            };
+            let mut d = s.extra.maps.get(&n).cloned().unwrap_or_else(|| {
+                let mut d = vec![0u8; 25];
+                d[1] = s.mapped.get(n).copied().unwrap_or(0);
+                d
+            });
+            d[range].copy_from_slice(&p[5..]);
+            s.extra.maps.insert(n, d);
+        }
+        0x51 => {
+            if let Some(s) = sim.slots.get_mut(p[0] as usize) {
+                let name = text(&p[1..]);
+                s.extra.custom_name = (!name.is_empty()).then_some(name);
+            }
+        }
+        0x54 => {
+            if let Some(s) = sim.slots.get_mut(p[0] as usize) {
+                s.extra.style.copy_from_slice(&p[2..7]);
+            }
+        }
+        0x47 => sim.name = text(p),
+        0x38 => {
+            if &p[..4] == b"plug" {
+                sim.plugin_loaded = true;
+            }
+        }
+        0x32 => {
+            let guid = String::from_utf8_lossy(&p[..4]).into_owned();
+            let specs: Vec<i32> = p[4..].chunks(3).filter_map(codec::decode_i16).collect();
+            if guid == "plug" && !sim.plugin_loaded {
+                return;
+            }
+            if let Some(slot) = template(&guid, &specs) {
+                sim.slots.push(slot);
+            }
+        }
+        0x33 => {
+            if (p[0] as usize) < sim.slots.len() {
+                sim.slots.remove(p[0] as usize);
+            }
+        }
+        0x37 => {
+            let (from, to) = (p[0] as usize, p[1] as usize);
+            if from < sim.slots.len() && to < sim.slots.len() {
+                let s = sim.slots.remove(from);
+                sim.slots.insert(to, s);
+            }
+        }
+        0x3A => {
+            let Some(s) = sim.slots.get_mut(p[0] as usize) else {
+                return;
+            };
+            let specs: Vec<i32> = p[2..].chunks(3).filter_map(codec::decode_i16).collect();
+            if s.guid == "attn" {
+                let channels = specs.first().copied().unwrap_or(1).max(1) as usize;
+                while s.params.len() < channels {
+                    s.params.push(s.params[0].clone());
+                    s.values.push(50);
+                }
+            }
+            s.extra.specs = specs;
+        }
+        0x5A => {
+            let bus = p[2] as usize;
+            if let Some(b) = sim.buses.get_mut(bus.wrapping_sub(1)) {
+                let name = text(&p[3..]);
+                *b = if name.is_empty() {
+                    DEFAULT_BUSES[bus - 1].to_string()
+                } else {
+                    name.chars().take(11).collect()
+                };
+            }
+        }
+        0x58 => {
+            sim.perf.insert(p[1], p.to_vec());
+        }
+        0x35 => {
+            sim.slots.clear();
+            sim.name = "Init".into();
+        }
+        0x34 => {
+            let append = p[0] != 0;
+            let Some((name, slots)) = preset_file(&text(&p[1..])) else {
+                return;
+            };
+            if append {
+                sim.loading = Some((5, sim.name.clone(), [sim.slots.clone(), slots].concat()));
+            } else {
+                sim.slots.clear();
+                sim.loading = Some((5, name, slots));
+            }
+        }
+        _ => {}
+    }
 }
 
 fn clock_slot() -> SimSlot {
@@ -58,6 +257,7 @@ fn clock_slot() -> SimSlot {
         values: vec![1200, 0],
         mapped: vec![],
         strings: vec![],
+        extra: SlotExtra::default(),
     }
 }
 
@@ -74,6 +274,7 @@ fn attn_slot() -> SimSlot {
         values: vec![50],
         mapped: vec![],
         strings: vec![],
+        extra: SlotExtra::default(),
     }
 }
 
@@ -83,8 +284,16 @@ fn sim_with(slots: Vec<SimSlot>) -> SharedSim {
     Arc::new(Mutex::new(Sim {
         name: "Huron".into(),
         slots,
-        buses: vec!["Input 1".into(), "Output 1".into()],
+        buses: DEFAULT_BUSES.iter().map(|b| b.to_string()).collect(),
         silent: AtomicBool::new(false),
+        plugin_loaded: false,
+        ignore_writes: false,
+        perf: BTreeMap::new(),
+        reply_delay: Duration::ZERO,
+        lag: false,
+        deferred: vec![],
+        loading: None,
+        stale_count: None,
     }))
 }
 
@@ -94,17 +303,32 @@ fn reply(sim: &Sim, cmd: u8, p: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     match cmd {
         0x22 => out.extend(b"v1.21.0\0x\0"),
-        0x60 => out.extend([sim.slots.len() as u8, 12, 8, 44]),
+        0x60 => out.extend([sim.stale_count.unwrap_or(sim.slots.len() as u8), 12, 8, 44]),
         0x41 => {
             out.extend(sim.name.as_bytes());
             out.push(0);
         }
         0x48 => out.extend(b"\x02\0Hz\0"),
-        0x30 => out.extend([0, 0, 1]),
+        0x30 => out.extend([0, 0, LIBRARY.len() as u8]),
         0x31 => {
+            let (guid, name, spec, plugin) = LIBRARY.get(codec::decode_u21(p)? as usize)?;
             out.extend(&p[..3]);
-            out.extend(b"clck\x00Clock\0");
-            out.extend([0, 1]);
+            out.extend(guid.as_bytes());
+            out.push(u8::from(spec.is_some()));
+            if let Some((min, max, default)) = spec {
+                out.extend(encode16(*min));
+                out.extend(encode16(*max));
+                out.extend(encode16(*default));
+                out.push(0);
+            }
+            out.extend(name.as_bytes());
+            out.push(0);
+            if spec.is_some() {
+                out.extend(b"Channels\0");
+            }
+            out.push(u8::from(*plugin));
+            out.push(u8::from(!plugin || sim.plugin_loaded));
+            out.push(0);
         }
         0x59 => {
             out.extend([1, 1, sim.buses.len() as u8]);
@@ -113,14 +337,22 @@ fn reply(sim: &Sim, cmd: u8, p: &[u8]) -> Option<Vec<u8>> {
                 out.push(0);
             }
         }
-        0x57 => out.extend([1, p[0], 0]),
+        0x57 => match sim.perf.get(&p[0]) {
+            Some(item) => out.extend(item),
+            None => out.extend([1, p[0], 0]),
+        },
         0x40 => {
             let s = slot(p[0] as usize)?;
             out.push(p[0]);
             out.extend(s.guid.as_bytes());
-            out.extend(s.name.as_bytes());
+            out.extend(s.extra.custom_name.as_deref().unwrap_or(s.name).as_bytes());
             out.push(0);
-            out.extend([1, 0, 0, 0, 0, 0, 0]);
+            out.push(1);
+            out.extend(s.extra.style);
+            out.push(s.extra.specs.len() as u8);
+            for v in &s.extra.specs {
+                out.extend(encode16(*v));
+            }
         }
         0x42 => {
             out.push(p[0]);
@@ -166,16 +398,18 @@ fn reply(sim: &Sim, cmd: u8, p: &[u8]) -> Option<Vec<u8>> {
             }
         }
         0x4B => {
-            let input = slot(p[0] as usize)?
-                .mapped
-                .get(param(p))
-                .copied()
-                .unwrap_or(0);
+            let s = slot(p[0] as usize)?;
+            let n = param(p);
             out.extend(&p[..4]);
             out.push(8);
-            let mut d = [0u8; 25];
-            d[1] = input;
-            out.extend(d);
+            match s.extra.maps.get(&n) {
+                Some(d) => out.extend(d),
+                None => {
+                    let mut d = [0u8; 25];
+                    d[1] = s.mapped.get(n).copied().unwrap_or(0);
+                    out.extend(d);
+                }
+            }
         }
         0x50 => {
             let n = param(p);
@@ -192,14 +426,34 @@ fn reply(sim: &Sim, cmd: u8, p: &[u8]) -> Option<Vec<u8>> {
 fn start(sim: SharedSim, cfg: TrackerConfig) -> (ModelHandle, FakeNt) {
     let s2 = sim.clone();
     let (session, nt) = fake(0, SessionConfig::default(), move |id, cmd, p, _| {
-        let sim = s2.lock().unwrap();
+        let mut sim = s2.lock().unwrap();
         if sim.silent.load(Ordering::SeqCst) {
             return vec![];
         }
+        if sim.lag && codec::is_structural_write(cmd) {
+            sim.deferred.push((cmd, p.to_vec()));
+            return vec![];
+        }
+        write(&mut sim, cmd, p);
         let reply_cmd = if cmd == 0x22 { 0x32 } else { cmd };
-        reply(&sim, cmd, p)
-            .map(|r| vec![(Duration::ZERO, codec::build(id, reply_cmd, &r))])
-            .unwrap_or_default()
+        let out = reply(&sim, cmd, p)
+            .map(|r| vec![(sim.reply_delay, codec::build(id, reply_cmd, &r))])
+            .unwrap_or_default();
+        if cmd == 0x60 {
+            sim.stale_count = None;
+        }
+        if let Some((left, name, slots)) = sim.loading.take() {
+            if left == 0 {
+                sim.name = name;
+                sim.slots = slots;
+            } else {
+                sim.loading = Some((left - 1, name, slots));
+            }
+        }
+        for (cmd, p) in std::mem::take(&mut sim.deferred) {
+            write(&mut sim, cmd, &p);
+        }
+        out
     });
     let info = NtInfo {
         name: "nt-0077".into(),
@@ -415,6 +669,7 @@ fn lua_slot(program: &'static str, second: &'static str) -> SimSlot {
         values: vec![0, 10],
         mapped: vec![],
         strings: vec![(0, program)],
+        extra: SlotExtra::default(),
     }
 }
 
@@ -506,4 +761,600 @@ async fn initial_read_is_retried_until_the_nt_answers() {
         refresh.await.unwrap().is_ok(),
         "a refresh during the initial read waits for it"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Confirmed changes (spec §6)
+
+use crate::edit::{Edit, EditRequest, MappingFields, MappingKind, MidiType, ValueSpec};
+use crate::view::{Expect, ParamRef};
+
+fn quiet() -> TrackerConfig {
+    TrackerConfig {
+        sweep_interval: Duration::from_secs(60),
+        structure_interval: Duration::from_secs(600),
+        ..TrackerConfig::default()
+    }
+}
+
+async fn edit(
+    h: &ModelHandle,
+    expect: Option<Expect>,
+    e: Edit,
+) -> Result<serde_json::Value, ToolError> {
+    h.edit(EditRequest {
+        request: "r1".into(),
+        expect,
+        edit: e,
+    })
+    .await
+}
+
+fn by_number(n: u16) -> ParamRef {
+    ParamRef {
+        parameter: Some(n),
+        ..ParamRef::default()
+    }
+}
+
+fn set(slot: usize, n: u16, v: ValueSpec) -> Edit {
+    Edit::SetParameter {
+        slot,
+        parameter: by_number(n),
+        value: v,
+        expect_value: None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn set_parameter_is_confirmed_and_recorded_as_the_clients() {
+    let sim = sim_with(vec![clock_slot()]);
+    let (h, nt) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let r = edit(&h, None, set(0, 0, ValueSpec::Raw(1400)))
+        .await
+        .unwrap();
+    assert_eq!(
+        (r["value"].clone(), r["requested"].clone()),
+        (1400.into(), 1400.into())
+    );
+    assert_eq!(r["revision"], 1);
+    assert_eq!(sim.lock().unwrap().slots[0].values[0], 1400);
+    let c = h.changes_since(0);
+    assert_eq!(
+        c.events[0].source,
+        Source::Client {
+            request: "r1".into()
+        }
+    );
+    assert_eq!(h.current().unwrap().preset.slots[0].values[0].raw, 1400);
+    // A write, then its read-back: nothing else in between.
+    let cmds = nt.cmds();
+    let at = cmds.iter().rposition(|c| *c == 0x46).unwrap();
+    assert_eq!(&cmds[at..], &[0x46, 0x44]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn clamped_values_and_enum_text() {
+    let sim = sim_with(vec![clock_slot()]);
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let r = edit(&h, None, set(0, 0, ValueSpec::Raw(5000)))
+        .await
+        .unwrap();
+    assert_eq!(
+        (r["value"].clone(), r["clamped"].clone()),
+        (3000.into(), true.into())
+    );
+    let r = edit(&h, None, set(0, 1, ValueSpec::Text("external".into())))
+        .await
+        .unwrap();
+    assert_eq!(r["value"], 1);
+    let e = edit(&h, None, set(0, 1, ValueSpec::Text("MIDI".into())))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "not_found");
+    assert_eq!(
+        e.current.unwrap()["options"],
+        serde_json::json!(["Internal", "External"])
+    );
+    let e = edit(&h, None, set(0, 0, ValueSpec::Text("fast".into())))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "invalid_argument");
+}
+
+#[tokio::test(start_paused = true)]
+async fn expectations_refuse_before_anything_is_sent() {
+    let sim = sim_with(vec![clock_slot()]);
+    let (h, nt) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let e = edit(
+        &h,
+        Some(Expect {
+            guid: "attn".into(),
+            specifications: None,
+        }),
+        set(0, 0, ValueSpec::Raw(1)),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "stale_expectation");
+    let e = edit(
+        &h,
+        None,
+        Edit::SetParameter {
+            slot: 0,
+            parameter: by_number(0),
+            value: ValueSpec::Raw(1),
+            expect_value: Some(999),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "stale_expectation");
+    assert_eq!(e.current.unwrap()["value"], 1200);
+    assert!(!nt.cmds().contains(&0x46));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ignored_write_is_not_confirmed() {
+    let sim = sim_with(vec![clock_slot()]);
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    sim.lock().unwrap().ignore_writes = true;
+    let e = edit(&h, None, set(0, 0, ValueSpec::Raw(1300)))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "not_confirmed");
+    assert_eq!(e.current.unwrap()["value"], 1200);
+}
+
+#[tokio::test(start_paused = true)]
+async fn midi_mapping_and_perf_page_item() {
+    let sim = sim_with(vec![clock_slot()]);
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let r = edit(
+        &h,
+        None,
+        Edit::SetMapping {
+            slot: 0,
+            parameter: by_number(0),
+            kind: MappingKind::Midi,
+            fields: MappingFields {
+                cc: Some(74),
+                channel: Some(2),
+                enabled: Some(true),
+                midi_type: Some(MidiType::Cc),
+                min: Some(0),
+                max: Some(3000),
+                ..MappingFields::default()
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["mapping"]["midi"]["cc"], 74);
+    assert_eq!(r["mapping"]["midi"]["channel"], 2);
+    let m = h.current().unwrap();
+    assert!(m.preset.slots[0].mappings[&0].is_active());
+    assert!(h.changes_since(0).events.iter().any(|e| e.change
+        == Change::MappingChanged {
+            slot: 0,
+            parameter: 0
+        }));
+
+    let r = edit(
+        &h,
+        None,
+        Edit::SetMapping {
+            slot: 0,
+            parameter: by_number(0),
+            kind: MappingKind::PerfPage,
+            fields: MappingFields {
+                item: Some(3),
+                upper_label: Some("Tempo".into()),
+                ..MappingFields::default()
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        r["perf_page_item"]["max"], 3000,
+        "defaults to the parameter's range"
+    );
+    assert_eq!(
+        h.current().unwrap().preset.perf_items[0].upper_label,
+        "Tempo"
+    );
+
+    let e = edit(
+        &h,
+        None,
+        Edit::SetMapping {
+            slot: 0,
+            parameter: by_number(0),
+            kind: MappingKind::Cv,
+            fields: MappingFields {
+                cc: Some(1),
+                ..MappingFields::default()
+            },
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(e.message.contains("cc"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn add_move_respecify_remove() {
+    let sim = sim_with(vec![clock_slot()]);
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let r = edit(
+        &h,
+        None,
+        Edit::AddAlgorithm {
+            guid: "attn".into(),
+            specifications: Some(vec![2]),
+            position: Some(0),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["slot"], 0);
+    assert_eq!(r["steps"], serde_json::json!(["add", "move"]));
+    let m = h.current().unwrap();
+    assert_eq!(m.preset.slots[0].guid, "attn");
+    assert_eq!(m.preset.slots[0].shape.parameters.len(), 2);
+
+    let r = edit(
+        &h,
+        Some(Expect {
+            guid: "attn".into(),
+            specifications: Some(vec![2]),
+        }),
+        Edit::RespecifyAlgorithm {
+            slot: 0,
+            specifications: vec![3],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["parameters"], 3);
+    let e = edit(
+        &h,
+        None,
+        Edit::RespecifyAlgorithm {
+            slot: 0,
+            specifications: vec![9],
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "invalid_argument");
+
+    edit(&h, None, Edit::MoveAlgorithm { slot: 0, to: 1 })
+        .await
+        .unwrap();
+    assert_eq!(h.current().unwrap().preset.slots[1].guid, "attn");
+
+    let r = edit(&h, None, Edit::RemoveAlgorithm { slot: 1 })
+        .await
+        .unwrap();
+    assert_eq!(r["removed"], "attn");
+    assert_eq!(h.current().unwrap().preset.slots.len(), 1);
+    let sources: Vec<_> = h
+        .changes_since(0)
+        .events
+        .into_iter()
+        .map(|e| e.source)
+        .collect();
+    assert!(sources.iter().all(|s| matches!(s, Source::Client { .. })));
+}
+
+#[tokio::test(start_paused = true)]
+async fn adding_a_plugin_loads_it_first() {
+    let sim = sim_with(vec![]);
+    let (h, nt) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let r = edit(
+        &h,
+        None,
+        Edit::AddAlgorithm {
+            guid: "plug".into(),
+            specifications: None,
+            position: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["steps"], serde_json::json!(["load plug-in", "add"]));
+    let cmds = nt.cmds();
+    let load = cmds.iter().position(|c| *c == 0x38).unwrap();
+    assert_eq!(cmds[load + 1], 0x31, "library entry re-read before adding");
+    assert!(h.current().unwrap().library[2].is_loaded);
+    let e = edit(
+        &h,
+        None,
+        Edit::AddAlgorithm {
+            guid: "nope".into(),
+            specifications: None,
+            position: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "not_found");
+}
+
+#[tokio::test(start_paused = true)]
+async fn names_buses_and_a_new_preset() {
+    let mut slot = attn_slot();
+    slot.params.push(SimParam {
+        name: "Input",
+        max: 2,
+        unit: 1,
+        enums: vec![BUSES],
+    });
+    slot.values.push(1);
+    let sim = sim_with(vec![slot]);
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let r = edit(
+        &h,
+        None,
+        Edit::RenameSlot {
+            slot: 0,
+            name: "Kick trim".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["name"], "Kick trim");
+    assert!(
+        edit(
+            &h,
+            None,
+            Edit::RenameSlot {
+                slot: 0,
+                name: "x".repeat(24)
+            }
+        )
+        .await
+        .is_err()
+    );
+    let r = edit(
+        &h,
+        None,
+        Edit::RenamePreset {
+            name: "Scratch".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["saved"], false);
+    edit(
+        &h,
+        None,
+        Edit::RenameBus {
+            bus: 1,
+            name: "Kick".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let m = h.current().unwrap();
+    assert_eq!(m.preset.bus_names[0], "Kick");
+    assert_eq!(
+        m.preset.slots[0].shape.parameters[1].enums,
+        vec!["Kick", "Output 1"]
+    );
+    let r = edit(
+        &h,
+        None,
+        Edit::RenameBus {
+            bus: 1,
+            name: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["name"], "Input 1");
+    assert!(
+        edit(
+            &h,
+            None,
+            Edit::RenameBus {
+                bus: 3,
+                name: "x".into()
+            }
+        )
+        .await
+        .is_err()
+    );
+    let r = edit(&h, None, Edit::NewPreset).await.unwrap();
+    assert_eq!(r["preset"], "Init");
+    assert!(h.current().unwrap().preset.slots.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn edits_are_refused_while_the_nt_is_unresponsive() {
+    let sim = sim_with(vec![clock_slot()]);
+    let (h, _) = start(sim.clone(), TrackerConfig::default());
+    h.ready().await.unwrap();
+    sim.lock().unwrap().silent.store(true, Ordering::SeqCst);
+    wait_for_change(&h, 0, Duration::from_secs(10)).await;
+    let e = edit(&h, None, set(0, 0, ValueSpec::Raw(1)))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "nt_unresponsive");
+    assert_eq!(e.message, "NT not responding");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_background_sweep_gives_way_to_an_edit() {
+    // A big slot makes the structure check long.
+    let mut big = attn_slot();
+    big.params = vec![big.params[0].clone(); 120];
+    big.values = vec![50; 120];
+    let sim = sim_with(vec![big, clock_slot()]);
+    sim.lock().unwrap().reply_delay = Duration::from_millis(1);
+    let cfg = TrackerConfig {
+        structure_interval: Duration::from_millis(1500),
+        ..TrackerConfig::default()
+    };
+    let (h, nt) = start(sim.clone(), cfg);
+    h.ready().await.unwrap();
+    // The intervals start when the initial read is done. The structure check
+    // starts 1.5 s later and reads 120 mappings at 1 ms each (page counts
+    // are one 7-bit byte, so a slot has at most 127 parameters).
+    let t0 = Instant::now();
+    let read_so_far = nt.cmds().len();
+    tokio::time::sleep_until(t0 + Duration::from_millis(1520)).await;
+    edit(&h, None, set(1, 0, ValueSpec::Raw(1000)))
+        .await
+        .unwrap();
+    let cmds = nt.cmds();
+    let write = cmds.iter().rposition(|c| *c == 0x46).unwrap();
+    let mappings = cmds[read_so_far..write]
+        .iter()
+        .filter(|c| **c == 0x4B)
+        .count();
+    assert!(mappings > 0, "the structure check had started");
+    assert!(
+        mappings < 60,
+        "the edit did not wait for the whole structure check"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn structural_edits_wait_for_the_nt_to_apply_them() {
+    // The NT answers the read after a structural write from the old state,
+    // and never answers a header read for a slot that has gone.
+    let sim = sim_with(vec![clock_slot(), attn_slot(), clock_slot()]);
+    sim.lock().unwrap().lag = true;
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    edit(&h, None, Edit::RemoveAlgorithm { slot: 2 })
+        .await
+        .unwrap();
+    edit(&h, None, Edit::MoveAlgorithm { slot: 1, to: 0 })
+        .await
+        .unwrap();
+    edit(
+        &h,
+        None,
+        Edit::RespecifyAlgorithm {
+            slot: 0,
+            specifications: vec![2],
+        },
+    )
+    .await
+    .unwrap();
+    edit(
+        &h,
+        None,
+        Edit::AddAlgorithm {
+            guid: "clck".into(),
+            specifications: None,
+            position: Some(0),
+        },
+    )
+    .await
+    .unwrap();
+    let guids: Vec<_> = h
+        .current()
+        .unwrap()
+        .preset
+        .slots
+        .iter()
+        .map(|s| s.guid.clone())
+        .collect();
+    assert_eq!(guids, ["clck", "attn", "clck"]);
+    let r = edit(&h, None, Edit::NewPreset).await.unwrap();
+    assert_eq!(r["preset"], "Init");
+    assert!(
+        !h.changes_since(0)
+            .events
+            .iter()
+            .any(|e| matches!(e.change, Change::Health { .. })),
+        "a read went unanswered"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn loading_a_preset_waits_for_it_to_fill() {
+    let sim = sim_with(vec![clock_slot()]);
+    sim.lock().unwrap().lag = true;
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let load = |path: &str, append: bool| Edit::LoadPreset {
+        path: path.into(),
+        append,
+    };
+    let r = edit(&h, None, load("/presets/Other.json", false))
+        .await
+        .unwrap();
+    assert_eq!(r["preset"], "Other");
+    assert_eq!(r["slots"].as_array().unwrap().len(), 2);
+    let r = edit(&h, None, load("/presets/Other.json", true))
+        .await
+        .unwrap();
+    assert_eq!(
+        (r["preset"].clone(), r["slots"].as_array().unwrap().len()),
+        ("Other".into(), 4)
+    );
+
+    // The same preset again: it loads, and nothing changes.
+    let r = edit(&h, None, load("/presets/Other.json", false))
+        .await
+        .unwrap();
+    assert_eq!(r["slots"].as_array().unwrap().len(), 2);
+    let r = edit(&h, None, load("/presets/Other.json", false))
+        .await
+        .unwrap();
+    assert_eq!(r["changes"], serde_json::json!([]));
+
+    let t0 = Instant::now();
+    let e = edit(&h, None, load("/presets/Missing.json", false))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "not_confirmed");
+    assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+
+    // Every change was the client's, and none came in afterwards.
+    sleep(Duration::from_secs(120)).await;
+    let events = h.changes_since(0).events;
+    assert!(
+        events
+            .iter()
+            .all(|e| matches!(e.source, Source::Client { .. })),
+        "{events:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slot_going_during_a_sweep_is_not_an_unresponsive_nt() {
+    let sim = sim_with(vec![clock_slot(), attn_slot(), clock_slot()]);
+    let (h, _) = start(sim.clone(), TrackerConfig::default());
+    h.ready().await.unwrap();
+    {
+        // Slot 2 goes from the front panel just after the count was read.
+        let mut s = sim.lock().unwrap();
+        s.slots.pop();
+        s.stale_count = Some(3);
+    }
+    sleep(Duration::from_secs(20)).await;
+    let events = h.changes_since(0).events;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.change, Change::Health { .. })),
+        "{events:?}"
+    );
+    assert_eq!(h.current().unwrap().preset.slots.len(), 2);
+    assert!(events.iter().all(|e| e.source == Source::Outside));
 }

@@ -1,12 +1,17 @@
 //! Keeping one NT's model fresh (spec §7): an initial full read, a value
 //! sweep (1 Hz), a structure check (every 10 s), an immediate sweep when the
-//! NT sends a CC, and change events with a revision number. Read-only.
+//! NT sends a CC, and change events with a revision number. Edits run here
+//! too, between sweeps, as confirmed changes (spec §6; `edits.rs`).
 
 use crate::codec::MidiMessage;
+use crate::edit::EditRequest;
 use crate::model::{Change, Changes, EventLog, NtInfo, NtModel, Preset, Slot, Source, diff};
 use crate::protocol::SlotHeader;
 use crate::reader::{PROGRAM_PARAMETER, ReadError, Reader, ShapeCache, has_dynamic_shape};
 use crate::session::{Health, Priority, Session};
+use crate::view::ToolError;
+use serde_json::Value as Json;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -37,13 +42,36 @@ impl Default for TrackerConfig {
 }
 
 type RefreshReply = oneshot::Sender<Result<u64, ReadError>>;
+type EditReply = oneshot::Sender<Result<Json, ToolError>>;
+
+enum Command {
+    Refresh(RefreshReply),
+    Edit(Box<EditRequest>, EditReply),
+}
+
+impl Command {
+    /// Answer without doing the work: the tracker has stopped or could not
+    /// read the NT.
+    fn fail(self, e: ReadError) {
+        match self {
+            Command::Refresh(r) => {
+                let _ = r.send(Err(e));
+            }
+            Command::Edit(_, r) => {
+                let _ = r.send(Err(ToolError::from_read(&e)));
+            }
+        }
+    }
+}
 
 /// A handle to one NT's model. Cheap to clone.
 #[derive(Clone)]
 pub struct ModelHandle {
     model: watch::Receiver<Option<Arc<NtModel>>>,
     log: Arc<Mutex<EventLog>>,
-    refresh: mpsc::UnboundedSender<RefreshReply>,
+    commands: mpsc::UnboundedSender<Command>,
+    /// Edits sent but not yet started; background sweeps give way to them.
+    edits_waiting: Arc<AtomicUsize>,
 }
 
 impl ModelHandle {
@@ -73,11 +101,12 @@ impl ModelHandle {
     #[cfg(test)]
     pub(crate) fn fixed(model: NtModel) -> ModelHandle {
         let (_, model_rx) = watch::channel(Some(Arc::new(model)));
-        let (refresh, _) = mpsc::unbounded_channel();
+        let (commands, _) = mpsc::unbounded_channel();
         ModelHandle {
             model: model_rx,
             log: Arc::new(Mutex::new(EventLog::new(10))),
-            refresh,
+            commands,
+            edits_waiting: Arc::default(),
         }
     }
 
@@ -85,23 +114,41 @@ impl ModelHandle {
     #[cfg(test)]
     pub(crate) fn pending() -> ModelHandle {
         let (_, model_rx) = watch::channel(None);
-        let (refresh, _) = mpsc::unbounded_channel();
+        let (commands, _) = mpsc::unbounded_channel();
         ModelHandle {
             model: model_rx,
             log: Arc::new(Mutex::new(EventLog::new(10))),
-            refresh,
+            commands,
+            edits_waiting: Arc::default(),
         }
     }
 
     /// Re-read everything now. Returns the revision afterwards.
     pub async fn refresh(&self) -> Result<u64, ReadError> {
         let (tx, rx) = oneshot::channel();
-        self.refresh
-            .send(tx)
+        self.commands
+            .send(Command::Refresh(tx))
             .map_err(|_| ReadError::Session(crate::session::SessionError::Closed))?;
         rx.await.unwrap_or(Err(ReadError::Session(
             crate::session::SessionError::Closed,
         )))
+    }
+
+    /// Make a confirmed change (spec §6). Returns what the NT now holds.
+    pub async fn edit(&self, req: EditRequest) -> Result<Json, ToolError> {
+        let closed =
+            || ToolError::from_read(&ReadError::Session(crate::session::SessionError::Closed));
+        let (tx, rx) = oneshot::channel();
+        self.edits_waiting.fetch_add(1, Ordering::SeqCst);
+        if self
+            .commands
+            .send(Command::Edit(Box::new(req), tx))
+            .is_err()
+        {
+            self.edits_waiting.fetch_sub(1, Ordering::SeqCst);
+            return Err(closed());
+        }
+        rx.await.unwrap_or_else(|_| Err(closed()))
     }
 }
 
@@ -109,8 +156,11 @@ impl ModelHandle {
 pub fn spawn(session: Session, info: NtInfo, cfg: TrackerConfig) -> ModelHandle {
     let (model_tx, model) = watch::channel(None);
     let log = Arc::new(Mutex::new(EventLog::new(cfg.history)));
-    let (refresh, refresh_rx) = mpsc::unbounded_channel();
+    let (commands, commands_rx) = mpsc::unbounded_channel();
+    let edits_waiting = Arc::new(AtomicUsize::new(0));
     let tracker = Tracker {
+        edits_waiting: edits_waiting.clone(),
+        structure_due: false,
         session,
         info,
         cfg,
@@ -120,11 +170,12 @@ pub fn spawn(session: Session, info: NtInfo, cfg: TrackerConfig) -> ModelHandle 
         log: log.clone(),
         needs_full_read: false,
     };
-    tokio::spawn(tracker.run(refresh_rx));
+    tokio::spawn(tracker.run(commands_rx));
     ModelHandle {
         model,
         log,
-        refresh,
+        commands,
+        edits_waiting,
     }
 }
 
@@ -138,14 +189,26 @@ struct Tracker {
     log: Arc<Mutex<EventLog>>,
     /// The next sweep must be a full one (after recovery from an outage).
     needs_full_read: bool,
+    edits_waiting: Arc<AtomicUsize>,
+    /// A structure check gave way to an edit; the next sweep does it.
+    structure_due: bool,
+}
+
+/// How a sweep ended.
+#[derive(Debug, PartialEq)]
+enum Swept {
+    /// Applied; these are the changes it recorded.
+    Done(Vec<Change>),
+    /// Stopped early to let an edit go first; nothing applied.
+    GaveWay,
 }
 
 impl Tracker {
-    async fn run(mut self, mut refresh: mpsc::UnboundedReceiver<RefreshReply>) {
+    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
         let mut health = self.session.watch_health();
         let mut other = self.session.subscribe();
-        // Refresh requests that arrive during the initial read wait for it.
-        let mut waiting: Vec<RefreshReply> = Vec::new();
+        // Commands that arrive during the initial read wait for it.
+        let mut waiting: Vec<Command> = Vec::new();
         loop {
             let result = {
                 let read = self.initial();
@@ -153,8 +216,8 @@ impl Tracker {
                 loop {
                     tokio::select! {
                         r = &mut read => break r,
-                        req = refresh.recv() => match req {
-                            Some(reply) => waiting.push(reply),
+                        req = commands.recv() => match req {
+                            Some(c) => waiting.push(c),
                             // Every handle is gone: nobody wants this model.
                             None => return,
                         },
@@ -166,6 +229,9 @@ impl Tracker {
                 Err(e) => {
                     warn!(error = %e, "initial read of the NT failed; retrying");
                     if self.session.health() == Health::Closed {
+                        for c in waiting {
+                            c.fail(e.clone());
+                        }
                         return;
                     }
                     let pause = sleep(self.cfg.retry_delay);
@@ -173,8 +239,8 @@ impl Tracker {
                     loop {
                         tokio::select! {
                             () = &mut pause => break,
-                            req = refresh.recv() => match req {
-                                Some(reply) => waiting.push(reply),
+                            req = commands.recv() => match req {
+                                Some(c) => waiting.push(c),
                                 None => return,
                             },
                         }
@@ -182,9 +248,8 @@ impl Tracker {
                 }
             }
         }
-        let revision = self.revision();
-        for reply in waiting {
-            let _ = reply.send(Ok(revision));
+        for c in waiting {
+            self.command(c).await;
         }
         let start = Instant::now();
         let mut sweep = interval_at(start + self.cfg.sweep_interval, self.cfg.sweep_interval);
@@ -197,7 +262,10 @@ impl Tracker {
         let mut last = *health.borrow();
         loop {
             tokio::select! {
-                _ = sweep.tick() => self.sweep_logged(false).await,
+                _ = sweep.tick() => {
+                    let due = std::mem::take(&mut self.structure_due);
+                    self.sweep_logged(due).await;
+                }
                 _ = structure.tick() => self.sweep_logged(true).await,
                 msg = other.recv() => match msg {
                     Ok(MidiMessage::Short(m)) if m.first().is_some_and(|s| s & 0xF0 == 0xB0) => {
@@ -233,13 +301,27 @@ impl Tracker {
                         last = now;
                     }
                 }
-                req = refresh.recv() => match req {
-                    Some(reply) => {
-                        let r = self.sweep(true).await.map(|()| self.revision());
-                        let _ = reply.send(r);
-                    }
+                req = commands.recv() => match req {
+                    Some(c) => self.command(c).await,
                     None => return,
                 },
+            }
+        }
+    }
+
+    async fn command(&mut self, c: Command) {
+        match c {
+            Command::Refresh(reply) => {
+                let r = self
+                    .sweep_as(true, Source::Outside, Priority::Client, false)
+                    .await
+                    .map(|_| self.revision());
+                let _ = reply.send(r);
+            }
+            Command::Edit(req, reply) => {
+                self.edits_waiting.fetch_sub(1, Ordering::SeqCst);
+                let r = self.apply(*req).await;
+                let _ = reply.send(r);
             }
         }
     }
@@ -291,8 +373,18 @@ impl Tracker {
         if self.session.health() != Health::Responsive {
             return;
         }
-        if let Err(e) = self.sweep(structure).await {
-            warn!(error = %e, structure, "sweep failed");
+        match self
+            .sweep_as(structure, Source::Outside, Priority::Background, true)
+            .await
+        {
+            Ok(Swept::GaveWay) => self.structure_due |= structure,
+            Ok(Swept::Done(_)) => {}
+            Err(e) => {
+                // Most often the preset changed during the sweep (a slot
+                // went); a structure check reads it as it now is.
+                warn!(error = %e, structure, "sweep failed; checking the structure next");
+                self.structure_due = true;
+            }
         }
     }
 
@@ -307,13 +399,25 @@ impl Tracker {
     /// values and value strings; a structure check (`structure`, or any
     /// change to the preset's name or list of algorithms) also reads
     /// mappings, bus names and perf items.
-    async fn sweep(&mut self, structure: bool) -> Result<(), ReadError> {
+    ///
+    /// `source` is what the changes are put down to; a background sweep
+    /// (`give_way`) stops early, applying nothing, when an edit is waiting.
+    async fn sweep_as(
+        &mut self,
+        structure: bool,
+        source: Source,
+        prio: Priority,
+        give_way: bool,
+    ) -> Result<Swept, ReadError> {
         let Some(model) = self.model.as_ref() else {
-            return Ok(());
+            return Ok(Swept::Done(vec![]));
         };
         let old = model.preset.clone();
         let session = self.session.clone();
-        let reader = Reader::new(&session, Priority::Background);
+        let reader = Reader::new(&session, prio);
+        let waiting = self.edits_waiting.clone();
+        let yield_now = move || give_way && waiting.load(Ordering::SeqCst) > 0;
+        let stop: &(dyn Fn() -> bool + Send + Sync) = &yield_now;
         let count = reader.slot_count().await?;
         let name = reader.preset_name().await?;
         let mut headers = Vec::with_capacity(count.slots as usize);
@@ -330,31 +434,28 @@ impl Tracker {
         let structure = structure || self.needs_full_read || rearranged || name != old.name;
         let mut slots = Vec::with_capacity(headers.len());
         for (s, header) in headers.into_iter().enumerate() {
+            if yield_now() {
+                return Ok(Swept::GaveWay);
+            }
             let prev = if rearranged { None } else { old.slots.get(s) };
-            slots.push(
-                self.sweep_slot(&reader, s as u8, header, prev, structure)
-                    .await?,
-            );
+            match self
+                .sweep_slot(&reader, s as u8, header, prev, structure, stop)
+                .await?
+            {
+                Some(slot) => slots.push(slot),
+                None => return Ok(Swept::GaveWay),
+            }
         }
         let (bus_names, perf_items) = if structure {
             (reader.bus_names().await?, reader.perf_items().await?)
         } else {
             (old.bus_names.clone(), old.perf_items.clone())
         };
+        if yield_now() {
+            return Ok(Swept::GaveWay);
+        }
         if bus_names != old.bus_names && !old.bus_names.is_empty() {
-            // A bus rename changes the enum strings of bus parameters.
-            self.cache.clear();
-            for (s, slot) in slots.iter_mut().enumerate() {
-                let key = (slot.guid.clone(), slot.specifications.clone());
-                if let Some(shape) = self.cache.get(&key) {
-                    slot.shape = shape.clone();
-                    continue;
-                }
-                slot.shape = reader.refresh_enums(s as u8, &slot.shape).await?;
-                if !has_dynamic_shape(&slot.guid) {
-                    self.cache.insert(key, slot.shape.clone());
-                }
-            }
+            self.refresh_bus_enums(&reader, &mut slots).await?;
         }
         let new = Preset {
             name,
@@ -375,21 +476,42 @@ impl Tracker {
             m.info = info;
         }
         self.needs_full_read = false;
-        if changes.is_empty() {
-            if info_changed {
-                self.publish();
-            }
-            return Ok(());
+        if structure {
+            self.structure_due = false;
         }
-        self.record(Source::Outside, changes);
+        if !changes.is_empty() {
+            self.record(source, changes.clone());
+        }
         if info_changed {
             self.publish();
+        }
+        Ok(Swept::Done(changes))
+    }
+
+    /// A bus rename changes the enum strings of bus parameters (spec §5.1).
+    async fn refresh_bus_enums(
+        &mut self,
+        reader: &Reader<'_>,
+        slots: &mut [Slot],
+    ) -> Result<(), ReadError> {
+        self.cache.clear();
+        for (s, slot) in slots.iter_mut().enumerate() {
+            let key = (slot.guid.clone(), slot.specifications.clone());
+            if let Some(shape) = self.cache.get(&key) {
+                slot.shape = shape.clone();
+                continue;
+            }
+            slot.shape = reader.refresh_enums(s as u8, &slot.shape).await?;
+            if !has_dynamic_shape(&slot.guid) {
+                self.cache.insert(key, slot.shape.clone());
+            }
         }
         Ok(())
     }
 
     /// One slot. `prev` is the same slot as last read, if it still holds the
-    /// same algorithm with the same specifications.
+    /// same algorithm with the same specifications. `None` if it stopped for
+    /// `stop` (an edit is waiting).
     async fn sweep_slot(
         &mut self,
         reader: &Reader<'_>,
@@ -397,10 +519,11 @@ impl Tracker {
         header: SlotHeader,
         prev: Option<&Slot>,
         structure: bool,
-    ) -> Result<Slot, ReadError> {
+        stop: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Option<Slot>, ReadError> {
         let specs = header.specifications.clone().unwrap_or_default();
         let Some(prev) = prev.filter(|p| p.guid == header.guid && p.specifications == specs) else {
-            return self.read_slot(reader, s, header).await;
+            return self.read_slot(reader, s, header).await.map(Some);
         };
         let values = reader.values(s).await?;
         let value_strings = reader.value_strings(s, &prev.shape).await?;
@@ -421,16 +544,21 @@ impl Tracker {
             || (has_dynamic_shape(&header.guid) && (structure || program_changed()));
         if reshaped {
             self.cache.remove(&(header.guid.clone(), specs));
-            return self.read_slot(reader, s, header).await;
+            return self.read_slot(reader, s, header).await.map(Some);
         }
         let mappings = if structure {
-            reader
-                .mappings(s, prev.shape.parameters.len() as u16)
+            // Nearly all of a structure check is these reads.
+            match reader
+                .mappings_until(s, prev.shape.parameters.len() as u16, stop)
                 .await?
+            {
+                Some(m) => m,
+                None => return Ok(None),
+            }
         } else {
             prev.mappings.clone()
         };
-        Ok(Slot {
+        Ok(Some(Slot {
             guid: header.guid,
             name: header.name,
             specifications: specs,
@@ -439,7 +567,7 @@ impl Tracker {
             values,
             value_strings,
             mappings,
-        })
+        }))
     }
 
     /// Everything about one slot, its mappings included.
@@ -465,6 +593,8 @@ impl Tracker {
         })
     }
 }
+
+mod edits;
 
 #[cfg(test)]
 mod tests;

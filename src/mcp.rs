@@ -1,23 +1,47 @@
 //! The Bridge's MCP tools (spec §8). Milestone 3: the read tools, served
 //! from the NT model, plus `refresh`.
 
+use crate::edit::{DisplayMode, Edit, EditRequest, MappingFields, MappingKind, Remote, ValueSpec};
+use crate::protocol::VisualStyle;
 use crate::registry::{NtEntry, NtStatus, Registry};
-use crate::view::{self, Expect, Paging, ParamRef, ToolError};
+use crate::view::{self, Expect, Paging, ParamRef, ToolError, code};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::CallToolResult;
-use rmcp::{tool, tool_handler, tool_router};
+use rmcp::service::RequestContext;
+use rmcp::{RoleServer, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const INSTRUCTIONS: &str = "Tools for disting NT modules attached to this Bridge. \
 Every tool takes an optional `nt` (an NT name from list_nts; omit it when only one NT is connected). \
 Slots are addressed by position from 0; parameters by number, or by `name` plus `occurrence` (from 1). \
 Parameter numbers depend on the algorithm and its specifications, so read them with show_slot rather than assuming them. \
 Every reply carries the NT's `revision`; poll changes_since with it to learn what changed, whoever changed it. \
+Edits are confirmed: the Bridge writes, reads back, and replies with what the NT now holds (or not_confirmed). \
+Pass `expect: {guid, specifications}` with slot edits so a slot that changed under you is refused (stale_expectation). \
+rename_preset and edits do not save the preset; save_preset does. \
 Errors are {code, message, current?}.";
+
+/// Names each edit in change events: a Bridge-wide sequence number and the
+/// MCP request ID (which repeats across sessions).
+static EDITS: AtomicU64 = AtomicU64::new(0);
+
+fn request_name(ctx: Option<&RequestContext<RoleServer>>) -> String {
+    let n = EDITS.fetch_add(1, Ordering::Relaxed) + 1;
+    match ctx {
+        Some(c) => format!(
+            "{n}:{}",
+            serde_json::to_string(&c.id)
+                .unwrap_or_default()
+                .trim_matches('"')
+        ),
+        None => n.to_string(),
+    }
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct NtArgs {
@@ -86,6 +110,190 @@ pub struct ChangesArgs {
     pub revision: u64,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetParameterArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    /// Slot position, from 0.
+    pub slot: usize,
+    #[serde(flatten)]
+    pub parameter: ParamRef,
+    /// The raw value the NT stores (see show_parameter's min/max).
+    pub value: Option<i32>,
+    /// The value as displayed, e.g. 72.5 for a parameter shown with one
+    /// decimal; scaled by its power of ten.
+    pub scaled: Option<f64>,
+    /// An enum string (e.g. "On"), or the text of a text parameter.
+    pub text: Option<String>,
+    /// Refuse unless the parameter currently holds this raw value.
+    pub expect_value: Option<i32>,
+    /// Refuse if the slot no longer holds this algorithm.
+    pub expect: Option<Expect>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetMappingArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    /// Slot position, from 0.
+    pub slot: usize,
+    #[serde(flatten)]
+    pub parameter: ParamRef,
+    /// Which mapping: cv, midi, i2c or perf_page.
+    pub kind: MappingKind,
+    #[serde(flatten)]
+    pub fields: MappingFields,
+    /// Refuse if the slot no longer holds this algorithm.
+    pub expect: Option<Expect>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SlotArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    /// Slot position, from 0.
+    pub slot: usize,
+    /// Refuse if the slot no longer holds this algorithm.
+    pub expect: Option<Expect>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RenameSlotArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    pub slot: usize,
+    /// The slot's display name; empty restores the algorithm's own name.
+    pub name: String,
+    pub expect: Option<Expect>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct VisualStyleArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    pub slot: usize,
+    /// Omitted fields keep their current value.
+    pub left_indent: Option<u8>,
+    pub right_indent: Option<u8>,
+    pub line_above: Option<bool>,
+    pub line_below: Option<bool>,
+    /// Bracket style number.
+    pub bracket: Option<u8>,
+    pub expect: Option<Expect>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AddArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    /// Algorithm GUID from list_algorithms, e.g. "clck".
+    pub guid: String,
+    /// Specification values; default: the algorithm's defaults.
+    pub specifications: Option<Vec<i32>>,
+    /// Slot position to put it at; default: the end.
+    pub position: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MoveArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    pub slot: usize,
+    /// The position it should end up at.
+    pub to: usize,
+    pub expect: Option<Expect>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RespecifyArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    pub slot: usize,
+    /// All specification values, in order.
+    pub specifications: Vec<i32>,
+    pub expect: Option<Expect>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct NameArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LoadArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    /// The preset file on the SD card, e.g. "/presets/Huron.json".
+    pub path: String,
+    /// Add its algorithms to the current preset instead of replacing it.
+    pub append: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BusArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    /// Bus number from 1 (inputs, then outputs, then aux).
+    pub bus: usize,
+    /// Up to 11 printable ASCII characters.
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BusResetArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    /// Bus number from 1.
+    pub bus: usize,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SaveArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    /// Replace an existing file of the same name. Default false.
+    pub overwrite: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DisplayArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    pub mode: DisplayMode,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Control {
+    Button,
+    Encoder,
+    Pot,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Press,
+    Release,
+    Turn,
+    Set,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RemoteArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    /// button (0–8), encoder (0–1) or pot (0–2).
+    pub control: Control,
+    pub index: u8,
+    /// press/release a button, turn an encoder, set a pot.
+    pub action: Action,
+    /// Encoder steps (negative turns left), or the pot position 0–4095.
+    pub amount: Option<i32>,
+}
+
 /// One MCP server instance (rmcp makes one per session); NT state lives in
 /// the shared registry.
 #[derive(Clone)]
@@ -112,6 +320,33 @@ fn with_status(nt: &NtEntry, mut v: Value) -> Value {
 }
 
 impl NtMcp {
+    /// Run an edit on the named NT.
+    pub async fn edit(
+        &self,
+        nt: Option<&str>,
+        request: String,
+        expect: Option<Expect>,
+        edit: Edit,
+    ) -> CallToolResult {
+        let entry = match self.registry.find(nt) {
+            Ok(e) => e,
+            Err(e) => return reply(Err(e)),
+        };
+        if let Err(e) = entry.model() {
+            return reply(Err(e));
+        }
+        let handle = entry.model.as_ref().expect("model() checked it");
+        reply(
+            handle
+                .edit(EditRequest {
+                    request,
+                    expect,
+                    edit,
+                })
+                .await,
+        )
+    }
+
     pub fn new(registry: Arc<Registry>) -> NtMcp {
         NtMcp {
             registry,
@@ -229,6 +464,309 @@ impl NtMcp {
                 .map(|revision| json!({ "revision": revision }))
                 .map_err(|e| ToolError::from_read(&e)),
         )
+    }
+
+    #[tool(
+        description = "Set a parameter, confirmed by reading it back. Give `value` (raw), `scaled` (as displayed, e.g. 120.0 BPM) or `text` (an enum string or a text parameter's text). Replies with what the NT holds, whether it clamped the value, and side effects on other parameters."
+    )]
+    pub async fn set_parameter(
+        &self,
+        Parameters(a): Parameters<SetParameterArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let value = match (a.value, a.scaled, a.text) {
+            (Some(v), None, None) => ValueSpec::Raw(v),
+            (None, Some(x), None) => ValueSpec::Scaled(x),
+            (None, None, Some(t)) => ValueSpec::Text(t),
+            _ => {
+                return reply(Err(ToolError::new(
+                    code::INVALID,
+                    "give exactly one of value, scaled or text",
+                )));
+            }
+        };
+        let edit = Edit::SetParameter {
+            slot: a.slot,
+            parameter: a.parameter,
+            value,
+            expect_value: a.expect_value,
+        };
+        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), a.expect, edit)
+            .await
+    }
+
+    #[tool(
+        description = "Change a parameter's CV, MIDI or I2C mapping, or its performance page item (kind perf_page, with `item`). Fields you omit keep their current values. Replies with the mapping as the NT reads it back."
+    )]
+    pub async fn set_mapping(
+        &self,
+        Parameters(a): Parameters<SetMappingArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let edit = Edit::SetMapping {
+            slot: a.slot,
+            parameter: a.parameter,
+            kind: a.kind,
+            fields: a.fields,
+        };
+        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), a.expect, edit)
+            .await
+    }
+
+    #[tool(description = "Give a slot its own display name (printable ASCII).")]
+    pub async fn rename_slot(
+        &self,
+        Parameters(a): Parameters<RenameSlotArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let edit = Edit::RenameSlot {
+            slot: a.slot,
+            name: a.name,
+        };
+        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), a.expect, edit)
+            .await
+    }
+
+    #[tool(
+        description = "Set a slot's visual style in the algorithm list: indents, lines above/below, bracket. Omitted fields keep their current values."
+    )]
+    pub async fn set_visual_style(
+        &self,
+        Parameters(a): Parameters<VisualStyleArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let current = self
+            .registry
+            .find(a.nt.as_deref())
+            .and_then(|e| e.model())
+            .ok()
+            .and_then(|m| m.preset.slots.get(a.slot).and_then(|s| s.style));
+        let c = current.unwrap_or(VisualStyle {
+            left_indent: 0,
+            right_indent: 0,
+            line_above: false,
+            line_below: false,
+            bracket: 0,
+        });
+        let style = VisualStyle {
+            left_indent: a.left_indent.unwrap_or(c.left_indent),
+            right_indent: a.right_indent.unwrap_or(c.right_indent),
+            line_above: a.line_above.unwrap_or(c.line_above),
+            line_below: a.line_below.unwrap_or(c.line_below),
+            bracket: a.bracket.unwrap_or(c.bracket),
+        };
+        let edit = Edit::SetVisualStyle {
+            slot: a.slot,
+            style,
+        };
+        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), a.expect, edit)
+            .await
+    }
+
+    #[tool(
+        description = "Add an algorithm to the preset (loading its plug-in first if needed), with specifications (default: the algorithm's defaults), optionally at a position. Replies with the slot list as read back."
+    )]
+    pub async fn add_algorithm(
+        &self,
+        Parameters(a): Parameters<AddArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let edit = Edit::AddAlgorithm {
+            guid: a.guid,
+            specifications: a.specifications,
+            position: a.position,
+        };
+        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), None, edit)
+            .await
+    }
+
+    #[tool(description = "Remove the algorithm in a slot. Later slots move up one.")]
+    pub async fn remove_algorithm(
+        &self,
+        Parameters(a): Parameters<SlotArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let edit = Edit::RemoveAlgorithm { slot: a.slot };
+        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), a.expect, edit)
+            .await
+    }
+
+    #[tool(description = "Move the algorithm in `slot` to position `to` (processing order).")]
+    pub async fn move_algorithm(
+        &self,
+        Parameters(a): Parameters<MoveArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let edit = Edit::MoveAlgorithm {
+            slot: a.slot,
+            to: a.to,
+        };
+        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), a.expect, edit)
+            .await
+    }
+
+    #[tool(
+        description = "Change a slot's specifications (e.g. channel count) in place. Existing parameters keep their numbers, values and mappings; new ones are appended."
+    )]
+    pub async fn respecify_algorithm(
+        &self,
+        Parameters(a): Parameters<RespecifyArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let edit = Edit::RespecifyAlgorithm {
+            slot: a.slot,
+            specifications: a.specifications,
+        };
+        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), a.expect, edit)
+            .await
+    }
+
+    #[tool(description = "Rename the current preset. Does not save it.")]
+    pub async fn rename_preset(
+        &self,
+        Parameters(a): Parameters<NameArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let edit = Edit::RenamePreset { name: a.name };
+        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), None, edit)
+            .await
+    }
+
+    #[tool(
+        description = "Load a preset file from the SD card, replacing the current preset (unsaved changes are lost), or append its algorithms."
+    )]
+    pub async fn load_preset(
+        &self,
+        Parameters(a): Parameters<LoadArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let edit = Edit::LoadPreset {
+            path: a.path,
+            append: a.append.unwrap_or(false),
+        };
+        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), None, edit)
+            .await
+    }
+
+    #[tool(
+        description = "Start a new, empty preset (unsaved changes to the current one are lost)."
+    )]
+    pub async fn new_preset(
+        &self,
+        Parameters(a): Parameters<NtArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        self.edit(
+            a.nt.as_deref(),
+            request_name(Some(&ctx)),
+            None,
+            Edit::NewPreset,
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Name a bus in this preset (up to 11 printable ASCII characters). Bus parameters show the new name."
+    )]
+    pub async fn rename_bus(
+        &self,
+        Parameters(a): Parameters<BusArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let edit = Edit::RenameBus {
+            bus: a.bus,
+            name: a.name,
+        };
+        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), None, edit)
+            .await
+    }
+
+    #[tool(description = "Give a bus its default name back.")]
+    pub async fn reset_bus_name(
+        &self,
+        Parameters(a): Parameters<BusResetArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let edit = Edit::RenameBus {
+            bus: a.bus,
+            name: String::new(),
+        };
+        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), None, edit)
+            .await
+    }
+
+    #[tool(
+        description = "Save the current preset to the SD card under its name. Cannot be confirmed (the NT does not answer). Without overwrite, an existing file of that name is kept."
+    )]
+    pub async fn save_preset(
+        &self,
+        Parameters(a): Parameters<SaveArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let edit = Edit::SavePreset {
+            overwrite: a.overwrite.unwrap_or(false),
+        };
+        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), None, edit)
+            .await
+    }
+
+    #[tool(
+        description = "Switch the NT's display: parameters, algorithm_ui, overview or overview_vus. Cannot be confirmed."
+    )]
+    pub async fn set_display_mode(
+        &self,
+        Parameters(a): Parameters<DisplayArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let edit = Edit::SetDisplayMode { mode: a.mode };
+        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), None, edit)
+            .await
+    }
+
+    #[tool(
+        description = "Operate the NT's front panel remotely: press/release a button (0–8), turn an encoder (0–1) by `amount` steps, or set a pot (0–2) to `amount` 0–4095. Cannot be confirmed; poll changes_since for effects."
+    )]
+    pub async fn remote_control(
+        &self,
+        Parameters(a): Parameters<RemoteArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let action = match remote_action(&a) {
+            Ok(r) => r,
+            Err(e) => return reply(Err(e)),
+        };
+        self.edit(
+            a.nt.as_deref(),
+            request_name(Some(&ctx)),
+            None,
+            Edit::RemoteControl { action },
+        )
+        .await
+    }
+}
+
+fn remote_action(a: &RemoteArgs) -> Result<Remote, ToolError> {
+    let bad = |m: &str| Err(ToolError::new(code::INVALID, m));
+    match (a.control, a.action) {
+        (Control::Button, Action::Press) => Ok(Remote::Press(a.index)),
+        (Control::Button, Action::Release) => Ok(Remote::Release(a.index)),
+        (Control::Encoder, Action::Turn) => match a.amount {
+            Some(delta) => Ok(Remote::Turn {
+                encoder: a.index,
+                delta,
+            }),
+            None => bad("turning an encoder needs `amount` steps"),
+        },
+        (Control::Pot, Action::Set | Action::Turn) => {
+            match a.amount.and_then(|v| u16::try_from(v).ok()) {
+                Some(value) => Ok(Remote::Pot {
+                    pot: a.index,
+                    value,
+                }),
+                None => bad("setting a pot needs `amount` 0–4095"),
+            }
+        }
+        _ => bad("buttons press/release, encoders turn, pots set"),
     }
 }
 

@@ -100,6 +100,33 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
+    /// One library entry (`0x31`).
+    pub async fn algorithm(&self, index: u32) -> Result<LibraryEntry, ReadError> {
+        self.decode(
+            0x31,
+            &crate::codec::encode16(index as i32),
+            protocol::algorithm_info,
+        )
+        .await
+    }
+
+    /// One performance page item; `None` if unused.
+    pub async fn perf_item(&self, index: u8) -> Result<Option<PerfItem>, ReadError> {
+        let item = self.decode(0x57, &[index], protocol::perf_item).await?;
+        Ok(item.used.then_some(item))
+    }
+
+    /// One parameter's mappings, active or not.
+    pub async fn mapping(&self, slot: u8, parameter: u16) -> Result<protocol::Mapping, ReadError> {
+        let (n, m) = self
+            .decode(0x4B, &Self::slot_param(slot, parameter), protocol::mapping)
+            .await?;
+        if n != parameter {
+            return Err(ReadError::Malformed(0x4B));
+        }
+        Ok(m)
+    }
+
     pub async fn bus_names(&self) -> Result<Vec<String>, ReadError> {
         self.decode(0x59, &[1], protocol::bus_names).await
     }
@@ -152,8 +179,24 @@ impl<'a> Reader<'a> {
         slot: u8,
         params: u16,
     ) -> Result<BTreeMap<u16, protocol::Mapping>, ReadError> {
+        Ok(self
+            .mappings_until(slot, params, &|| false)
+            .await?
+            .unwrap_or_default())
+    }
+
+    /// Like `mappings`, but gives up (`None`) as soon as `stop` says so.
+    pub async fn mappings_until(
+        &self,
+        slot: u8,
+        params: u16,
+        stop: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Option<BTreeMap<u16, protocol::Mapping>>, ReadError> {
         let mut out = BTreeMap::new();
         for p in 0..params {
+            if stop() {
+                return Ok(None);
+            }
             let (n, m) = self
                 .decode(0x4B, &Self::slot_param(slot, p), protocol::mapping)
                 .await?;
@@ -161,7 +204,7 @@ impl<'a> Reader<'a> {
                 out.insert(n, m);
             }
         }
-        Ok(out)
+        Ok(Some(out))
     }
 
     /// The slot's algorithm shape, from the cache when its algorithm and

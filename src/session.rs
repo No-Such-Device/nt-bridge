@@ -127,6 +127,10 @@ pub enum SessionError {
     Timeout,
     #[error("NT not responding")]
     Unresponsive,
+    /// The NT answers its version but not this read: what it asked about
+    /// has probably gone (a slot, as the preset changed).
+    #[error("the NT did not answer this read (its preset may have just changed)")]
+    NoReply,
     #[error("NT port closed")]
     Closed,
     #[error("refused: {0}")]
@@ -607,6 +611,11 @@ impl Task {
             self.settle().await;
         }
         if read {
+            // Unresponsive means not answering at all; a read about a slot
+            // that has just gone is not answered either.
+            if self.answers_ping(id).await {
+                return Err(SessionError::NoReply);
+            }
             self.mark_unresponsive();
             Err(SessionError::Unresponsive)
         } else {
@@ -651,10 +660,8 @@ impl Task {
     }
 
     /// While unresponsive: ping, and rescan SysEx IDs after repeated failures.
-    async fn ping(&mut self) {
-        self.last_ping = Instant::now();
-        let id = self.id;
-        let ok = self.send(id, 0x22, &[], false).await.is_ok()
+    async fn answers_ping(&mut self, id: u8) -> bool {
+        self.send(id, 0x22, &[], false).await.is_ok()
             && self
                 .await_match(
                     id,
@@ -662,8 +669,13 @@ impl Task {
                     Wait::Fixed(self.cfg.reply_timeout),
                 )
                 .await
-                .is_some();
-        if ok {
+                .is_some()
+    }
+
+    async fn ping(&mut self) {
+        self.last_ping = Instant::now();
+        let id = self.id;
+        if self.answers_ping(id).await {
             self.recovered(id);
             return;
         }
@@ -808,7 +820,7 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, SessionError::Unresponsive);
-        assert_eq!(nt.cmds(), vec![0x60, 0x60]);
+        assert_eq!(nt.cmds(), vec![0x60, 0x60, 0x22]);
         assert_eq!(s.health(), Health::Unresponsive);
         let err = s
             .request(Request::new(0x41, &[]), Priority::Client)
@@ -817,9 +829,28 @@ pub(crate) mod tests {
         assert_eq!(err, SessionError::Unresponsive);
         assert_eq!(
             nt.cmds(),
-            vec![0x60, 0x60],
+            vec![0x60, 0x60, 0x22],
             "edits and reads are refused while unresponsive"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_the_nt_ignores_while_answering_pings_is_no_reply() {
+        // As for the header of a slot that has just gone.
+        let (s, nt) = fake(0, SessionConfig::default(), |id, cmd, _, _| {
+            if cmd == 0x22 {
+                vec![(Duration::ZERO, codec::build(id, 0x32, b"v1.21.0\0x\0"))]
+            } else {
+                vec![]
+            }
+        });
+        let err = s
+            .request(Request::new(0x40, &[5]), Priority::Background)
+            .await
+            .unwrap_err();
+        assert_eq!(err, SessionError::NoReply);
+        assert_eq!(nt.cmds(), vec![0x40, 0x40, 0x22]);
+        assert_eq!(s.health(), Health::Responsive);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1144,7 +1175,9 @@ pub(crate) mod tests {
         for r in [a, b, c] {
             assert_eq!(r.unwrap_err(), SessionError::Unresponsive);
         }
-        assert_eq!(nt.cmds(), vec![0x60, 0x60]);
+        // Two tries, a ping that also goes unanswered, and nothing queued
+        // is sent.
+        assert_eq!(nt.cmds(), vec![0x60, 0x60, 0x22]);
     }
 
     #[tokio::test(start_paused = true)]

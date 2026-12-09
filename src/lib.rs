@@ -4,6 +4,7 @@
 pub mod codec;
 pub mod config;
 pub mod discovery;
+pub mod edit;
 pub mod mcp;
 pub mod model;
 pub mod platform;

@@ -23,6 +23,9 @@ pub mod code {
     pub const NT_UNRESPONSIVE: &str = "nt_unresponsive";
     pub const NT_UNSUPPORTED: &str = "nt_unsupported";
     pub const NT_ERROR: &str = "nt_error";
+    pub const NOT_CONFIRMED: &str = "not_confirmed";
+    /// A request the Bridge cannot send as asked (bad range, wrong kind).
+    pub const INVALID: &str = "invalid_argument";
 }
 
 impl ToolError {
@@ -35,6 +38,8 @@ impl ToolError {
                 code::NT_UNRESPONSIVE
             }
             ReadError::Session(SessionError::Closed) => code::NT_ABSENT,
+            // Retrying usually works: the preset changed under the read.
+            ReadError::Session(SessionError::NoReply) => code::NT_ERROR,
             ReadError::Session(_) | ReadError::Malformed(_) => code::NT_ERROR,
         };
         ToolError::new(c, e.to_string())
@@ -69,7 +74,7 @@ pub struct Expect {
 
 /// A parameter by number, or by name plus occurrence (names repeat in
 /// multi-channel algorithms).
-#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, JsonSchema)]
 pub struct ParamRef {
     /// Parameter number within the slot.
     pub parameter: Option<u16>,

@@ -21,9 +21,14 @@ use tracing::warn;
 /// Window over which incoming CCs count toward a preset-load burst (matches
 /// nt_helper's `_CcNotificationDelegate`).
 pub(super) const CC_BURST_WINDOW: Duration = Duration::from_millis(200);
-/// More than this many distinct parameters (or unmatched CCs) changing within
+/// More than this many distinct mapped parameters changing within
 /// `CC_BURST_WINDOW` is treated as a preset load: full structure read.
 pub(super) const CC_BURST_THRESHOLD: usize = 8;
+
+/// How long after an edit the NT's CCs for what it changed are taken as its
+/// echo. Measured on fw 1.21.0beta: about 1 ms after a value write, about
+/// 80 ms after a preset load (2026-12-09).
+pub(super) const ECHO_WINDOW: Duration = Duration::from_millis(300);
 
 /// What a read tool needs fresh before answering.
 #[derive(Debug, Clone)]
@@ -146,11 +151,10 @@ impl Freshness {
     }
 }
 
-/// Key for counting distinct parameters / unmatched CCs in a 200 ms burst.
+/// Key for counting distinct mapped parameters in a 200 ms burst.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum CcKey {
     Param(usize, u16),
-    Unmatched(u8, u8),
 }
 
 /// Which `(slot, parameter)` pairs a MIDI CC on `(channel, cc)` maps to in
@@ -489,10 +493,20 @@ impl Tracker {
         Ok(())
     }
 
-    /// Handle an incoming CC from the NT: coalesce over `hint_delay`, re-read
-    /// only the slot(s) mapped to those CCs (falling back to a light values
-    /// check if any CC is unmatched), and treat >8 distinct parameters within
-    /// 200 ms as a preset load (full read).
+    /// Handle incoming CCs from the NT: coalesce over `hint_delay`, then
+    /// re-read only the slot(s) whose MIDI mappings they match, and treat
+    /// more than 8 distinct mapped parameters within 200 ms as a preset load
+    /// (full read), as nt_helper does.
+    ///
+    /// What the NT sends was measured on fw 1.21.0beta (2026-12-09, spec
+    /// §7): a CC for a MIDI-mapped parameter when it changes, by front panel
+    /// (one per encoder step) or by SysEx, and for each mapped parameter of
+    /// a preset as it loads. Nothing for unmapped parameters, and nothing on
+    /// loading a preset with no MIDI mappings. A CC that matches no mapping
+    /// is ignored: it is an algorithm's own MIDI output (MIDI CC Generator,
+    /// sequencer heads), which looks the same, or a mapping made since the
+    /// last read. CCs for what the Bridge's own edits just changed are their
+    /// echo and are ignored too.
     pub(super) async fn handle_ccs(
         &mut self,
         first: (u8, u8),
@@ -523,20 +537,19 @@ impl Tracker {
             return;
         };
         let now = Instant::now();
+        self.echoes
+            .retain(|(at, _)| now.saturating_duration_since(*at) <= ECHO_WINDOW);
+        let echoed = |slot: usize| self.echoes.iter().any(|(_, s)| s.is_none_or(|s| s == slot));
         self.cc_burst
             .retain(|(at, _)| now.saturating_duration_since(*at) <= CC_BURST_WINDOW);
         let mut slots = BTreeSet::new();
-        let mut unmatched = false;
         for (ch, cc) in ccs {
-            let targets = cc_targets(model, ch, cc);
-            if targets.is_empty() {
-                unmatched = true;
-                self.cc_burst.push((now, CcKey::Unmatched(ch, cc)));
-            } else {
-                for (slot, param) in targets {
-                    slots.insert(slot);
-                    self.cc_burst.push((now, CcKey::Param(slot, param)));
+            for (slot, param) in cc_targets(model, ch, cc) {
+                if echoed(slot) {
+                    continue;
                 }
+                slots.insert(slot);
+                self.cc_burst.push((now, CcKey::Param(slot, param)));
             }
         }
         let distinct = self
@@ -548,10 +561,6 @@ impl Tracker {
         if distinct > CC_BURST_THRESHOLD {
             self.cc_burst.clear();
             self.sweep_logged(true).await;
-            return;
-        }
-        if unmatched {
-            self.sweep_logged(false).await;
             return;
         }
         for slot in slots {

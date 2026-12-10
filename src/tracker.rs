@@ -221,6 +221,7 @@ pub fn spawn(session: Session, info: NtInfo, cfg: TrackerConfig) -> ModelHandle 
         readback_source: Source::Tunnel,
         fresh: Freshness::default(),
         cc_burst: Vec::new(),
+        echoes: Vec::new(),
     };
     tokio::spawn(tracker.run(commands_rx));
     ModelHandle {
@@ -255,6 +256,10 @@ struct Tracker {
     fresh: Freshness,
     /// Recent incoming CCs within `CC_BURST_WINDOW`, for preset-load detection.
     cc_burst: Vec<(Instant, CcKey)>,
+    /// Edits the NT answers with CCs of its own (`fresh::ECHO_WINDOW`): when
+    /// each ended, and the slot, or `None` for any slot. Their read-back has
+    /// already read what those CCs would.
+    echoes: Vec<(Instant, Option<usize>)>,
     /// When the Bridge last saw a preset save land on the SD card.
     last_save: Option<Instant>,
     /// The NT's clock is to be set, once it answers (at the start, and
@@ -459,7 +464,22 @@ impl Tracker {
                     debug!(request = %req.request, "edit dropped: its client went away");
                     return;
                 }
+                // The NT sends a CC for each mapped parameter an edit changes
+                // (about 1 ms after a value write, about 80 ms after a load).
+                let echo = match &req.edit {
+                    Edit::SetParameter { slot, .. } => Some(Some(*slot)),
+                    Edit::AddAlgorithm { .. }
+                    | Edit::RemoveAlgorithm { .. }
+                    | Edit::MoveAlgorithm { .. }
+                    | Edit::RespecifyAlgorithm { .. }
+                    | Edit::LoadPreset { .. }
+                    | Edit::NewPreset => Some(None),
+                    _ => None,
+                };
                 let r = self.apply(*req).await;
+                if let Some(slot) = echo {
+                    self.echoes.push((Instant::now(), slot));
+                }
                 let _ = reply.send(r);
             }
         }

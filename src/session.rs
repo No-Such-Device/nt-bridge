@@ -557,6 +557,13 @@ impl Task {
             debug!(cmd = p.cmd, len = bytes.len(), "stray NT reply dropped");
             return;
         }
+        // Every short message from the NT, but clock and active sensing
+        // (RUST_LOG=nt_bridge::session=trace).
+        if let MidiMessage::Short(b) = &m
+            && !matches!(b.first(), Some(0xF8 | 0xFE))
+        {
+            trace!(bytes = format_args!("{b:02X?}"), "received");
+        }
         let _ = self.other.send(m);
     }
 

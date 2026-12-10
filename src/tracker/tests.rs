@@ -774,7 +774,9 @@ async fn outside_value_change_is_found_on_demand() {
 
 #[tokio::test(start_paused = true)]
 async fn a_cc_from_the_nt_triggers_an_immediate_read() {
-    let sim = sim_with(vec![clock_slot()]);
+    let mut slot = clock_slot();
+    slot.extra.maps.insert(0, midi_map_bytes(15, 0x76, 0)); // ch 16, CC 118
+    let sim = sim_with(vec![slot]);
     let (h, nt) = start(sim.clone(), TrackerConfig::default());
     h.ready().await.unwrap();
     sim.lock().unwrap().slots[0].values[0] = 900;
@@ -3214,7 +3216,7 @@ async fn read_tools_share_a_freshness_window_and_see_front_panel_changes() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_cc_re_reads_only_its_mapped_slot_and_unmatched_falls_back() {
+async fn a_cc_re_reads_only_its_mapped_slot_and_unmatched_ones_are_ignored() {
     let mut s0 = clock_slot();
     s0.extra.maps.insert(0, midi_map_bytes(0, 1, 0)); // ch 0, CC 1 (7-bit)
     let mut s1 = attn_slot();
@@ -3259,20 +3261,66 @@ async fn a_cc_re_reads_only_its_mapped_slot_and_unmatched_falls_back() {
         .collect();
     assert_eq!(queried_slots, vec![1, 1]);
 
-    // Unmatched CC falls back to a light multi-slot values check (no 0x4B).
-    let rev = h.current().unwrap().revision;
-    sim.lock().unwrap().slots[0].values[0] = 1234;
+    // A CC that matches no mapping (an algorithm's own MIDI output, such as
+    // MIDI CC Generator) sends nothing to the NT, however many come.
     let before = nt.log.lock().unwrap().len();
-    nt.inject.send(vec![0xB5, 99, 10]).unwrap();
-    wait_for_change(&h, rev, Duration::from_millis(500)).await;
-    assert_eq!(h.current().unwrap().preset.slots[0].values[0].raw, 1234);
-    assert!(!nt.cmds()[before..].contains(&0x4B));
+    for v in 0..40u8 {
+        nt.inject.send(vec![0xB5, 99, v]).unwrap();
+        sleep(Duration::from_millis(10)).await;
+    }
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(nt.log.lock().unwrap().len(), before, "nothing sent");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_cc_echo_of_the_bridges_own_edit_is_not_read_again() {
+    let mut s0 = clock_slot();
+    s0.extra.maps.insert(0, midi_map_bytes(0, 1, 0)); // ch 0, CC 1
+    let sim = sim_with(vec![s0]);
+    let (h, nt) = start(sim.clone(), TrackerConfig::default());
+    h.ready().await.unwrap();
+    edit(&h, None, set(0, 0, ValueSpec::Raw(1300)))
+        .await
+        .unwrap();
+    // The NT answers a value write with the mapped parameter's CC.
+    let before = nt.log.lock().unwrap().len();
+    nt.inject.send(vec![0xB0, 1, 61]).unwrap();
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(nt.log.lock().unwrap().len(), before, "the echo is not read");
+    // A later CC on it is a change from elsewhere: read.
+    sleep(Duration::from_millis(400)).await;
+    sim.lock().unwrap().slots[0].values[0] = 1400;
+    nt.inject.send(vec![0xB0, 1, 66]).unwrap();
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(h.current().unwrap().preset.slots[0].values[0].raw, 1400);
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_burst_of_more_than_eight_ccs_triggers_a_full_read() {
-    let mut s0 = clock_slot();
-    s0.extra.maps.insert(0, midi_map_bytes(0, 1, 0));
+    // A slot of ten parameters, each mapped to CC 10 + its number.
+    const NAMES: [&str; 10] = ["P0", "P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9"];
+    let mut s0 = SimSlot {
+        guid: "ten ",
+        name: "Ten",
+        params: NAMES
+            .iter()
+            .map(|&name| SimParam {
+                name,
+                max: 127,
+                unit: 0,
+                enums: vec![],
+            })
+            .collect(),
+        values: vec![0; 10],
+        mapped: vec![],
+        strings: vec![],
+        extra: SlotExtra::default(),
+    };
+    for p in 0..10u8 {
+        s0.extra
+            .maps
+            .insert(p as usize, midi_map_bytes(0, 10 + p, 0));
+    }
     let sim = sim_with(vec![s0]);
     let (h, nt) = start(sim.clone(), TrackerConfig::default());
     h.ready().await.unwrap();
@@ -3280,7 +3328,7 @@ async fn a_burst_of_more_than_eight_ccs_triggers_a_full_read() {
     // Repeated messages on the same CC never trigger a full read.
     let before = nt.log.lock().unwrap().len();
     for v in 1..=12u8 {
-        nt.inject.send(vec![0xB0, 1, v]).unwrap();
+        nt.inject.send(vec![0xB0, 10, v]).unwrap();
     }
     sleep(Duration::from_millis(100)).await;
     assert!(
@@ -3288,12 +3336,9 @@ async fn a_burst_of_more_than_eight_ccs_triggers_a_full_read() {
         "single-CC knob turn is not a preset load"
     );
 
-    // More than 8 distinct CCs within 200 ms trigger a full structure read.
-    {
-        let mut s = sim.lock().unwrap();
-        s.buses[0] = "NewBus".into();
-        s.slots[0].extra.maps.insert(1, midi_map_bytes(0, 2, 0));
-    }
+    // More than 8 distinct mapped parameters within 200 ms: a full read.
+    sleep(Duration::from_millis(300)).await;
+    sim.lock().unwrap().buses[0] = "NewBus".into();
     let before = nt.log.lock().unwrap().len();
     for cc in 10..15u8 {
         nt.inject.send(vec![0xB0, cc, 1]).unwrap();
@@ -3305,11 +3350,9 @@ async fn a_burst_of_more_than_eight_ccs_triggers_a_full_read() {
     sleep(Duration::from_millis(150)).await;
     assert!(
         nt.cmds()[before..].contains(&0x4B),
-        "burst > 8 distinct CCs triggers a full read including mappings"
+        "burst > 8 distinct mapped CCs triggers a full read including mappings"
     );
-    let m = h.current().unwrap();
-    assert_eq!(m.preset.bus_names[0], "NewBus");
-    assert!(m.preset.slots[0].mappings.contains_key(&1));
+    assert_eq!(h.current().unwrap().preset.bus_names[0], "NewBus");
 }
 
 #[tokio::test(start_paused = true)]

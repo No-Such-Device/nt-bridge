@@ -639,17 +639,21 @@ impl Tracker {
                 // The parameter list changed under us.
                 self.reread(source).await?
             } else {
+                let (old_values, old_strings) = {
+                    let s = &self.model_ref()?.preset.slots[slot];
+                    (s.values.clone(), s.value_strings.clone())
+                };
                 let strings = reader
-                    .value_strings(slot8, &shape)
+                    .value_strings_changed(
+                        slot8,
+                        &shape,
+                        &values,
+                        Some((&old_values, &old_strings)),
+                    )
                     .await
                     .map_err(read_err)?;
                 let named = reader
-                    .shape_after_strings(
-                        slot8,
-                        &shape,
-                        &self.model_ref()?.preset.slots[slot].value_strings,
-                        &strings,
-                    )
+                    .shape_after_strings(slot8, &shape, &old_strings, &strings)
                     .await
                     .map_err(read_err)?;
                 let model = self.model_ref()?;

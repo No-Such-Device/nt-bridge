@@ -205,11 +205,25 @@ impl<'a> Reader<'a> {
         Ok(self.decode(0x44, &[slot], protocol::all_values).await?.1)
     }
 
-    /// Display text of the slot's string-valued parameters.
+    /// Display text of every string-valued parameter in the slot.
     pub async fn value_strings(
         &self,
         slot: u8,
         shape: &AlgorithmShape,
+    ) -> Result<BTreeMap<u16, String>, ReadError> {
+        self.value_strings_changed(slot, shape, &[], None).await
+    }
+
+    /// Display text of the slot's string-valued parameters. When `prev` is
+    /// given (`(old_values, old_strings)`), `0x50` is sent only when the raw
+    /// value changed, the cached string is empty or missing, or the parameter
+    /// is `TEXT_INPUT` (whose text does not live in its raw value).
+    pub async fn value_strings_changed(
+        &self,
+        slot: u8,
+        shape: &AlgorithmShape,
+        values: &[Value],
+        prev: Option<(&[Value], &BTreeMap<u16, String>)>,
     ) -> Result<BTreeMap<u16, String>, ReadError> {
         let mut out = BTreeMap::new();
         for p in shape
@@ -217,12 +231,23 @@ impl<'a> Reader<'a> {
             .iter()
             .filter(|p| unit::is_string_valued(p.info.unit))
         {
-            if let Some(r) = self
-                .maybe(0x50, &Self::slot_param(slot, p.info.number))
-                .await?
-                && let Some((n, s)) = protocol::value_string(&r)
+            let n = p.info.number;
+            if let Some((old_values, old_strings)) = prev {
+                let raw_same = old_values.get(n as usize).map(|v| v.raw)
+                    == values.get(n as usize).map(|v| v.raw);
+                if p.info.unit != unit::TEXT_INPUT
+                    && raw_same
+                    && let Some(cached) = old_strings.get(&n)
+                    && !cached.is_empty()
+                {
+                    out.insert(n, cached.clone());
+                    continue;
+                }
+            }
+            if let Some(r) = self.maybe(0x50, &Self::slot_param(slot, n)).await?
+                && let Some((got, s)) = protocol::value_string(&r)
             {
-                out.insert(n, s);
+                out.insert(got, s);
             }
         }
         Ok(out)

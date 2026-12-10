@@ -147,7 +147,14 @@ impl Tracker {
                         reshaped = true;
                         continue;
                     }
-                    let strings = reader.value_strings(slot, &sl.shape).await?;
+                    let strings = reader
+                        .value_strings_changed(
+                            slot,
+                            &sl.shape,
+                            &values,
+                            Some((&sl.values, &sl.value_strings)),
+                        )
+                        .await?;
                     sl.shape = reader
                         .shape_after_strings(slot, &sl.shape, &sl.value_strings, &strings)
                         .await?;

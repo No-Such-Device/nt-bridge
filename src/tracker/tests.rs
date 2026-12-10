@@ -957,6 +957,7 @@ async fn lua_program_change_with_the_same_parameter_count_rereads_the_shape() {
     );
     {
         let mut s = sim.lock().unwrap();
+        s.slots[0].values[0] = 1;
         s.slots[0].strings = vec![(0, "c.lua")];
         s.slots[0].params[1].name = "Cutoff";
     }
@@ -2995,4 +2996,73 @@ async fn the_nts_clock_is_set_once_it_answers_and_again_after_it_returns() {
     // A sweep that is not a full read leaves it alone.
     h.refresh().await.unwrap();
     assert_eq!(clock_sets(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn value_strings_skip_unchanged_non_text_parameters() {
+    let mut slot = attn_slot();
+    slot.params.push(SimParam {
+        name: "Scale",
+        max: 10,
+        unit: 16, // HAS_STRINGS
+        enums: vec![],
+    });
+    slot.params.push(SimParam {
+        name: "Empty",
+        max: 10,
+        unit: 16, // HAS_STRINGS, starts empty
+        enums: vec![],
+    });
+    slot.params.push(SimParam {
+        name: "Label",
+        max: 0,
+        unit: 18, // TEXT_INPUT
+        enums: vec![],
+    });
+    slot.values.extend([0, 0, 0]);
+    slot.strings = vec![(1, "Major"), (2, ""), (3, "Ch1")];
+    let sim = sim_with(vec![slot]);
+    let (h, nt) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+
+    // A non-string parameter edit reads back only the empty string and the
+    // TEXT_INPUT parameter, not the unchanged non-empty HAS_STRINGS one.
+    let before = nt.log.lock().unwrap().len();
+    edit(&h, None, set(0, 0, ValueSpec::Raw(60))).await.unwrap();
+    let asked = |since: usize| -> Vec<u16> {
+        nt.log.lock().unwrap()[since..]
+            .iter()
+            .filter(|(_, m)| m[6] == 0x50)
+            .map(|(_, m)| crate::codec::decode_u21(&m[8..11]).unwrap() as u16)
+            .collect()
+    };
+    assert_eq!(asked(before), vec![2, 3]);
+
+    // Once the empty string fills in, only TEXT_INPUT is polled while raw
+    // values stay put; changing param 1's raw value queries param 1 again.
+    sim.lock().unwrap().slots[0].strings = vec![(1, "Major"), (2, "Loaded"), (3, "Ch1")];
+    edit(&h, None, set(0, 0, ValueSpec::Raw(61))).await.unwrap();
+    assert_eq!(
+        h.current().unwrap().preset.slots[0]
+            .value_strings
+            .get(&2)
+            .map(String::as_str),
+        Some("Loaded")
+    );
+
+    let before = nt.log.lock().unwrap().len();
+    edit(&h, None, set(0, 0, ValueSpec::Raw(62))).await.unwrap();
+    assert_eq!(asked(before), vec![3]);
+
+    let before = nt.log.lock().unwrap().len();
+    sim.lock().unwrap().slots[0].strings = vec![(1, "Minor"), (2, "Loaded"), (3, "Ch1")];
+    edit(&h, None, set(0, 1, ValueSpec::Raw(1))).await.unwrap();
+    assert_eq!(asked(before), vec![1, 3]);
+    assert_eq!(
+        h.current().unwrap().preset.slots[0]
+            .value_strings
+            .get(&1)
+            .map(String::as_str),
+        Some("Minor")
+    );
 }

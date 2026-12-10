@@ -732,7 +732,10 @@ impl Tracker {
             return self.read_slot(reader, s, header).await.map(Some);
         };
         let values = reader.values(s).await?;
-        let value_strings = reader.value_strings(s, &prev.shape).await?;
+        let prev_strings = (!structure).then_some((prev.values.as_slice(), &prev.value_strings));
+        let value_strings = reader
+            .value_strings_changed(s, &prev.shape, &values, prev_strings)
+            .await?;
         let program_changed = || {
             prev.shape
                 .parameters

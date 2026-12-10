@@ -52,7 +52,53 @@ fn slot(name: &str, params: &[(&str, u8, i32)], links: &[(u16, &[u16])], hidden:
             .collect(),
         value_strings: BTreeMap::new(),
         mappings: BTreeMap::new(),
+        buses: Default::default(),
     }
+    .reported()
+}
+
+trait Reported {
+    /// With the bus use the NT reports for plain parameters: active inputs
+    /// read, active outputs write, replacing where their mode says so.
+    fn reported(self) -> Self;
+}
+
+impl Reported for Slot {
+    fn reported(mut self) -> Slot {
+        let mut b = crate::protocol::BusUse::default();
+        let on_page = |n: u16| {
+            self.shape.pages.is_empty()
+                || self.shape.pages.iter().any(|p| p.parameters.contains(&n))
+        };
+        for p in &self.shape.parameters {
+            let n = p.info.number;
+            let v = &self.values[n as usize];
+            if v.disabled || !on_page(n) || !(1..=64).contains(&v.raw) {
+                continue;
+            }
+            let bit = 1u64 << (v.raw - 1);
+            if p.info.io_flags & OUT != 0 {
+                b.writes |= bit;
+                let replace = self
+                    .shape
+                    .output_mode_links
+                    .iter()
+                    .any(|(m, outs)| outs.contains(&n) && self.values[*m as usize].raw == 1);
+                if replace {
+                    b.replaces |= bit;
+                }
+            } else if p.info.io_flags & IN != 0 {
+                b.reads |= bit;
+            }
+        }
+        self.buses = b;
+        self
+    }
+}
+
+/// Bit set of buses.
+fn mask(buses: &[u16]) -> u64 {
+    buses.iter().fold(0, |m, b| m | 1 << (b - 1))
 }
 
 fn model(slots: Vec<Slot>) -> NtModel {
@@ -114,12 +160,14 @@ fn slots_read_and_write_buses_with_add_or_replace() {
         r.slots[0].writes,
         vec![Use {
             bus: 21,
-            parameter: 0,
-            name: "Output".into(),
-            mode: Some(Mode::Replace)
+            parameter: Some(0),
+            name: Some("Output".into()),
+            mode: Some(Mode::Replace),
+            mapping: false,
         }]
     );
     assert_eq!(r.slots[1].reads[0].bus, 21);
+    assert_eq!(r.slots[1].reads[0].parameter, Some(0));
     assert_eq!(r.slots[1].writes[0].mode, Some(Mode::Add));
     let aux1 = &r.buses[1];
     assert_eq!(
@@ -134,40 +182,130 @@ fn slots_read_and_write_buses_with_add_or_replace() {
 }
 
 #[test]
-fn bus_zero_hidden_parameters_and_plain_parameters_are_not_routing() {
-    let s = slot(
-        "X",
-        &[
-            ("Input", IN, 0),
-            ("Hidden in", IN, 5),
-            ("Gain", 0, 7),
-            ("Output", OUT, 14),
-        ],
-        &[],
-        &[1],
-    );
-    let r = derive(&model(vec![s]));
-    assert!(r.slots[0].reads.is_empty());
-    assert_eq!(r.slots[0].writes.len(), 1);
-    assert_eq!(
-        r.slots[0].writes[0].mode,
-        Some(Mode::Add),
-        "an output no mode governs adds"
-    );
-}
-
-#[test]
-fn quirk_parameters_are_inputs() {
-    let s = slot(
+fn routing_is_what_the_nt_reports_whatever_the_parameters_say() {
+    // A parameter flagged as an output that the NT reads (a firmware flag
+    // bug), and one with no flags at all that it reads too.
+    let mut s = slot(
         "logi",
         &[("Input X", OUT, 3), ("Input Y", 0, 4), ("Output", OUT, 21)],
         &[],
         &[],
     );
+    s.buses = crate::protocol::BusUse {
+        reads: mask(&[3, 4]),
+        writes: mask(&[21]),
+        ..Default::default()
+    };
     let r = derive(&model(vec![s]));
-    let reads: Vec<u16> = r.slots[0].reads.iter().map(|u| u.bus).collect();
-    assert_eq!(reads, vec![3, 4]);
+    let reads: Vec<_> = r.slots[0]
+        .reads
+        .iter()
+        .map(|u| (u.bus, u.parameter))
+        .collect();
+    assert_eq!(reads, vec![(3, Some(0)), (4, None)]);
     assert_eq!(r.slots[0].writes.len(), 1);
+    // Nothing reported, nothing routed, whatever the parameters hold.
+    let mut quiet = slot("note", &[("Output", OUT, 21)], &[], &[]);
+    quiet.buses = Default::default();
+    assert!(derive(&model(vec![quiet])).slots[0].writes.is_empty());
+}
+
+#[test]
+fn further_channels_are_credited_to_the_parameter_they_run_on_from() {
+    // DJ Filter at Width 2: Input 1 and Output 1 each cover two buses.
+    let mut s = slot(
+        "djfi",
+        &[("Input", IN, 1), ("Width", 0, 2), ("Output", OUT, 13)],
+        &[],
+        &[],
+    );
+    s.buses.reads = mask(&[1, 2]);
+    s.buses.writes = mask(&[13, 14]);
+    let r = derive(&model(vec![s]));
+    let reads: Vec<_> = r.slots[0]
+        .reads
+        .iter()
+        .map(|u| (u.bus, u.parameter))
+        .collect();
+    assert_eq!(reads, vec![(1, Some(0)), (2, Some(0))]);
+    let writes: Vec<_> = r.slots[0]
+        .writes
+        .iter()
+        .map(|u| (u.bus, u.parameter))
+        .collect();
+    assert_eq!(writes, vec![(13, Some(2)), (14, Some(2))]);
+}
+
+#[test]
+fn a_write_in_place_is_credited_to_its_input() {
+    // Attenuverter with its output at None: it replaces its input's bus.
+    let mut s = slot("attn", &[("Input", IN, 5), ("Output", OUT, 0)], &[], &[]);
+    s.buses.writes = mask(&[5]);
+    s.buses.replaces = mask(&[5]);
+    let r = derive(&model(vec![s]));
+    let w = &r.slots[0].writes[0];
+    assert_eq!(
+        (w.bus, w.parameter, w.mode),
+        (5, Some(0), Some(Mode::Replace))
+    );
+}
+
+#[test]
+fn a_cv_mapping_read_is_credited_to_the_mapped_parameter() {
+    let mut s = slot("vca", &[("Gain", 0, 50), ("Output", OUT, 13)], &[], &[]);
+    let mut raw = vec![0u8; 25];
+    raw[0] = 22;
+    s.mappings.insert(
+        0,
+        crate::protocol::Mapping {
+            version: 5,
+            raw,
+            cv: Some(crate::protocol::CvMapping {
+                source: 0,
+                input: 22,
+                unipolar: false,
+                gate: false,
+                volts: 5,
+                delta: 0,
+            }),
+            midi: None,
+            i2c: None,
+        },
+    );
+    s.buses.mapped = mask(&[22]);
+    let r = derive(&model(vec![s]));
+    let u = &r.slots[0].reads[0];
+    assert_eq!(
+        (u.bus, u.parameter, u.name.as_deref(), u.mapping),
+        (22, Some(0), Some("Gain"), true)
+    );
+    assert_eq!(
+        r.warnings,
+        vec![Warning::ReadBeforeWrite {
+            slot: 0,
+            bus: 22,
+            parameter: Some(0)
+        }],
+        "nothing writes Aux 2"
+    );
+}
+
+#[test]
+fn disabled_and_hidden_parameters_are_not_credited() {
+    let mut s = slot(
+        "clck",
+        &[
+            ("Clock input", IN, 1),
+            ("Hidden", IN, 1),
+            ("Output", OUT, 21),
+        ],
+        &[],
+        &[1],
+    );
+    s.values[0].disabled = true;
+    s.buses.reads = mask(&[1]);
+    let r = derive(&model(vec![s]));
+    assert_eq!(r.slots[0].reads[0].parameter, None);
 }
 
 #[test]
@@ -183,7 +321,7 @@ fn reading_an_unwritten_non_input_bus_warns() {
         vec![Warning::ReadBeforeWrite {
             slot: 0,
             bus: 22,
-            parameter: 0
+            parameter: Some(0)
         }],
         "inputs are always there"
     );
@@ -248,242 +386,6 @@ fn bus_names_and_kinds() {
     let mut m = model(vec![osc("A", 21, 1)]);
     m.preset.bus_names[20] = "Kick".into();
     assert_eq!(derive(&m).buses[0].name, "Kick");
-}
-
-#[test]
-fn quirks_ignore_the_channel_prefix() {
-    let s = slot("musw", &[("2:Reset source", 0, 5)], &[], &[]);
-    assert_eq!(derive(&model(vec![s])).slots[0].reads[0].bus, 5);
-}
-
-#[test]
-fn a_stereo_send_writes_two_buses() {
-    let mut s = slot(
-        "mix2",
-        &[
-            ("Left output", OUT, 19),
-            ("1:Destination", OUT, 27),
-            ("1:Width", 0, 1),
-        ],
-        &[],
-        &[],
-    );
-    let mut shape = (*s.shape).clone();
-    shape.pages = vec![
-        Page {
-            name: "Common".into(),
-            parameters: vec![0],
-        },
-        Page {
-            name: "Send 1".into(),
-            parameters: vec![1, 2],
-        },
-    ];
-    shape.parameters[2].enums = vec!["Mono".into(), "Stereo".into()];
-    s.shape = Arc::new(shape);
-    let r = derive(&model(vec![s.clone()]));
-    let w: Vec<u16> = r.slots[0].writes.iter().map(|u| u.bus).collect();
-    assert_eq!(
-        w,
-        vec![19, 27, 28],
-        "the main output is not on the send's page"
-    );
-    s.values[2].raw = 0;
-    let r = derive(&model(vec![s]));
-    assert_eq!(r.slots[0].writes.len(), 2, "mono");
-}
-
-#[test]
-fn an_in_place_algorithm_with_no_output_replaces_its_input() {
-    let s = slot(
-        "attn",
-        &[
-            ("1:Input", IN, 29),
-            ("1:Output", OUT, 0),
-            ("1:Output mode", MODE, 0),
-            ("2:Input", IN, 3),
-            ("2:Output", OUT, 30),
-            ("2:Output mode", MODE, 0),
-        ],
-        &[(2, &[1]), (5, &[4])],
-        &[],
-    );
-    let r = derive(&model(vec![osc("A", 29, 1), s]));
-    let w: Vec<_> = r.slots[1].writes.iter().map(|u| (u.bus, u.mode)).collect();
-    assert_eq!(w, vec![(29, Some(Mode::Replace)), (30, Some(Mode::Add))]);
-    assert!(r.warnings.is_empty(), "it read the bus before replacing it");
-}
-
-#[test]
-fn quantizers_replace_without_a_mode_parameter() {
-    let s = slot("quan", &[("Input", IN, 21), ("Output", OUT, 22)], &[], &[]);
-    let r = derive(&model(vec![s]));
-    assert_eq!(r.slots[0].writes[0].mode, Some(Mode::Replace));
-}
-
-fn with_pages(mut s: Slot, pages: &[(&str, &[u16])]) -> Slot {
-    let mut shape = (*s.shape).clone();
-    shape.pages = pages
-        .iter()
-        .map(|(n, p)| Page {
-            name: (*n).into(),
-            parameters: p.to_vec(),
-        })
-        .collect();
-    s.shape = Arc::new(shape);
-    s
-}
-
-fn stereo_enum(mut s: Slot, n: usize, names: &[&str]) -> Slot {
-    let mut shape = (*s.shape).clone();
-    shape.parameters[n].enums = names.iter().map(|e| (*e).into()).collect();
-    s.shape = Arc::new(shape);
-    s
-}
-
-#[test]
-fn disabled_bus_parameters_are_not_routing() {
-    let mut s = slot(
-        "clck",
-        &[("Clock input", IN, 1), ("Output", OUT, 21)],
-        &[],
-        &[],
-    );
-    s.values[0].disabled = true;
-    let r = derive(&model(vec![s]));
-    assert!(r.slots[0].reads.is_empty(), "the internal source is in use");
-    assert_eq!(r.slots[0].writes.len(), 1);
-}
-
-#[test]
-fn values_beyond_the_last_bus_are_not_buses() {
-    let s = slot(
-        "musw",
-        &[("In control source", 0, 65), ("Reset source", 0, 70000)],
-        &[],
-        &[],
-    );
-    let r = derive(&model(vec![s]));
-    assert!(r.slots[0].reads.is_empty(), "macros, and nonsense");
-    assert!(r.warnings.is_empty());
-}
-
-fn mixer(dest: i32, width: i32, width2: i32, padded: bool) -> Slot {
-    let s = slot(
-        "mix2",
-        &[
-            ("Left output", OUT, 19),
-            ("1:Destination", OUT, dest),
-            ("1:Width", 0, width),
-            ("2:Destination", OUT, 40),
-            ("2:Width", 0, width2),
-            ("1:Input left", IN, 5),
-        ],
-        &[],
-        &[],
-    );
-    // The NT may pad enum strings with spaces.
-    let names: &[&str] = if padded {
-        &["Mono  ", "Stereo  "]
-    } else {
-        &["Mono", "Stereo"]
-    };
-    let s = stereo_enum(stereo_enum(s, 2, names), 4, names);
-    with_pages(
-        s,
-        &[
-            ("Common", &[0]),
-            ("Send 1", &[1, 2, 3, 4]),
-            ("Channel 1", &[5]),
-        ],
-    )
-}
-
-#[test]
-fn a_stereo_send_covers_two_buses_and_only_its_own() {
-    let w = |s: Slot| -> Vec<u16> {
-        derive(&model(vec![s])).slots[0]
-            .writes
-            .iter()
-            .map(|u| u.bus)
-            .collect()
-    };
-    assert_eq!(
-        w(mixer(27, 1, 0, false)),
-        vec![19, 27, 28, 40],
-        "send 2 is mono"
-    );
-    assert_eq!(
-        w(mixer(27, 1, 0, true)),
-        vec![19, 27, 28, 40],
-        "padded enum text"
-    );
-    assert_eq!(w(mixer(64, 1, 0, false)), vec![19, 64, 40], "no bus 65");
-    let r = derive(&model(vec![mixer(27, 1, 1, false)]));
-    assert_eq!(r.slots[0].reads.len(), 1, "an input is never widened");
-}
-
-#[test]
-fn in_place_takes_an_active_input_on_its_own_page() {
-    // A common CV input with no prefix, and the channel's own input.
-    let s = slot(
-        "vcam",
-        &[
-            ("Input", IN, 5),
-            ("Hidden input", IN, 9),
-            ("Input", IN, 0),
-            ("Input", IN, 3),
-            ("Output", OUT, 0),
-        ],
-        &[],
-        &[],
-    );
-    let s = with_pages(s, &[("Common", &[0]), ("Channel 1", &[2, 3, 4])]);
-    let r = derive(&model(vec![s]));
-    let w: Vec<_> = r.slots[0].writes.iter().map(|u| (u.bus, u.mode)).collect();
-    assert_eq!(
-        w,
-        vec![(3, Some(Mode::Replace))],
-        "not the common input, the hidden one or the one set to None"
-    );
-}
-
-#[test]
-fn insert_effects_replace_their_inputs_but_not_a_sidechain() {
-    let s = slot(
-        "comp",
-        &[("Input", IN, 21), ("Sidechain input", IN, 22)],
-        &[],
-        &[],
-    );
-    let m = model(vec![osc("A", 21, 1), osc("B", 22, 1), s, osc("C", 21, 1)]);
-    let r = derive(&m);
-    let w: Vec<_> = r.slots[2].writes.iter().map(|u| (u.bus, u.mode)).collect();
-    assert_eq!(w, vec![(21, Some(Mode::Replace))]);
-    assert_eq!(
-        r.warnings,
-        vec![Warning::LostWrite {
-            bus: 21,
-            slot: 2,
-            by: 3
-        }],
-        "C replaces the compressed signal before anything reads it"
-    );
-}
-
-#[test]
-fn note_has_no_routing_and_cali_replaces() {
-    let n = slot("note", &[("Output", OUT, 21)], &[], &[]);
-    let c = slot("cali", &[("Input", IN, 1), ("Output", OUT, 13)], &[], &[]);
-    let r = derive(&model(vec![n, c]));
-    assert!(r.slots[0].writes.is_empty());
-    assert_eq!(r.slots[1].writes[0].mode, Some(Mode::Replace));
-}
-
-#[test]
-fn a_slot_with_no_pages_counts_every_parameter() {
-    let s = with_pages(slot("x", &[("Input", IN, 3)], &[], &[]), &[]);
-    assert_eq!(derive(&model(vec![s])).slots[0].reads.len(), 1);
 }
 
 #[test]

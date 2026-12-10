@@ -96,6 +96,7 @@ pub(crate) fn model() -> NtModel {
         ],
         value_strings: BTreeMap::from([(4, "beat.lua".to_string())]),
         mappings,
+        buses: Default::default(),
     };
     let mut bus_names: Vec<String> = (1..=12).map(|i| format!("Input {i}")).collect();
     bus_names.extend((1..=8).map(|i| format!("Output {i}")));

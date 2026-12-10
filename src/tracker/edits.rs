@@ -172,7 +172,19 @@ impl Tracker {
     }
 
     /// Put `new` in the model and record the difference as the client's.
-    pub(super) fn commit(&mut self, new: Preset, source: &Source) -> Vec<Change> {
+    pub(super) async fn commit(&mut self, mut new: Preset, source: &Source) -> Vec<Change> {
+        let Some(old) = self.model.as_ref().map(|m| m.preset.clone()) else {
+            return vec![];
+        };
+        let prio = match source {
+            Source::Client { .. } => Priority::Client,
+            _ => Priority::Background,
+        };
+        if let Err(e) = self.with_buses(Some(&old), &mut new, prio).await {
+            // The routing of the slots it could not read shows as none
+            // until the next read of them.
+            tracing::warn!(error = %e, "reading bus use failed");
+        }
         let Some(m) = self.model.as_mut() else {
             return vec![];
         };
@@ -678,7 +690,7 @@ impl Tracker {
                 new.slots[slot].values = values;
                 new.slots[slot].value_strings = strings;
                 new.slots[slot].shape = named;
-                let c = self.commit(new, source);
+                let c = self.commit(new, source).await;
                 self.fresh.mark_slot(slot, Instant::now());
                 c
             }
@@ -818,7 +830,7 @@ impl Tracker {
         } else {
             new.slots[slot].mappings.remove(&n);
         }
-        self.commit(new, source);
+        self.commit(new, source).await;
         self.fresh.mark_param_mapping(slot, n, Instant::now());
         let range = section(kind);
         if back.raw.get(range.clone()) != raw.get(range) {
@@ -891,7 +903,7 @@ impl Tracker {
             new.perf_items.push(b.clone());
             new.perf_items.sort_by_key(|i| i.index);
         }
-        self.commit(new, source);
+        self.commit(new, source).await;
         let ok = match &back {
             Some(b) => {
                 enabled
@@ -939,7 +951,7 @@ impl Tracker {
         let model = self.model_ref()?;
         let mut new = model.preset.clone();
         new.slots[slot].name = header.name.clone();
-        self.commit(new, source);
+        self.commit(new, source).await;
         // The NT trims names.
         if header.name != want {
             return Err(not_confirmed(
@@ -970,7 +982,7 @@ impl Tracker {
         let model = self.model_ref()?;
         let mut new = model.preset.clone();
         new.slots[slot].style = header.style;
-        self.commit(new, source);
+        self.commit(new, source).await;
         if header.style != Some(style) {
             return Err(not_confirmed(
                 "the NT shows a different visual style",
@@ -1241,7 +1253,7 @@ impl Tracker {
         let model = self.model_ref()?;
         let mut new = model.preset.clone();
         new.name = held.clone();
-        self.commit(new, source);
+        self.commit(new, source).await;
         // The NT trims names.
         if held.trim() != name.trim() {
             return Err(not_confirmed(
@@ -1397,7 +1409,7 @@ impl Tracker {
                 .map_err(read_err)?;
         }
         new.bus_names = names;
-        let changes = self.commit(new, source);
+        let changes = self.commit(new, source).await;
         let held = self
             .model_ref()?
             .preset

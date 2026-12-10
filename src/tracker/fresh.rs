@@ -332,7 +332,7 @@ impl Tracker {
             info_changed = info != m.info;
             m.info = info;
         }
-        self.commit(new, &Source::Outside);
+        self.commit(new, &Source::Outside).await;
         if info_changed {
             self.publish();
         }
@@ -353,7 +353,7 @@ impl Tracker {
                 self.refresh_bus_enums(&reader, &mut new.slots).await?;
             }
             new.bus_names = names;
-            self.commit(new, &Source::Outside);
+            self.commit(new, &Source::Outside).await;
         }
         self.fresh.mark_buses(Instant::now());
         Ok(())
@@ -439,7 +439,7 @@ impl Tracker {
             sl.shape = shape;
             sl.values = values;
             sl.value_strings = value_strings;
-            self.commit(new, &Source::Outside);
+            self.commit(new, &Source::Outside).await;
             self.fresh.mark_slot(slot, Instant::now());
         }
         if detail
@@ -460,7 +460,7 @@ impl Tracker {
             };
             let mut new = self.model.as_ref().unwrap().preset.clone();
             new.slots[slot].mappings = mappings;
-            self.commit(new, &Source::Outside);
+            self.commit(new, &Source::Outside).await;
             self.fresh.mark_slot_mappings(slot, Instant::now());
         }
         Ok(false)
@@ -487,7 +487,7 @@ impl Tracker {
             } else {
                 sl.mappings.remove(&n);
             }
-            self.commit(new, &Source::Outside);
+            self.commit(new, &Source::Outside).await;
             self.fresh.mark_param_mapping(slot, n, Instant::now());
         }
         Ok(())
@@ -671,7 +671,7 @@ impl Tracker {
             let mut new = self.model.as_ref().unwrap().preset.clone();
             new.slots[slot].name = header.name;
             new.slots[slot].style = header.style;
-            self.commit(new, &Source::Outside);
+            self.commit(new, &Source::Outside).await;
         }
         Ok(false)
     }

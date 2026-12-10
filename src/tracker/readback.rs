@@ -224,7 +224,7 @@ impl Tracker {
                 _ => {}
             }
         }
-        self.commit(new, &source);
+        self.commit(new, &source).await;
         let now = tokio::time::Instant::now();
         for s in &scopes {
             match *s {

@@ -579,6 +579,23 @@ fn reply(sim: &Sim, cmd: u8, p: &[u8]) -> Option<Vec<u8>> {
                 out.push(0);
             }
         }
+        // Bus use, long form (fw 1.15+): bus parameters read, or write if
+        // their name says Output; 0 reads, 1 writes, then four empty masks.
+        0x61 => {
+            let s = slot(p[0] as usize)?;
+            let mut masks = [0u64; 6];
+            for (sp, v) in s.params.iter().zip(&s.values) {
+                if sp.enums == [BUSES] && (1..=64).contains(v) {
+                    masks[usize::from(sp.name.contains("Output"))] |= 1 << (v - 1);
+                }
+            }
+            out.push(p[0]);
+            for m in masks {
+                for half in [m & ((1 << 35) - 1), m >> 35] {
+                    out.extend((0..5).map(|i| ((half >> (7 * i)) & 0x7F) as u8));
+                }
+            }
+        }
         0x52 => {
             let s = slot(p[0] as usize)?;
             out.extend([p[0], 1]);
@@ -1093,10 +1110,11 @@ async fn set_parameter_is_confirmed_and_recorded_as_the_clients() {
         }
     );
     assert_eq!(h.current().unwrap().preset.slots[0].values[0].raw, 1400);
-    // A write, then its read-back: nothing else in between.
+    // A write, its read-back, and the slot's bus use (its values changed):
+    // nothing else.
     let cmds = nt.cmds();
     let at = cmds.iter().rposition(|c| *c == 0x46).unwrap();
-    assert_eq!(&cmds[at..], &[0x46, 0x44]);
+    assert_eq!(&cmds[at..], &[0x46, 0x44, 0x61]);
 }
 
 #[tokio::test(start_paused = true)]

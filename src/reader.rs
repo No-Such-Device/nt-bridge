@@ -87,6 +87,17 @@ impl<'a> Reader<'a> {
         v
     }
 
+    /// The buses a slot uses (`0x61`); none if the NT does not answer.
+    pub async fn bus_use(&self, slot: u8) -> Result<protocol::BusUse, ReadError> {
+        Ok(self
+            .maybe(0x61, &[slot])
+            .await?
+            .and_then(|r| protocol::bus_use(&r))
+            .filter(|(s, _)| *s == slot)
+            .map(|(_, b)| b)
+            .unwrap_or_default())
+    }
+
     pub async fn slot_count(&self) -> Result<SlotCount, ReadError> {
         self.decode(0x60, &[], protocol::slot_count).await
     }
@@ -459,6 +470,8 @@ impl<'a> Reader<'a> {
             values,
             value_strings,
             mappings,
+            // Filled in before the slot goes into the model.
+            buses: Default::default(),
         })
     }
 

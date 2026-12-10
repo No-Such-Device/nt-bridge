@@ -202,6 +202,60 @@ pub mod io {
     pub const OUTPUT_MODE: u8 = 8;
 }
 
+/// The buses one slot uses, as the NT works them out (`0x61`, spec §9).
+/// Bit `i` is bus `i + 1`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BusUse {
+    /// Buses it reads as signals.
+    pub reads: u64,
+    /// Buses it writes.
+    pub writes: u64,
+    /// Those of `writes` it replaces rather than adds to.
+    pub replaces: u64,
+    /// Buses it reads through CV mappings.
+    pub mapped: u64,
+}
+
+/// `0x61`: the slot and its bus use. Six masks, of which the NT's own
+/// preset editor reads four (0 reads, 1 writes, 2 replaces, 5 mapped).
+/// Each is 35 bits in five 7-bit bytes, shifted one bit up in the short
+/// form of fw before 1.15 (28 buses); fw 1.15+ adds five more bytes per
+/// mask for the bits above 35.
+pub fn bus_use(p: &[u8]) -> Option<(u8, BusUse)> {
+    let slot = *p.first()?;
+    let long = p.len() > 31;
+    let bits = |at: usize| -> Option<u128> {
+        let b = p.get(at..at + 5)?;
+        Some(
+            b.iter()
+                .enumerate()
+                .fold(0u128, |v, (i, x)| v | (u128::from(x & 0x7F) << (7 * i))),
+        )
+    };
+    let mut masks = [0u64; 6];
+    let mut at = 1;
+    for m in &mut masks {
+        let mut v = bits(at)?;
+        if long {
+            at += 5;
+            v |= bits(at)? << 35;
+        } else {
+            v >>= 1;
+        }
+        at += 5;
+        *m = v as u64;
+    }
+    Some((
+        slot,
+        BusUse {
+            reads: masks[0],
+            writes: masks[1],
+            replaces: masks[2],
+            mapped: masks[5],
+        },
+    ))
+}
+
 /// Units with a special meaning (modern scheme, fw 1.13+).
 pub mod unit {
     pub const ENUM: u8 = 1;
@@ -986,5 +1040,52 @@ mod tests {
                 param_value(&p),
             );
         }
+    }
+
+    #[test]
+    fn bus_use_long_and_short() {
+        // LexiVerb reading Inputs 1–2 and adding to Outputs 7–8 (buses
+        // 19–20), as the NT answered on fw 1.21.0beta (2026-12-09).
+        let long = hex(concat!(
+            "00",
+            "03000000000000000000",
+            "00003000000000000000",
+            "00000000000000000000",
+            "00030000000000000000",
+            "00000030000000000000",
+            "00000000000000000000",
+        ));
+        assert_eq!(
+            bus_use(&long),
+            Some((
+                0,
+                BusUse {
+                    reads: 0b11,
+                    writes: 0b11 << 18,
+                    replaces: 0,
+                    mapped: 0,
+                }
+            ))
+        );
+        // The short form (before fw 1.15): one bit up, 28 buses. Slot 2
+        // replacing bus 3 and reading bus 1 through a CV mapping.
+        let mut short = vec![2];
+        for m in [0u64, 0b100, 0b100, 0, 0, 0b1] {
+            let v = m << 1;
+            short.extend((0..5).map(|i| ((v >> (7 * i)) & 0x7F) as u8));
+        }
+        assert_eq!(
+            bus_use(&short),
+            Some((
+                2,
+                BusUse {
+                    reads: 0,
+                    writes: 0b100,
+                    replaces: 0b100,
+                    mapped: 0b1,
+                }
+            ))
+        );
+        assert_eq!(bus_use(&short[..20]), None, "cut short");
     }
 }

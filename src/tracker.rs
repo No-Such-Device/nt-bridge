@@ -509,7 +509,9 @@ impl Tracker {
         let unit_strings = reader.unit_strings().await?;
         let library = reader.library().await?;
         let settings = reader.settings().await?;
-        let (preset, count) = reader.preset(&mut self.cache).await?;
+        let (mut preset, count) = reader.preset(&mut self.cache).await?;
+        self.with_buses(None, &mut preset, Priority::Background)
+            .await?;
         self.info.io = count.io;
         info!(
             slots = preset.slots.len(),
@@ -597,6 +599,35 @@ impl Tracker {
         }
     }
 
+    /// Give each slot of `new` its bus use (spec §9): that of a slot of
+    /// `old` holding the same algorithm with the same values and mappings
+    /// (wherever it was), else read from the NT (`0x61`). What a slot reads
+    /// and writes follows from those alone.
+    pub(super) async fn with_buses(
+        &self,
+        old: Option<&Preset>,
+        new: &mut Preset,
+        prio: Priority,
+    ) -> Result<(), ReadError> {
+        let reader = Reader::new(&self.session, prio);
+        for (i, s) in new.slots.iter_mut().enumerate() {
+            let same = old.and_then(|o| {
+                o.slots.iter().find(|p| {
+                    p.guid == s.guid
+                        && p.specifications == s.specifications
+                        && p.values == s.values
+                        && p.mappings == s.mappings
+                        && Arc::ptr_eq(&p.shape, &s.shape)
+                })
+            });
+            s.buses = match same {
+                Some(p) => p.buses,
+                None => reader.bus_use(i as u8).await?,
+            };
+        }
+        Ok(())
+    }
+
     /// Publish the model as it now stands.
     fn publish(&self) {
         if let Some(m) = &self.model {
@@ -669,12 +700,13 @@ impl Tracker {
         if bus_names != old.bus_names && !old.bus_names.is_empty() {
             self.refresh_bus_enums(&reader, &mut slots).await?;
         }
-        let new = Preset {
+        let mut new = Preset {
             name,
             bus_names,
             slots,
             perf_items,
         };
+        self.with_buses(Some(&old), &mut new, prio).await?;
         let changes = diff(&old, &new);
         let mut info_changed = false;
         if let Some(m) = self.model.as_mut() {
@@ -821,6 +853,8 @@ impl Tracker {
             values,
             value_strings,
             mappings,
+            // Filled in before the slot goes into the model.
+            buses: Default::default(),
         }))
     }
 
@@ -844,6 +878,8 @@ impl Tracker {
             values,
             value_strings,
             mappings,
+            // Filled in before the slot goes into the model.
+            buses: Default::default(),
         })
     }
 }

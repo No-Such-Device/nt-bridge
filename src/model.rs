@@ -2,8 +2,8 @@
 //! never sees bytes. Changes between two observations become events.
 
 use crate::protocol::{
-    IoLayout, LibraryEntry, Mapping, Page, ParamInfo, PerfItem, SettingInfo, SettingValue, Value,
-    VisualStyle,
+    BusUse, IoLayout, LibraryEntry, Mapping, Page, ParamInfo, PerfItem, SettingInfo, SettingValue,
+    Value, VisualStyle,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
@@ -49,6 +49,9 @@ pub struct Slot {
     pub value_strings: BTreeMap<u16, String>,
     /// Active mappings, by parameter.
     pub mappings: BTreeMap<u16, Mapping>,
+    /// The buses it uses, as the NT reports them (`0x61`, spec §9).
+    #[serde(skip)]
+    pub buses: BusUse,
 }
 
 impl Slot {
@@ -448,6 +451,7 @@ mod tests {
                 .collect(),
             value_strings: BTreeMap::new(),
             mappings: BTreeMap::new(),
+            buses: Default::default(),
         }
     }
 

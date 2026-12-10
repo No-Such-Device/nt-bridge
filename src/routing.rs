@@ -1,8 +1,10 @@
 //! Routing (spec §9): which buses each slot reads and writes, the order of
-//! reads and writes on each bus, and two warnings. Derived from the NT model
-//! on demand; nt_helper keeps its full routing engine.
+//! reads and writes on each bus, and two warnings. The buses come from the
+//! NT itself (`0x61`, `Slot::buses`); the Bridge only names the parameter
+//! that chose each one, and orders them. nt_helper keeps its full routing
+//! engine for its graph editor.
 
-use crate::model::{NtModel, Slot};
+use crate::model::{NtModel, Parameter, Slot};
 use crate::protocol::{IoLayout, io};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,14 +17,20 @@ pub enum Mode {
     Replace,
 }
 
-/// One bus a slot reads or writes, and the parameter that chooses it.
+/// One bus a slot reads or writes, and the parameter that chooses it when
+/// one does (not for the further buses of a multichannel input or output).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Use {
     pub bus: u16,
-    pub parameter: u16,
-    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parameter: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<Mode>,
+    /// Read through a CV mapping of the parameter, not a bus parameter.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mapping: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -47,7 +55,8 @@ pub struct Step {
     pub slot: usize,
     /// `read`, `add` or `replace`.
     pub access: &'static str,
-    pub parameter: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parameter: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -66,7 +75,8 @@ pub enum Warning {
     ReadBeforeWrite {
         slot: usize,
         bus: u16,
-        parameter: u16,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        parameter: Option<u16>,
     },
     /// A replace overwrites what an earlier slot wrote before anything read
     /// it: that signal is lost.
@@ -85,40 +95,6 @@ pub struct Routing {
     /// Buses that something reads or writes, lowest first.
     pub buses: Vec<BusFlow>,
     pub warnings: Vec<Warning>,
-}
-
-/// Firmware ioFlags bugs: parameters that are bus inputs though their flags
-/// do not say so (spec §9). Algorithm guid, parameter name without its
-/// channel prefix ("1:").
-const INPUT_QUIRKS: &[(&str, &str)] = &[
-    ("logi", "Input X"),
-    ("logi", "Input Y"),
-    ("musw", "In control source"),
-    ("musw", "Out control source"),
-    ("musw", "Reset source"),
-];
-
-/// Algorithms whose outputs, when set to None, replace their input's bus
-/// (the input with the same channel prefix).
-const IN_PLACE: &[&str] = &["attn", "absv", "vcam", "enfo", "slew", "debo", "eqpa"];
-
-/// Algorithms whose outputs always replace when no mode parameter governs them.
-const ALWAYS_REPLACE: &[&str] = &["quan", "cali"];
-
-/// Algorithms with no bus parameters to speak of.
-const NO_ROUTING: &[&str] = &["note"];
-
-/// Insert effects: no output parameter; each input but a sidechain is
-/// processed in place, replacing its bus.
-const INSERT: &[&str] = &["satu", "comp", "nsgt"];
-
-/// A parameter name without its channel prefix: "1:Input" → "Input".
-fn role(name: &str) -> &str {
-    name.rsplit_once(':').map_or(name, |(_, r)| r)
-}
-
-fn prefix(name: &str) -> &str {
-    name.rsplit_once(':').map_or("", |(p, _)| p)
 }
 
 /// The I/O layout, or the standard one of fw 1.15+.
@@ -166,144 +142,92 @@ fn bus_name(model: &NtModel, io: &IoLayout, bus: u16) -> String {
         .unwrap_or_else(|| default_bus_name(io, bus))
 }
 
-/// The value of a parameter that is in force: on a page (when the slot has
-/// pages) and not disabled.
-fn active(s: &Slot, on_page: &Option<BTreeSet<u16>>, n: u16) -> Option<i32> {
-    if on_page.as_ref().is_some_and(|on| !on.contains(&n)) {
-        return None;
-    }
-    s.values
-        .get(n as usize)
-        .filter(|v| !v.disabled)
-        .map(|v| v.raw)
+/// The buses of a mask, up to `max` (bit `i` is bus `i + 1`).
+fn buses(mask: u64, max: u16) -> impl Iterator<Item = u16> {
+    (1..=max.min(64)).filter(move |b| mask >> (b - 1) & 1 == 1)
 }
 
-fn page_of(s: &Slot, n: u16) -> Option<&crate::protocol::Page> {
-    s.shape.pages.iter().find(|p| p.parameters.contains(&n))
-}
-
-fn is_input(flags: u8) -> bool {
-    flags & io::INPUT != 0 && flags & io::OUTPUT == 0
-}
-
-/// How many consecutive buses an output covers: two when it is a send
-/// whose "Width" (same channel prefix, same Send page) is set to Stereo.
-fn width(s: &Slot, on_page: &Option<BTreeSet<u16>>, n: u16) -> u16 {
-    let Some(page) = page_of(s, n).filter(|p| p.name.starts_with("Send")) else {
-        return 1;
-    };
-    let name = &s.shape.parameters[n as usize].info.name;
-    let stereo = page.parameters.iter().any(|&w| {
-        let Some(p) = s.shape.parameters.get(w as usize) else {
-            return false;
-        };
-        role(&p.info.name) == "Width"
-            && prefix(&p.info.name) == prefix(name)
-            && active(s, on_page, w)
-                .and_then(|v| usize::try_from(v).ok())
-                .and_then(|v| p.enums.get(v))
-                .is_some_and(|e| e.trim() == "Stereo")
-    });
-    if stereo { 2 } else { 1 }
-}
-
-/// The bus an in-place output set to None replaces: the active input with
-/// its channel prefix, preferring one on its own page.
-fn in_place_source(s: &Slot, on_page: &Option<BTreeSet<u16>>, n: u16) -> Option<i32> {
-    let name = &s.shape.parameters[n as usize].info.name;
-    let page = page_of(s, n);
-    let candidates: Vec<(u16, i32)> = s
-        .shape
+/// A slot's bus parameters in force, in order: on a page (every parameter
+/// when the slot has no pages), not disabled, with their bus.
+fn bus_parameters(s: &Slot) -> Vec<(&Parameter, i32)> {
+    let shape = &s.shape;
+    let on_page =
+        |n: u16| shape.pages.is_empty() || shape.pages.iter().any(|p| p.parameters.contains(&n));
+    shape
         .parameters
         .iter()
-        .filter(|q| is_input(q.info.io_flags) && prefix(&q.info.name) == prefix(name))
-        .filter_map(|q| Some((q.info.number, active(s, on_page, q.info.number)?)))
-        .filter(|(_, bus)| *bus > 0)
-        .collect();
-    candidates
+        .filter(|p| p.info.io_flags & (io::INPUT | io::OUTPUT) != 0 && on_page(p.info.number))
+        .filter_map(|p| {
+            let v = s.values.get(p.info.number as usize)?;
+            (!v.disabled).then_some((p, v.raw))
+        })
+        .collect()
+}
+
+/// The parameter among those with flag `kind` (any bus parameter for 0)
+/// that is set to `bus`.
+fn chooser<'a>(params: &[(&'a Parameter, i32)], kind: u8, bus: u16) -> Option<&'a Parameter> {
+    params
         .iter()
-        .find(|(q, _)| page.is_some_and(|p| p.parameters.contains(q)))
-        .or(candidates.first())
-        .map(|(_, bus)| *bus)
+        .find(|(p, v)| (kind == 0 || p.info.io_flags & kind != 0) && *v == bus as i32)
+        .map(|(p, _)| *p)
+}
+
+/// The parameter among those with flag `kind` set to the nearest bus below
+/// `bus`: a multichannel input or output that runs on into it.
+fn spanned<'a>(params: &[(&'a Parameter, i32)], kind: u8, bus: u16) -> Option<&'a Parameter> {
+    params
+        .iter()
+        .filter(|(p, v)| p.info.io_flags & kind != 0 && *v >= 1 && *v < bus as i32)
+        .max_by_key(|(_, v)| *v)
+        .map(|(p, _)| *p)
 }
 
 /// The buses one slot reads and writes.
 pub fn slot_routing(index: usize, s: &Slot, io: &IoLayout) -> SlotRouting {
-    let shape = &s.shape;
-    let guid = s.guid.as_str();
-    let (mut reads, mut writes) = (Vec::new(), Vec::new());
-    let max = max_bus(io) as i32;
-    if !NO_ROUTING.contains(&guid) {
-        // Every parameter counts when the slot has no pages.
-        let on_page: Option<BTreeSet<u16>> = (!shape.pages.is_empty()).then(|| {
-            shape
-                .pages
-                .iter()
-                .flat_map(|p| p.parameters.iter().copied())
-                .collect()
-        });
-        // Output parameter → its mode parameter.
-        let mode_of: BTreeMap<u16, u16> = shape
-            .output_mode_links
+    let max = max_bus(io);
+    let params = bus_parameters(s);
+    let used = |bus: u16, p: Option<&Parameter>, mode: Option<Mode>, mapping: bool| Use {
+        bus,
+        parameter: p.map(|p| p.info.number),
+        name: p.map(|p| p.info.name.clone()),
+        mode,
+        mapping,
+    };
+    let b = &s.buses;
+    let mut reads: Vec<Use> = buses(b.reads, max)
+        .map(|bus| {
+            let p = chooser(&params, io::INPUT, bus)
+                .or_else(|| chooser(&params, 0, bus))
+                .or_else(|| spanned(&params, io::INPUT, bus));
+            used(bus, p, None, false)
+        })
+        .collect();
+    // A CV mapping's bus, where no signal read already covers it.
+    for bus in buses(b.mapped & !b.reads, max) {
+        let p = s
+            .mappings
             .iter()
-            .flat_map(|(m, outs)| outs.iter().map(move |o| (*o, *m)))
-            .collect();
-        for p in &shape.parameters {
-            let n = p.info.number;
-            let quirk = INPUT_QUIRKS
-                .iter()
-                .any(|(g, name)| *g == guid && *name == role(&p.info.name));
-            let flags = p.info.io_flags;
-            let output = flags & io::OUTPUT != 0 && !quirk;
-            let input = (flags & io::INPUT != 0 || quirk) && !output;
-            if !input && !output {
-                continue;
-            }
-            let Some(mut bus) = active(s, &on_page, n) else {
-                continue;
-            };
-            let mut mode = None;
-            if output {
-                let governed = mode_of.get(&n).and_then(|m| active(s, &on_page, *m));
-                mode = Some(match governed {
-                    Some(1) => Mode::Replace,
-                    Some(_) => Mode::Add,
-                    None if ALWAYS_REPLACE.contains(&guid) => Mode::Replace,
-                    None => Mode::Add,
-                });
-                if bus == 0 && IN_PLACE.contains(&guid) {
-                    // None: the result replaces the input it came from.
-                    bus = in_place_source(s, &on_page, n).unwrap_or(0);
-                    mode = Some(Mode::Replace);
-                }
-            }
-            // 0 is none; above the last bus are macros and the like.
-            if !(1..=max).contains(&bus) {
-                continue;
-            }
-            let width = if output { width(s, &on_page, n) } else { 1 };
-            for b in (bus..bus + width as i32).filter(|b| *b <= max) {
-                let u = Use {
-                    bus: b as u16,
-                    parameter: n,
-                    name: p.info.name.clone(),
-                    mode,
-                };
-                if output {
-                    writes.push(u);
-                } else {
-                    let sidechain = p.info.name.to_lowercase().contains("sidechain");
-                    if INSERT.contains(&guid) && !sidechain {
-                        writes.push(Use {
-                            mode: Some(Mode::Replace),
-                            ..u.clone()
-                        });
-                    }
-                    reads.push(u);
-                }
-            }
-        }
+            .find(|(_, m)| m.cv.is_some_and(|cv| u16::from(cv.input) == bus))
+            .and_then(|(n, _)| s.shape.parameters.get(*n as usize));
+        reads.push(used(bus, p, None, true));
     }
+    reads.sort_by_key(|u| u.bus);
+    let writes = buses(b.writes, max)
+        .map(|bus| {
+            // An output set to it; an input processed in place; or an
+            // output whose channels run on into it.
+            let p = chooser(&params, io::OUTPUT, bus)
+                .or_else(|| chooser(&params, io::INPUT, bus))
+                .or_else(|| spanned(&params, io::OUTPUT, bus));
+            let mode = if b.replaces >> (bus - 1) & 1 == 1 {
+                Mode::Replace
+            } else {
+                Mode::Add
+            };
+            used(bus, p, Some(mode), false)
+        })
+        .collect();
     SlotRouting {
         slot: index,
         name: s.name.clone(),

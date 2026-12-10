@@ -12,7 +12,7 @@ use crate::model::{
 };
 use crate::protocol::SlotHeader;
 use crate::reader::{ReadError, Reader, ShapeCache};
-use crate::session::{Health, Priority, Request, Session, SessionError};
+use crate::session::{Health, Priority, Request, Session, SessionError, SessionState};
 use crate::view::ToolError;
 use fresh::Freshness;
 use serde_json::Value as Json;
@@ -112,7 +112,10 @@ impl ModelHandle {
     }
 
     pub fn changes_since(&self, revision: u64) -> Changes {
-        self.log.lock().expect("event log poisoned").since(revision)
+        self.log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .since(revision)
     }
 
     /// A handle to a fixed model, with no tracker behind it.
@@ -279,16 +282,12 @@ enum SyncOutcome {
 
 impl Tracker {
     async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
-        let mut health = self.session.watch_health();
-        // New ports from here on, even during the first read, mean the NT
-        // went away and came back.
-        let mut ports = self.session.watch_ports();
-        ports.mark_unchanged();
+        let mut state = self.session.watch_state();
         let mut other = self.session.subscribe();
         // Commands that arrive during the initial read wait for it.
         let mut waiting: Vec<Command> = Vec::new();
-        loop {
-            ports.borrow_and_update();
+        let mut seen = loop {
+            let start = *state.borrow_and_update();
             let result = {
                 let read = self.initial();
                 tokio::pin!(read);
@@ -304,7 +303,7 @@ impl Tracker {
                 }
             };
             match result {
-                Ok(()) => break,
+                Ok(()) => break start,
                 Err(e) => {
                     warn!(error = %e, "initial read of the NT failed; retrying");
                     if self.session.health() == Health::Closed {
@@ -316,7 +315,7 @@ impl Tracker {
                         // Gone before it was read: wait for it to come back.
                         loop {
                             tokio::select! {
-                                r = health.wait_for(|h| *h != Health::Closed) => {
+                                r = state.wait_for(|s| s.health != Health::Closed) => {
                                     if r.is_err() {
                                         return;
                                     }
@@ -343,12 +342,12 @@ impl Tracker {
                     }
                 }
             }
-        }
+        };
         for c in waiting {
             self.command(c).await;
         }
         // The initial read just worked: anything else since is news.
-        let mut last = Health::Responsive;
+        seen.health = Health::Responsive;
         loop {
             tokio::select! {
                 // Commands and pending read-backs go before incoming CC hints.
@@ -366,27 +365,42 @@ impl Tracker {
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 },
-                // New ports: the NT went away and came back, though its
-                // health may not have shown it (a reboot is ~250 ms).
-                changed = ports.changed() => {
+                changed = state.changed() => {
                     if changed.is_err() {
                         return;
                     }
-                    ports.borrow_and_update();
-                    if last != Health::Closed {
-                        self.health_now(Health::Closed, &mut last).await;
-                    }
-                    let now = *health.borrow_and_update();
-                    self.health_now(now, &mut last).await;
-                }
-                changed = health.changed() => {
-                    if changed.is_err() {
-                        return;
-                    }
-                    let now = *health.borrow_and_update();
-                    self.health_now(now, &mut last).await;
+                    let now = *state.borrow_and_update();
+                    self.state_changed(now, &mut seen).await;
                 }
             }
+        }
+    }
+
+    /// Record a change in session connection state. Handles rapid reboots
+    /// (`ports` bumped without observing `Closed`) and brief outages that
+    /// recovered while a command was running (`transition` bumped while both
+    /// old and new health are `Responsive`).
+    async fn state_changed(&mut self, now: SessionState, seen: &mut SessionState) {
+        if now.ports != seen.ports {
+            if seen.health != Health::Closed {
+                self.health_now(Health::Closed, &mut seen.health).await;
+            }
+            seen.ports = now.ports;
+            seen.transition = now.transition;
+            self.health_now(now.health, &mut seen.health).await;
+            return;
+        }
+        if now.health != seen.health {
+            seen.transition = now.transition;
+            self.health_now(now.health, &mut seen.health).await;
+            return;
+        }
+        if now.transition != seen.transition && now.health == Health::Responsive {
+            seen.transition = now.transition;
+            // Coalesced Responsive -> Unresponsive -> Responsive round-trip.
+            self.health_now(Health::Unresponsive, &mut seen.health)
+                .await;
+            self.health_now(Health::Responsive, &mut seen.health).await;
         }
     }
 
@@ -487,14 +501,17 @@ impl Tracker {
     }
 
     fn revision(&self) -> u64 {
-        self.log.lock().expect("event log poisoned").revision()
+        self.log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .revision()
     }
 
     fn record(&mut self, source: Source, changes: Vec<Change>) {
         let revision = self
             .log
             .lock()
-            .expect("event log poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .record(source, changes);
         if let Some(m) = self.model.as_mut()
             && m.revision != revision

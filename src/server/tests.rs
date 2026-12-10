@@ -37,20 +37,24 @@ fn a_token_is_required_beyond_loopback() {
         )
         .is_ok()
     );
-    assert!(
-        ServeConfig::new(
-            "127.0.0.1:3848".parse().unwrap(),
-            Some(String::new()),
-            8 << 20
-        )
-        .is_err()
-    );
+    for bad_token in ["", "has space", "line1\nline2", "tab\there"] {
+        assert!(
+            ServeConfig::new(
+                "127.0.0.1:3848".parse().unwrap(),
+                Some(bad_token.into()),
+                8 << 20
+            )
+            .is_err(),
+            "{bad_token:?}"
+        );
+    }
 }
 
 #[test]
 fn body_limit_fits_base64_plus_a_mebibyte() {
     assert_eq!(body_limit(3), 4 + (1 << 20));
     assert_eq!(body_limit(8 << 20), 11_184_812 + (1 << 20));
+    assert_eq!(body_limit(usize::MAX), usize::MAX);
 }
 
 #[tokio::test]
@@ -266,6 +270,8 @@ async fn loopback_refuses_browser_origins_and_foreign_hosts_everywhere() {
         "[::1]evil.example",
         "[localhost]foo",
         "[::1",
+        "[::1]:+3848",
+        "localhost:+3848",
         "localhost:notaport",
         "user@localhost:3848",
     ] {
@@ -324,4 +330,39 @@ fn comparison_and_scheme() {
     assert_eq!(bearer("BEARER  tok"), Some("tok"));
     assert_eq!(bearer("Bearer"), None);
     assert_eq!(bearer("Token tok"), None);
+}
+
+#[tokio::test]
+async fn duplicate_host_and_authorization_headers_are_refused() {
+    let reg = crate::mcp::tests::registry(true);
+    let app = router(
+        reg.clone(),
+        &cfg("127.0.0.1:3848", None),
+        CancellationToken::new(),
+    );
+    let req = HttpRequest::get("/nts")
+        .header(header::HOST, "127.0.0.1:3848")
+        .header(header::HOST, "evil.example")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.oneshot(req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let app = router(
+        reg,
+        &cfg("0.0.0.0:3848", Some("s3cret")),
+        CancellationToken::new(),
+    );
+    let req = HttpRequest::get("/nts")
+        .header(header::HOST, "bridge.local:3848")
+        .header(header::AUTHORIZATION, "Bearer s3cret")
+        .header(header::AUTHORIZATION, "Bearer wrong")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.oneshot(req).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
 }

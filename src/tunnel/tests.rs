@@ -260,20 +260,28 @@ async fn a_client_that_falls_behind_is_closed() {
     assert_eq!(*close_rx.borrow(), None);
     outbox.push(vec![0xF8]);
     assert_eq!(*close_rx.borrow(), Some(close::TOO_SLOW));
-    // Bytes count too, but one message of any size may wait alone (an SD
-    // download).
+    // Bytes count too, and one oversized message (e.g. an SD download) may
+    // wait alongside normal traffic without a single MIDI clock tripping
+    // TOO_SLOW — while a second concurrent oversized message does.
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (close, close_rx) = watch::channel(None);
     let outbox = Outbox::new(tx, close);
     outbox.push(vec![0; QUEUE_BYTES + 1]);
     assert_eq!(*close_rx.borrow(), None);
-    outbox.push(vec![0; 10]);
+    outbox.push(vec![0xF8]);
+    assert_eq!(
+        *close_rx.borrow(),
+        None,
+        "a MIDI clock during an SD download must not trigger TOO_SLOW"
+    );
+    outbox.push(vec![0; QUEUE_BYTES + 1]);
     assert_eq!(*close_rx.borrow(), Some(close::TOO_SLOW));
     assert_eq!(rx.recv().await.unwrap().len(), QUEUE_BYTES + 1);
+    assert_eq!(rx.recv().await.unwrap(), vec![0xF8]);
     assert_eq!(
-        outbox.messages.load(Ordering::SeqCst),
-        1,
-        "the refused one is not counted"
+        outbox.state.lock().unwrap().messages,
+        2,
+        "the refused oversized message is not counted"
     );
 }
 
@@ -424,4 +432,16 @@ async fn a_client_connecting_while_the_nt_is_absent_is_closed() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     let mut a = connect(&url).await;
     closed_absent(&mut a).await;
+}
+
+#[tokio::test]
+async fn text_frames_close_the_tunnel_as_unsupported_data() {
+    let (session, _nt) = nt();
+    let url = serve(vec![entry(session, true)]).await;
+    let mut a = connect(&url).await;
+    a.send(Ws::Text("hello".into())).await.unwrap();
+    match next(&mut a, 2000).await {
+        Some(Ws::Close(Some(f))) => assert_eq!(u16::from(f.code), close::UNSUPPORTED_DATA),
+        other => panic!("expected close 1003, got {other:?}"),
+    }
 }

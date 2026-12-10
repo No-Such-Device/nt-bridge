@@ -28,13 +28,16 @@ pub struct ServeConfig {
 
 /// Request body limit for files of up to `max_file` bytes sent as base64.
 fn body_limit(max_file: usize) -> usize {
-    max_file.div_ceil(3) * 4 + (1 << 20)
+    max_file
+        .div_ceil(3)
+        .saturating_mul(4)
+        .saturating_add(1 << 20)
 }
 
 impl ServeConfig {
     /// Build and validate a server config: refuses to listen beyond loopback
-    /// without a non-empty bearer token, and derives the HTTP body limit from
-    /// `max_file`.
+    /// without a non-empty printable-ASCII bearer token, and derives the HTTP
+    /// body limit from `max_file`.
     pub fn new(
         listen: SocketAddr,
         token: Option<String>,
@@ -45,8 +48,13 @@ impl ServeConfig {
                 "listening on {listen} needs a token: pass --token-file or set NT_BRIDGE_TOKEN"
             );
         }
-        if token.as_deref().is_some_and(str::is_empty) {
-            anyhow::bail!("the token is empty");
+        if let Some(t) = &token {
+            if t.is_empty() {
+                anyhow::bail!("the token is empty");
+            }
+            if !t.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+                anyhow::bail!("the token must be printable ASCII without whitespace");
+            }
         }
         Ok(ServeConfig {
             listen,
@@ -82,11 +90,11 @@ fn bearer(v: &str) -> Option<&str> {
 }
 
 async fn auth(State(token): State<Arc<str>>, req: Request, next: Next) -> Response {
-    let given = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(bearer);
+    let mut headers = req.headers().get_all(header::AUTHORIZATION).iter();
+    let given = match (headers.next(), headers.next()) {
+        (Some(v), None) => v.to_str().ok().and_then(bearer),
+        _ => None,
+    };
     if given.is_some_and(|g| same(g.as_bytes(), token.as_bytes())) {
         return next.run(req).await;
     }
@@ -98,22 +106,22 @@ async fn auth(State(token): State<Arc<str>>, req: Request, next: Next) -> Respon
         .into_response()
 }
 
+fn is_port(p: &str) -> bool {
+    !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()
+}
+
 fn is_loopback_host(raw: &str) -> bool {
     if let Some(rest) = raw.strip_prefix('[') {
         let Some((v6, after)) = rest.split_once(']') else {
             return false;
         };
-        if !after.is_empty()
-            && after
-                .strip_prefix(':')
-                .is_none_or(|p| p.parse::<u16>().is_err())
-        {
+        if !after.is_empty() && after.strip_prefix(':').is_none_or(|p| !is_port(p)) {
             return false;
         }
         return v6.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback());
     }
     let host = match raw.rsplit_once(':') {
-        Some((h, p)) if p.parse::<u16>().is_ok() => h,
+        Some((h, p)) if is_port(p) => h,
         Some(_) => return false,
         None => raw,
     };
@@ -121,14 +129,14 @@ fn is_loopback_host(raw: &str) -> bool {
         || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// On loopback: only loopback Host names, and no browser Origin, so a web
+/// On loopback: only one loopback Host name, and no browser Origin, so a web
 /// page (directly or by DNS rebinding) cannot reach the NTs.
 async fn loopback_only(req: Request, next: Next) -> Response {
-    let host_ok = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(is_loopback_host);
+    let mut hosts = req.headers().get_all(header::HOST).iter();
+    let host_ok = match (hosts.next(), hosts.next()) {
+        (Some(v), None) => v.to_str().ok().is_some_and(is_loopback_host),
+        _ => false,
+    };
     let origin_ok = !req.headers().contains_key(header::ORIGIN);
     if host_ok && origin_ok {
         return next.run(req).await;
@@ -184,11 +192,12 @@ pub(crate) fn router(
         LocalSessionManager::default().into(),
         mcp_cfg,
     );
+    let tunnel_ctx = crate::tunnel::TunnelContext::new(cancel);
     let mut app = Router::new()
         .route("/nts", get(nts))
         .route(
             "/nts/{name}/midi",
-            get(crate::tunnel::handler).layer(axum::Extension(cancel.clone())),
+            get(crate::tunnel::handler).layer(axum::Extension(tunnel_ctx)),
         )
         .with_state(registry)
         .route_service("/mcp", mcp);

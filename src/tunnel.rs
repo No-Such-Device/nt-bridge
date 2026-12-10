@@ -6,29 +6,35 @@
 use crate::codec::{self, MidiMessage};
 use crate::registry::Registry;
 use crate::session::{Health, Priority, Reply, Request, Session, SessionError};
-use crate::tracker::{ModelHandle, Scope, tunnel_scope};
+use crate::tracker::{ModelHandle, tunnel_scope};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use std::sync::Arc;
+use serde_json::json;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-/// The largest message a client may send or be sent.
-const MAX_MESSAGE: usize = codec::MAX_SYSEX;
+/// The largest incoming message a tunnel client may send (1 MiB: covers tuning
+/// files and SD upload chunks with wide headroom; outgoing SD downloads are
+/// unrestricted by this receive limit).
+const MAX_CLIENT_MESSAGE: usize = 1 << 20;
+/// Maximum concurrent WebSocket tunnel clients served at once.
+pub(crate) const MAX_CLIENTS: usize = 16;
 /// What may wait to be sent to one client before it is closed as too slow.
-/// A single message may be larger (an SD download).
+/// One oversized message (an SD download > QUEUE_BYTES) may wait alongside
+/// normal traffic up to these limits.
 const QUEUE_MESSAGES: usize = 1000;
 const QUEUE_BYTES: usize = 16 << 20;
 /// Requests from one client sent on but not yet answered; at either limit
 /// the Bridge stops reading from the client until replies come.
 const IN_FLIGHT: usize = 1000;
-const IN_FLIGHT_BYTES: usize = 128 << 20;
+const IN_FLIGHT_BYTES: usize = 4 << 20;
 /// How long a close frame may take to go to a client that is not reading.
 const CLOSE_WAIT: Duration = Duration::from_secs(1);
 
@@ -36,8 +42,26 @@ const CLOSE_WAIT: Duration = Duration::from_secs(1);
 mod close {
     /// The Bridge is shutting down.
     pub const GOING_AWAY: u16 = 1001;
+    /// A client sent a non-binary (text) frame.
+    pub const UNSUPPORTED_DATA: u16 = 1003;
     pub const NT_ABSENT: u16 = 4001;
     pub const TOO_SLOW: u16 = 4002;
+}
+
+/// Shared state for tunnel upgrades: shutdown token and concurrent-client cap.
+#[derive(Clone)]
+pub(crate) struct TunnelContext {
+    shutdown: CancellationToken,
+    limit: Arc<Semaphore>,
+}
+
+impl TunnelContext {
+    pub(crate) fn new(shutdown: CancellationToken) -> Self {
+        TunnelContext {
+            shutdown,
+            limit: Arc::new(Semaphore::new(MAX_CLIENTS)),
+        }
+    }
 }
 
 /// `GET /nts/{name}/midi`.
@@ -45,31 +69,45 @@ pub(crate) async fn handler(
     ws: WebSocketUpgrade,
     Path(name): Path<String>,
     State(registry): State<Arc<Registry>>,
-    Extension(shutdown): Extension<CancellationToken>,
+    Extension(ctx): Extension<TunnelContext>,
 ) -> Response {
     let entry = match registry.find(Some(&name)) {
         Ok(e) => e,
         Err(e) => return (StatusCode::NOT_FOUND, Json(e.to_json())).into_response(),
+    };
+    let Ok(permit) = ctx.limit.try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "code": "busy", "message": "too many tunnel clients connected" })),
+        )
+            .into_response();
     };
     let (session, model, name) = (
         entry.session.clone(),
         entry.model.clone(),
         entry.name.clone(),
     );
-    ws.max_message_size(MAX_MESSAGE)
-        .max_frame_size(MAX_MESSAGE)
+    ws.max_message_size(MAX_CLIENT_MESSAGE)
+        .max_frame_size(MAX_CLIENT_MESSAGE)
         .on_upgrade(move |socket| async move {
+            let _permit = permit;
             info!(nt = %name, "tunnel client connected");
-            let code = run(socket, session, model, shutdown).await;
+            let code = run(socket, session, model, ctx.shutdown).await;
             info!(nt = %name, ?code, "tunnel client gone");
         })
+}
+
+#[derive(Default)]
+struct OutboxState {
+    messages: usize,
+    regular_bytes: usize,
+    oversize: usize,
 }
 
 /// Messages waiting to go to one client, bounded by count and bytes.
 struct Outbox {
     tx: mpsc::UnboundedSender<Vec<u8>>,
-    messages: AtomicUsize,
-    bytes: AtomicUsize,
+    state: Mutex<OutboxState>,
     /// Set to a close code to end the connection.
     close: watch::Sender<Option<u16>>,
 }
@@ -78,29 +116,48 @@ impl Outbox {
     fn new(tx: mpsc::UnboundedSender<Vec<u8>>, close: watch::Sender<Option<u16>>) -> Outbox {
         Outbox {
             tx,
-            messages: AtomicUsize::new(0),
-            bytes: AtomicUsize::new(0),
+            state: Mutex::new(OutboxState::default()),
             close,
         }
     }
 
     fn push(&self, m: Vec<u8>) {
         let len = m.len();
-        let n = self.messages.fetch_add(1, Ordering::SeqCst) + 1;
-        let b = self.bytes.fetch_add(len, Ordering::SeqCst) + len;
-        // One message of any size may wait alone.
-        if n > QUEUE_MESSAGES || (n > 1 && b > QUEUE_BYTES) {
-            self.messages.fetch_sub(1, Ordering::SeqCst);
-            self.bytes.fetch_sub(len, Ordering::SeqCst);
-            self.close(close::TOO_SLOW);
-            return;
+        let oversized = len > QUEUE_BYTES;
+        {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let too_many = s.messages + 1 > QUEUE_MESSAGES;
+            let too_big = if oversized {
+                // Allow at most one oversized frame (e.g. an SD download) at a
+                // time without letting concurrent MIDI clocks or CCs trip
+                // TOO_SLOW against its size.
+                s.oversize >= 1
+            } else {
+                s.regular_bytes.saturating_add(len) > QUEUE_BYTES
+            };
+            if too_many || too_big {
+                drop(s);
+                self.close(close::TOO_SLOW);
+                return;
+            }
+            s.messages += 1;
+            if oversized {
+                s.oversize += 1;
+            } else {
+                s.regular_bytes += len;
+            }
         }
         let _ = self.tx.send(m);
     }
 
     fn sent(&self, len: usize) {
-        self.messages.fetch_sub(1, Ordering::SeqCst);
-        self.bytes.fetch_sub(len, Ordering::SeqCst);
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.messages = s.messages.saturating_sub(1);
+        if len > QUEUE_BYTES {
+            s.oversize = s.oversize.saturating_sub(1);
+        } else {
+            s.regular_bytes = s.regular_bytes.saturating_sub(len);
+        }
     }
 
     fn close(&self, code: u16) {
@@ -189,8 +246,6 @@ fn frame(b: &[u8]) -> Frame<'_> {
 struct Pending {
     /// The ID the client used, for its reply.
     id: Option<u8>,
-    /// What it can change, once sent (writes only).
-    scope: Option<Scope>,
     len: usize,
     reply: oneshot::Receiver<Result<Reply, SessionError>>,
 }
@@ -214,16 +269,12 @@ async fn run(
     // Replies, in the order their requests were sent.
     let (pending_tx, mut pending_rx) = mpsc::unbounded_channel::<Pending>();
     let replies = {
-        let (outbox, in_flight, model) = (outbox.clone(), in_flight.clone(), model.clone());
+        let (outbox, in_flight) = (outbox.clone(), in_flight.clone());
         tokio::spawn(async move {
             while let Some(p) = pending_rx.recv().await {
                 // An error (no reply, NT unresponsive, refused) sends
                 // nothing: the client times out, as it would on USB.
                 if let Ok(Ok(reply)) = p.reply.await {
-                    // Sent: a write's read-back counts from now.
-                    if let (Some(s), Some(m)) = (p.scope, &model) {
-                        m.tunnel_changed(s);
-                    }
                     for mut m in reply.messages {
                         if let Some(id) = p.id {
                             codec::set_id(&mut m, id);
@@ -257,15 +308,13 @@ async fn run(
     };
     let ends = {
         let outbox = outbox.clone();
-        let mut health = session.watch_health();
-        // New ports mean the NT went away, though the socket may never have
-        // seen it closed (a reboot is ~250 ms).
-        let mut ports = session.watch_ports();
-        ports.mark_unchanged();
+        let mut state = session.watch_state();
+        let start_ports = state.borrow_and_update().ports;
         tokio::spawn(async move {
             tokio::select! {
-                _ = health.wait_for(|h| *h == Health::Closed) => outbox.close(close::NT_ABSENT),
-                _ = ports.changed() => outbox.close(close::NT_ABSENT),
+                _ = state.wait_for(|s| s.health == Health::Closed || s.ports != start_ports) => {
+                    outbox.close(close::NT_ABSENT);
+                }
                 () = shutdown.cancelled() => outbox.close(close::GOING_AWAY),
             }
         })
@@ -305,9 +354,15 @@ async fn run(
                         }
                     };
                     in_flight.start(b.len());
-                    let reply = session.submit(req, Priority::Client);
-                    let _ = pending_tx.send(Pending { id, scope, len: b.len(), reply });
+                    let on_sent = scope.and_then(|s| {
+                        model
+                            .clone()
+                            .map(|m| Box::new(move || m.tunnel_changed(s)) as Box<dyn FnOnce() + Send>)
+                    });
+                    let reply = session.submit_notifying(req, Priority::Client, on_sent);
+                    let _ = pending_tx.send(Pending { id, len: b.len(), reply });
                 }
+                Some(Ok(Message::Text(_))) => break Some(close::UNSUPPORTED_DATA),
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break None,
                 Some(Ok(_)) => {}
             }
@@ -322,6 +377,7 @@ async fn run(
         let reason = match code {
             close::NT_ABSENT => "NT absent",
             close::TOO_SLOW => "too slow",
+            close::UNSUPPORTED_DATA => "binary frames only",
             _ => "Bridge stopping",
         };
         let bye = socket.send(Message::Close(Some(CloseFrame {

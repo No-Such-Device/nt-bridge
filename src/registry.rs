@@ -108,19 +108,22 @@ impl Registry {
     }
 
     pub fn all(&self) -> Vec<Arc<NtEntry>> {
-        self.nts.read().unwrap().clone()
+        self.nts.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Serve an NT that appeared after the start.
     pub fn add(&self, nt: NtEntry) {
-        self.nts.write().unwrap().push(Arc::new(nt));
+        self.nts
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::new(nt));
     }
 
     /// The NT with this identity (USB serial), if it was ever seen.
     pub fn by_identity(&self, identity: &str) -> Option<Arc<NtEntry>> {
         self.nts
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .find(|n| n.identity == identity)
             .cloned()
@@ -129,7 +132,7 @@ impl Registry {
     /// The NT named `name` (or with that serial). Without a name, the only
     /// supported NT.
     pub fn find(&self, name: Option<&str>) -> Result<Arc<NtEntry>, ToolError> {
-        let nts = self.nts.read().unwrap();
+        let nts = self.nts.read().unwrap_or_else(|e| e.into_inner());
         let names = || {
             nts.iter()
                 .map(|n| n.name.as_str())

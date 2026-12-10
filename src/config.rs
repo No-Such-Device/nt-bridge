@@ -57,9 +57,11 @@ fn default_path() -> Option<PathBuf> {
 
 fn valid_nt_name(name: &str) -> bool {
     !name.is_empty()
+        && name != "."
+        && name != ".."
         && name
             .bytes()
-            .all(|b| (0x21..=0x7E).contains(&b) && b != b'/')
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 impl Config {
@@ -75,7 +77,7 @@ impl Config {
             if let Some(n) = &nt.name {
                 if !valid_nt_name(n) {
                     anyhow::bail!(
-                        "nts.\"{id}\".name \"{n}\" must be non-empty printable ASCII without spaces or '/'"
+                        "nts.\"{id}\".name \"{n}\" must use only ASCII letters, digits, '.', '_', or '-' (and not '.' or '..')"
                     );
                 }
                 if !names.insert(n.as_str()) {
@@ -180,6 +182,12 @@ mod tests {
         assert!(Config::parse("[nts.a]\nname = \"\"").is_err());
         assert!(Config::parse("[nts.a]\nname = \"a/b\"").is_err());
         assert!(Config::parse("[nts.a]\nname = \"a b\"").is_err());
+        for bad in [".", "..", "nt?1", "nt#1", "nt%2f1", "a\\\\b"] {
+            assert!(
+                Config::parse(&format!("[nts.a]\nname = \"{bad}\"")).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

@@ -204,22 +204,35 @@ pub enum Health {
     Closed,
 }
 
+/// Snapshot of a session's connection state, updated atomically so watchers
+/// never miss a rapid `Responsive -> Unresponsive -> Responsive` round-trip or
+/// a reboot that attaches new ports before the old input closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SessionState {
+    pub health: Health,
+    /// Bumped on every health transition and port reattachment.
+    pub transition: u64,
+    /// Bumped each time new ports are attached.
+    pub ports: u64,
+}
+
 type Done = oneshot::Sender<Result<Reply, SessionError>>;
+type OnSent = Box<dyn FnOnce() + Send>;
 
 struct Job {
     req: Request,
     prio: Priority,
     done: Done,
+    on_sent: Option<OnSent>,
 }
 
 /// A handle to one NT's session. Cheap to clone.
 #[derive(Clone)]
 pub struct Session {
     jobs: mpsc::UnboundedSender<Job>,
-    ports: watch::Receiver<u64>,
     /// Hotplug port attach/detach notifications.
     attach: mpsc::UnboundedSender<PortAction>,
-    health: watch::Receiver<Health>,
+    state: watch::Receiver<SessionState>,
     /// Since when a long operation (an SD download) has held the queue.
     busy: watch::Receiver<Option<std::time::SystemTime>>,
     id: watch::Receiver<u8>,
@@ -251,10 +264,13 @@ impl Session {
         let sysex_id = sysex_id & 0x7F;
         let (jobs, jobs_rx) = mpsc::unbounded_channel();
         let (attach, attach_rx) = mpsc::unbounded_channel();
-        let (health_tx, health) = watch::channel(Health::Responsive);
+        let (state_tx, state) = watch::channel(SessionState {
+            health: Health::Responsive,
+            transition: 0,
+            ports: 0,
+        });
         let (id_tx, id) = watch::channel(sysex_id);
         let (busy_tx, busy) = watch::channel(None);
-        let (ports_tx, ports) = watch::channel(0u64);
         let (other, _) = broadcast::channel(1024);
         let card = Arc::new(AtomicU64::new(0));
         let task = Task {
@@ -274,9 +290,8 @@ impl Session {
             cfg,
             id: sysex_id,
             id_tx,
-            health_tx,
+            state_tx,
             busy_tx,
-            ports_tx,
             other: other.clone(),
             last_write: None,
             long_next: false,
@@ -287,9 +302,8 @@ impl Session {
         tokio::spawn(task.run());
         Session {
             jobs,
-            ports,
             attach,
-            health,
+            state,
             busy,
             id,
             other,
@@ -303,12 +317,6 @@ impl Session {
     /// queue runs one request at a time.
     pub(crate) fn card_changes(&self) -> u64 {
         self.card.load(Ordering::SeqCst)
-    }
-
-    /// Counts the times new ports were attached: a change means the NT went
-    /// away and came back, even if its health never showed it.
-    pub(crate) fn watch_ports(&self) -> watch::Receiver<u64> {
-        self.ports.clone()
     }
 
     /// Give a session whose NT went away the ports of its return. Requests
@@ -355,8 +363,24 @@ impl Session {
         req: Request,
         prio: Priority,
     ) -> oneshot::Receiver<Result<Reply, SessionError>> {
+        self.submit_notifying(req, prio, None)
+    }
+
+    /// Like `submit`, but runs `on_sent` once the request has been written on
+    /// the MIDI output even if the caller drops the reply receiver afterwards.
+    pub(crate) fn submit_notifying(
+        &self,
+        req: Request,
+        prio: Priority,
+        on_sent: Option<OnSent>,
+    ) -> oneshot::Receiver<Result<Reply, SessionError>> {
         let (done, rx) = oneshot::channel();
-        if let Err(e) = self.jobs.send(Job { req, prio, done }) {
+        if let Err(e) = self.jobs.send(Job {
+            req,
+            prio,
+            done,
+            on_sent,
+        }) {
             let _ = e.0.done.send(Err(SessionError::Closed));
         }
         rx
@@ -374,11 +398,11 @@ impl Session {
     }
 
     pub fn health(&self) -> Health {
-        *self.health.borrow()
+        self.state.borrow().health
     }
 
-    pub(crate) fn watch_health(&self) -> watch::Receiver<Health> {
-        self.health.clone()
+    pub(crate) fn watch_state(&self) -> watch::Receiver<SessionState> {
+        self.state.clone()
     }
 
     /// Messages from the NT that answered no request: CCs, notes, clock, and
@@ -425,9 +449,7 @@ struct Task {
     id: u8,
     id_tx: watch::Sender<u8>,
     busy_tx: watch::Sender<Option<std::time::SystemTime>>,
-    health_tx: watch::Sender<Health>,
-    /// Bumped each time new ports are attached.
-    ports_tx: watch::Sender<u64>,
+    state_tx: watch::Sender<SessionState>,
     other: broadcast::Sender<MidiMessage>,
     last_write: Option<Instant>,
     long_next: bool,
@@ -470,6 +492,11 @@ impl Task {
                 self.run_job(job).await;
                 continue;
             }
+            // Deliver any messages that arrived in the same USB chunk after
+            // the last job's reply before going idle.
+            while let Some(m) = self.pending.pop_front() {
+                self.unsolicited(m);
+            }
             let unresponsive = self.health() == Health::Unresponsive;
             let ping_at = self.last_ping + self.cfg.ping_interval;
             tokio::select! {
@@ -505,12 +532,12 @@ impl Task {
     }
 
     fn health(&self) -> Health {
-        *self.health_tx.borrow()
+        self.state_tx.borrow().health
     }
 
     /// New ports: whatever was waiting on the old ones fails as absent, and
-    /// watchers of `ports` learn of the new connection even if they never
-    /// saw the session closed (a reboot takes the NT away for ~250 ms).
+    /// watchers of `state` learn of the new connection atomically even if they
+    /// never saw the session closed (a reboot takes the NT away for ~250 ms).
     fn reattach(&mut self, port: Port) {
         self.fail_queued(SessionError::Closed, true);
         // Away, the card may have changed (USB storage, another host).
@@ -528,17 +555,29 @@ impl Task {
         self.last_ping = Instant::now();
         self.busy_tx.send_replace(None);
         info!(sysex_id = self.id, "NT ports attached again");
-        self.ports_tx.send_modify(|n| *n += 1);
-        self.set_health(Health::Responsive);
+        self.state_tx.send_modify(|cur| {
+            if cur.health != Health::Responsive {
+                info!(
+                    from = ?cur.health,
+                    to = ?Health::Responsive,
+                    sysex_id = self.id,
+                    "NT health changed"
+                );
+            }
+            cur.health = Health::Responsive;
+            cur.transition += 1;
+            cur.ports += 1;
+        });
     }
 
     fn set_health(&self, h: Health) {
-        self.health_tx.send_if_modified(|cur| {
-            if *cur == h {
+        self.state_tx.send_if_modified(|cur| {
+            if cur.health == h {
                 return false;
             }
-            info!(from = ?*cur, to = ?h, sysex_id = self.id, "NT health changed");
-            *cur = h;
+            info!(from = ?cur.health, to = ?h, sysex_id = self.id, "NT health changed");
+            cur.health = h;
+            cur.transition += 1;
             true
         });
     }
@@ -790,7 +829,7 @@ impl Task {
         self.send_bytes(None, bytes, true).await
     }
 
-    async fn run_job(&mut self, job: Job) {
+    async fn run_job(&mut self, mut job: Job) {
         if job.done.is_closed() {
             debug!("request dropped by its client before it was sent");
             return;
@@ -798,8 +837,12 @@ impl Task {
         let result = match job.req.kind {
             Kind::SetId(id) => {
                 let id = id & 0x7F;
-                self.id = id;
-                self.id_tx.send_replace(id);
+                if self.health() == Health::Unresponsive {
+                    self.recovered(id);
+                } else {
+                    self.id = id;
+                    self.id_tx.send_replace(id);
+                }
                 Ok(Reply::default())
             }
             Kind::Probe { id, timeout } => {
@@ -815,13 +858,25 @@ impl Task {
                 payload,
                 tunnel,
             } => {
-                let r = self.run_normal(cmd, &payload, tunnel).await;
+                let mut sent = false;
+                let r = self.run_normal(cmd, &payload, tunnel, &mut sent).await;
+                if sent && let Some(f) = job.on_sent.take() {
+                    f();
+                }
                 if sd::is_remount_ok(cmd, &payload, r.as_ref().ok().and_then(Reply::payload)) {
                     self.hold_until = Some(Instant::now() + self.cfg.remount_settle);
                 }
                 r
             }
-            Kind::Raw(bytes) => self.send_raw(&bytes).await.map(|_| Reply::default()),
+            Kind::Raw(bytes) => {
+                let r = self.send_raw(&bytes).await.map(|_| Reply::default());
+                if r.is_ok()
+                    && let Some(f) = job.on_sent.take()
+                {
+                    f();
+                }
+                r
+            }
         };
         let _ = job.done.send(result);
     }
@@ -839,6 +894,7 @@ impl Task {
         cmd: u8,
         payload: &[u8],
         tunnel: bool,
+        sent: &mut bool,
     ) -> Result<Reply, SessionError> {
         if codec::is_forbidden(cmd, payload) {
             return Err(SessionError::Refused("reboot to bootloader"));
@@ -861,6 +917,7 @@ impl Task {
         for attempt in 1..=attempts {
             self.send(id, cmd, payload, class == ReplyClass::None)
                 .await?;
+            *sent = true;
             if !card_bumped && sd::changes_card(cmd, payload) {
                 self.card.fetch_add(1, Ordering::SeqCst);
                 card_bumped = true;
@@ -1246,10 +1303,10 @@ pub(crate) mod tests {
                 .is_err()
         );
         alive.store(true, std::sync::atomic::Ordering::SeqCst);
-        let mut h = s.watch_health();
+        let mut h = s.watch_state();
         tokio::time::timeout(
             Duration::from_secs(5),
-            h.wait_for(|h| *h == Health::Responsive),
+            h.wait_for(|s| s.health == Health::Responsive),
         )
         .await
         .unwrap()
@@ -1279,10 +1336,10 @@ pub(crate) mod tests {
                 .await
                 .is_err()
         );
-        let mut h = s.watch_health();
+        let mut h = s.watch_state();
         tokio::time::timeout(
             Duration::from_secs(10),
-            h.wait_for(|h| *h == Health::Responsive),
+            h.wait_for(|s| s.health == Health::Responsive),
         )
         .await
         .unwrap()
@@ -1860,11 +1917,11 @@ pub(crate) mod tests {
         });
         let version = || session.request(Request::new(0x22, &[]), Priority::Client);
         assert!(version().await.is_ok());
-        let mut health = session.watch_health();
+        let mut state = session.watch_state();
         nt.unplug();
         tokio::time::timeout(
             Duration::from_secs(5),
-            health.wait_for(|h| *h == Health::Closed),
+            state.wait_for(|s| s.health == Health::Closed),
         )
         .await
         .expect("absent")
@@ -1873,7 +1930,7 @@ pub(crate) mod tests {
         nt.replug();
         tokio::time::timeout(
             Duration::from_secs(5),
-            health.wait_for(|h| *h == Health::Responsive),
+            state.wait_for(|s| s.health == Health::Responsive),
         )
         .await
         .expect("back")
@@ -1892,15 +1949,16 @@ pub(crate) mod tests {
         });
         let version = || session.request(Request::new(0x22, &[]), Priority::Client);
         assert!(version().await.is_ok());
-        let mut ports = session.watch_ports();
+        let mut state = session.watch_state();
         // Idle, old input still open: the attach is taken at once.
         nt.replug();
-        tokio::time::timeout(Duration::from_secs(5), ports.changed())
+        tokio::time::timeout(Duration::from_secs(5), state.changed())
             .await
             .expect("new ports seen")
             .unwrap();
-        assert_eq!(*ports.borrow(), 1);
-        assert_eq!(session.health(), Health::Responsive);
+        let cur = *state.borrow();
+        assert_eq!(cur.ports, 1);
+        assert_eq!(cur.health, Health::Responsive);
         assert!(version().await.is_ok(), "requests go to the new ports");
     }
 
@@ -1953,5 +2011,92 @@ pub(crate) mod tests {
             sd::parse_download(reply.payload().unwrap()),
             Some(vec![0x41])
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn trailing_cc_in_same_chunk_as_reply_is_delivered_when_idle() {
+        let (session, _nt) = fake(0, SessionConfig::default(), |id, cmd, _, _| {
+            if cmd == 0x22 {
+                let mut combined = codec::build(id, 0x32, b"v1.21.0\0");
+                combined.extend_from_slice(&[0xB0, 7, 100]);
+                vec![(Duration::ZERO, combined)]
+            } else {
+                vec![]
+            }
+        });
+        let mut other = session.subscribe();
+        assert!(
+            session
+                .request(Request::new(0x22, &[]), Priority::Client)
+                .await
+                .is_ok()
+        );
+        let msg = tokio::time::timeout(Duration::from_millis(100), other.recv())
+            .await
+            .expect("trailing CC must not be stranded in pending")
+            .unwrap();
+        assert_eq!(msg, MidiMessage::Short(vec![0xB0, 7, 100]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn set_sysex_id_recovers_from_unresponsive_health() {
+        let (session, _nt) = fake(3, SessionConfig::default(), |id, cmd, _, _| {
+            if cmd == 0x22 && id == 3 {
+                now(3, 0x32, b"v1.21.0\0")
+            } else {
+                vec![]
+            }
+        });
+        // Session starts at ID 0 while NT is at ID 3: a read marks it unresponsive.
+        assert!(matches!(
+            session
+                .request(Request::new(0x60, &[]), Priority::Client)
+                .await,
+            Err(SessionError::Unresponsive)
+        ));
+        assert_eq!(session.health(), Health::Unresponsive);
+        // Switching to the probed ID restores Responsive health.
+        session.set_sysex_id(3).await.unwrap();
+        assert_eq!(session.health(), Health::Responsive);
+        assert!(
+            session
+                .request(Request::new(0x22, &[]), Priority::Client)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_notifying_fires_once_sent_even_if_caller_drops_reply() {
+        let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (session, _nt) = fake(0, SessionConfig::default(), |id, cmd, _, _| match cmd {
+            0x22 => vec![(Duration::from_millis(50), codec::build(id, 0x32, b"v1\0"))],
+            _ => vec![],
+        });
+        // Refused request never sends and never fires on_sent.
+        let f = fired.clone();
+        let rx = session.submit_notifying(
+            Request::tunnel(0x7F, &[0x7F]),
+            Priority::Client,
+            Some(Box::new(move || {
+                f.fetch_add(1, Ordering::SeqCst);
+            })),
+        );
+        assert!(matches!(rx.await.unwrap(), Err(SessionError::Refused(_))));
+        assert_eq!(fired.load(Ordering::SeqCst), 0);
+
+        // Request dropped after being sent on the wire still fires on_sent.
+        let f = fired.clone();
+        let rx = session.submit_notifying(
+            Request::tunnel(0x22, &[]),
+            Priority::Client,
+            Some(Box::new(move || {
+                f.fetch_add(1, Ordering::SeqCst);
+            })),
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        drop(rx);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
     }
 }

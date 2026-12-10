@@ -155,47 +155,18 @@ fn memory_request(
     guid: &str,
     specs: &[i32],
 ) -> Result<Vec<i32>, ToolError> {
-    if guid.len() != 4 || !guid.bytes().all(|b| (0x20..0x7F).contains(&b)) {
-        return Err(invalid("a GUID is four characters"));
-    }
-    let Some(entry) = library.iter().find(|a| a.guid == guid) else {
-        return Err(ToolError::new(
-            code::NOT_FOUND,
-            format!("no algorithm with GUID \"{guid}\"; see list_algorithms"),
-        ));
-    };
+    let entry = crate::view::algorithm(library, guid)?;
     if entry.is_plugin && !entry.is_loaded {
         return Err(invalid(format!(
             "{} is a plug-in the NT has not loaded, and the NT sizes only loaded algorithms; add_algorithm loads it",
             entry.name
         )));
     }
-    let n = entry.specifications.len();
-    if specs.len() > n.min(3) {
-        return Err(invalid(match n {
-            0 => format!("{} takes no specifications", entry.name),
-            _ if n > 3 => "the NT takes at most three specifications here".to_string(),
-            _ => format!("{} takes {n} specifications", entry.name),
-        }));
-    }
-    let full: Vec<i32> = entry
-        .specifications
-        .iter()
-        .take(3)
-        .enumerate()
-        .map(|(i, s)| specs.get(i).copied().unwrap_or(s.default))
-        .collect();
-    for (v, s) in full.iter().zip(&entry.specifications) {
-        if !(s.min..=s.max).contains(v) {
-            let what = if s.name.is_empty() {
-                "specification"
-            } else {
-                &s.name
-            };
-            return Err(invalid(format!("{what} must be {}–{}", s.min, s.max)));
-        }
-    }
-    Ok(full)
+    crate::view::resolve_specifications(
+        entry,
+        Some(specs),
+        crate::view::SpecPolicy::PrefixWithDefaults { max: 3 },
+    )
 }
 
 /// `check_memory`: would this algorithm, with these specifications, fit?

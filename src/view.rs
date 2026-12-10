@@ -3,7 +3,7 @@
 //! structured errors. Pure functions over the model; no I/O.
 
 use crate::model::{Changes, NtModel, Slot, Source};
-use crate::protocol::{io, unit};
+use crate::protocol::{LibraryEntry, io, unit};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -321,12 +321,98 @@ fn io_role(flags: u8) -> Option<&'static str> {
     }
 }
 
-fn mapping_json(s: &Slot, number: u16) -> Option<Value> {
-    let mut m = serde_json::to_value(s.mappings.get(&number)?).ok()?;
-    if let Some(o) = m.as_object_mut() {
+/// Look up an algorithm by its 4-character printable-ASCII GUID.
+pub(crate) fn algorithm<'a>(
+    library: &'a [LibraryEntry],
+    guid: &str,
+) -> Result<&'a LibraryEntry, ToolError> {
+    if guid.len() != 4 || !guid.bytes().all(|b| (0x20..0x7F).contains(&b)) {
+        return Err(ToolError::new(code::INVALID, "a GUID is four characters"));
+    }
+    library.iter().find(|a| a.guid == guid).ok_or_else(|| {
+        ToolError::new(
+            code::NOT_FOUND,
+            format!("no algorithm with GUID \"{guid}\"; see list_algorithms"),
+        )
+    })
+}
+
+/// How an algorithm's specification list is validated against its library entry.
+pub(crate) enum SpecPolicy {
+    /// Must match `entry.specifications.len()` (or use all defaults if `None`).
+    Exact,
+    /// Prefix of up to `max` specs; omitted trailing specs take their defaults.
+    PrefixWithDefaults { max: usize },
+}
+
+/// Resolve and range-check specification values against `entry`.
+pub(crate) fn resolve_specifications(
+    entry: &LibraryEntry,
+    specs: Option<&[i32]>,
+    policy: SpecPolicy,
+) -> Result<Vec<i32>, ToolError> {
+    let n = entry.specifications.len();
+    let resolved = match policy {
+        SpecPolicy::Exact => {
+            let full = match specs {
+                Some(s) => s.to_vec(),
+                None => entry.specifications.iter().map(|s| s.default).collect(),
+            };
+            if full.len() != n {
+                return Err(ToolError::new(
+                    code::INVALID,
+                    format!("{} takes {n} specifications", entry.name),
+                ));
+            }
+            full
+        }
+        SpecPolicy::PrefixWithDefaults { max } => {
+            let given = specs.unwrap_or(&[]);
+            if given.len() > n.min(max) {
+                return Err(ToolError::new(
+                    code::INVALID,
+                    match n {
+                        0 => format!("{} takes no specifications", entry.name),
+                        _ if n > max => format!("the NT takes at most {max} specifications here"),
+                        _ => format!("{} takes {n} specifications", entry.name),
+                    },
+                ));
+            }
+            entry
+                .specifications
+                .iter()
+                .take(max)
+                .enumerate()
+                .map(|(i, s)| given.get(i).copied().unwrap_or(s.default))
+                .collect()
+        }
+    };
+    for (v, s) in resolved.iter().zip(&entry.specifications) {
+        if !(s.min..=s.max).contains(v) {
+            let what = if s.name.is_empty() {
+                "specification"
+            } else {
+                &s.name
+            };
+            return Err(ToolError::new(
+                code::INVALID,
+                format!("{what} must be {}–{}", s.min, s.max),
+            ));
+        }
+    }
+    Ok(resolved)
+}
+
+pub(crate) fn mapping_value(m: &crate::protocol::Mapping) -> Value {
+    let mut v = serde_json::to_value(m).unwrap_or(Value::Null);
+    if let Some(o) = v.as_object_mut() {
         o.remove("raw");
     }
-    Some(m)
+    v
+}
+
+pub(crate) fn mapping_json(s: &Slot, number: u16) -> Option<Value> {
+    Some(mapping_value(s.mappings.get(&number)?))
 }
 
 /// One parameter: compact, or with `detail` its whole definition.
@@ -419,8 +505,16 @@ pub fn preset(model: &NtModel) -> Value {
     })
 }
 
-/// `show_slot`: the slot and a page of its parameters.
-pub fn slot_view(model: &NtModel, index: usize, s: &Slot, detail: bool, paging: Paging) -> Value {
+/// `show_slot`: resolve the slot (checking `expect`) and return a page of its
+/// parameters.
+pub fn slot_view(
+    model: &NtModel,
+    index: usize,
+    expect: Option<&Expect>,
+    detail: bool,
+    paging: Paging,
+) -> Result<Value, ToolError> {
+    let s = slot(model, index, expect)?;
     let numbers: Vec<u16> = (0..s.shape.parameters.len() as u16).collect();
     let (parameters, info) = paging.page(numbers, |n| parameter_json(model, s, n, detail));
     let mut v = slot_summary(model, index, s);
@@ -433,11 +527,19 @@ pub fn slot_view(model: &NtModel, index: usize, s: &Slot, detail: bool, paging: 
             v["visual_style"] = json!(style);
         }
     }
-    v
+    Ok(v)
 }
 
-/// `show_parameter`.
-pub fn parameter_view(model: &NtModel, index: usize, s: &Slot, number: u16) -> Value {
+/// `show_parameter`: resolve slot (`expect`) and parameter reference and return
+/// its full definition and value.
+pub fn parameter_view(
+    model: &NtModel,
+    index: usize,
+    expect: Option<&Expect>,
+    pref: &ParamRef,
+) -> Result<Value, ToolError> {
+    let s = slot(model, index, expect)?;
+    let number = parameter(s, pref)?;
     let mut v = parameter_json(model, s, number, true);
     v["revision"] = json!(model.revision);
     v["slot"] = json!(index);
@@ -450,7 +552,7 @@ pub fn parameter_view(model: &NtModel, index: usize, s: &Slot, number: u16) -> V
     if let Some(page) = page {
         v["page"] = json!(page);
     }
-    v
+    Ok(v)
 }
 
 /// `search_parameters`: parameters whose name contains `query`.

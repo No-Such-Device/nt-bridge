@@ -647,8 +647,7 @@ impl NtMcp {
             detail,
         };
         self.read_fresh(a.nt.as_deref(), want, |m| {
-            let s = view::slot(m, a.slot, a.expect.as_ref())?;
-            Ok(view::slot_view(m, a.slot, s, detail, paging))
+            view::slot_view(m, a.slot, a.expect.as_ref(), detail, paging)
         })
         .await
     }
@@ -665,9 +664,7 @@ impl NtMcp {
             parameter: a.parameter.clone(),
         };
         self.read_fresh(a.nt.as_deref(), want, |m| {
-            let s = view::slot(m, a.slot, a.expect.as_ref())?;
-            let n = view::parameter(s, &a.parameter)?;
-            Ok(view::parameter_view(m, a.slot, s, n))
+            view::parameter_view(m, a.slot, a.expect.as_ref(), &a.parameter)
         })
         .await
     }

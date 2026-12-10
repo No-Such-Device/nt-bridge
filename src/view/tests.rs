@@ -228,8 +228,7 @@ fn preset_shows_only_renamed_buses() {
 #[test]
 fn slot_paging_and_detail() {
     let m = model();
-    let s = &m.preset.slots[0];
-    let v = slot_view(&m, 0, s, false, Paging::new(Some(2), Some(2), 64));
+    let v = slot_view(&m, 0, None, false, Paging::new(Some(2), Some(2), 64)).unwrap();
     assert_eq!(
         v["parameters_page"],
         json!({ "total": 6, "offset": 2, "next_offset": 4 })
@@ -238,7 +237,7 @@ fn slot_paging_and_detail() {
     assert_eq!(list.len(), 2);
     assert_eq!(list[0]["mapped"], true);
     assert_eq!(list[1]["disabled"], true);
-    let v = slot_view(&m, 0, s, true, Paging::new(None, None, 64));
+    let v = slot_view(&m, 0, None, true, Paging::new(None, None, 64)).unwrap();
     assert!(v["parameters_page"].get("next_offset").is_none());
     assert_eq!(v["parameter_list"][0]["enums"], json!(["Off", "On"]));
     assert_eq!(v["parameter_list"][1]["unit"], "BPM");
@@ -254,7 +253,17 @@ fn parameter_search_and_library() {
     assert_eq!(v["matches"][1]["slot_name"], "Carol Clock");
     let v = algorithms(&m, Some("lf"), Paging::new(None, None, 50));
     assert_eq!(v["algorithms"], json!([{ "guid": "lfo ", "name": "LFO" }]));
-    let v = parameter_view(&m, 0, &m.preset.slots[0], 1);
+    let v = parameter_view(
+        &m,
+        0,
+        None,
+        &ParamRef {
+            parameter: Some(1),
+            name: None,
+            occurrence: None,
+        },
+    )
+    .unwrap();
     assert_eq!(v["page"], "Common");
     assert_eq!(v["display"], "72.0 BPM");
 }

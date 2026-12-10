@@ -28,7 +28,7 @@ The disting NT allocates algorithm memory across **4 independent pools**:
 
 An algorithm fits only if **all four pools** have enough free memory (`fits: true`).
 - Call `check_memory(guid, specifications)` before adding or respecifying large algorithms (delays, loopers, granulators, convolvers, multisamples).
-- Note: the NT can only size **loaded** algorithms. Unloaded C++ plug-ins cannot be sized by `check_memory` until loaded (`add_algorithm` loads them automatically).
+- Note: the NT can only size **loaded** algorithms. Call `load_plugin(guid)` first to load an unloaded C++ plug-in and inspect its specifications before calling `check_memory` (or call `add_algorithm`, which loads it automatically).
 
 ## CPU Usage & Overload Recovery (`show_cpu`)
 

@@ -371,6 +371,7 @@ impl Tracker {
                 bytes,
                 overwrite,
             } => self.install_plugin(&filename, &bytes, overwrite).await?,
+            Edit::LoadPlugin { guid } => self.load_plugin(&guid).await?,
             Edit::RevertSettings => self.revert_settings(&source).await?,
             Edit::FocusParameter { slot, parameter } => {
                 let (n, name) = {

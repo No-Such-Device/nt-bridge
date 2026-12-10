@@ -368,6 +368,15 @@ pub struct InstallPluginArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct LoadPluginArgs {
+    /// NT name from list_nts. Optional when only one NT is connected.
+    pub nt: Option<String>,
+    /// Plug-in algorithm GUID from list_algorithms.
+    pub guid: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetMappingArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -974,6 +983,18 @@ impl NtMcp {
             crate::ops::remount(&e.session).await
         })
         .await
+    }
+
+    #[tool(
+        description = "Load a plug-in from the SD card into the NT's memory without adding it to the preset, so you can inspect its specifications or call check_memory first. Idempotent if already loaded. (add_algorithm also loads plug-ins automatically.)"
+    )]
+    pub async fn load_plugin(
+        &self,
+        Parameters(a): Parameters<LoadPluginArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let edit = Edit::LoadPlugin { guid: a.guid };
+        self.run_edit(a.nt.as_deref(), &ctx, None, edit).await
     }
 
     #[tool(

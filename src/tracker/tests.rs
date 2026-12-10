@@ -3705,3 +3705,57 @@ async fn negative_cv_delta_round_trips_through_set_mapping() {
         -40
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn load_plugin_loads_reveals_specs_is_idempotent_and_refuses_builtins() {
+    let sim = sim_with(vec![]);
+    sim.lock().unwrap().plugin_spec = Some((1, 4, 2));
+    let (h, nt) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+
+    // First call loads the plug-in via 0x38 and returns its newly revealed specifications.
+    let r = edit(
+        &h,
+        None,
+        Edit::LoadPlugin {
+            guid: "plug".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["guid"], "plug");
+    assert_eq!(r["loaded"], true);
+    assert_eq!(r["already_loaded"], false);
+    assert_eq!(r["specifications"][0]["default"], 2);
+    assert!(h.current().unwrap().library[2].is_loaded);
+    assert_eq!(h.current().unwrap().library[2].specifications.len(), 1);
+    let loads_before = nt.cmds().iter().filter(|&&c| c == 0x38).count();
+    assert_eq!(loads_before, 1);
+
+    // Second call is idempotent and does not re-send 0x38.
+    let r = edit(
+        &h,
+        None,
+        Edit::LoadPlugin {
+            guid: "plug".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["loaded"], true);
+    assert_eq!(r["already_loaded"], true);
+    assert_eq!(nt.cmds().iter().filter(|&&c| c == 0x38).count(), 1);
+
+    // Built-in algorithms are refused with guidance to use add_algorithm.
+    let e = edit(
+        &h,
+        None,
+        Edit::LoadPlugin {
+            guid: "clck".into(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "invalid_argument");
+    assert!(e.message.contains("add_algorithm"), "{}", e.message);
+}

@@ -87,7 +87,7 @@ connected (omit it when you have one):
 | Slot layout | `add_algorithm`, `remove_algorithm`, `move_algorithm`, `respecify_algorithm` |
 | Presets & busses | `new_preset`, `load_preset`, `save_preset`, `rename_preset`, `rename_bus`, `reset_bus_name`, `set_display_mode` |
 | Module controls | `show_screen`, `show_cpu`, `check_memory`, `remote_control`, `focus_parameter`, `wake`, `set_setting`, `revert_settings`, `send_tuning` |
-| MicroSD & plug-ins | `list_sd`, `read_sd_file`, `write_sd_file`, `delete_sd_file`, `make_sd_directory`, `rename_sd`, `remount_sd`, `install_plugin` |
+| MicroSD & plug-ins | `list_sd`, `read_sd_file`, `write_sd_file`, `delete_sd_file`, `make_sd_directory`, `rename_sd`, `remount_sd`, `load_plugin`, `install_plugin` |
 
 Edits modify RAM on the module and are confirmed by reading back from the
 hardware; call `save_preset` when you want to write the preset to the MicroSD

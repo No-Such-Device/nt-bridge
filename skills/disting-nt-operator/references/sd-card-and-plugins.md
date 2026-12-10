@@ -42,7 +42,7 @@ When using a single concatenated `.wav` in `/wavetables`, frame length per cycle
 ## C++ Plug-ins (`.o`)
 
 - Stored in `/programs/plug-ins/*.o` and scanned at boot or on `install_plugin` / rescan.
-- **Installing via MCP:** Use `install_plugin(filename: "my_plugin.o", base64: ..., overwrite: ...)`.
+- **Installing & loading via MCP:** Use `install_plugin(filename: "my_plugin.o", base64: ..., overwrite: ...)` to install, and `load_plugin(guid)` to load a plug-in into memory and inspect its specifications/memory before adding (or call `add_algorithm`, which loads it automatically).
 - **Rescan constraint:** The NT refuses to rescan plug-ins while the active preset uses *any* plug-in slot. Save the preset, call `new_preset`, call `install_plugin`, then reload the preset.
 - **Unloading:** Plug-ins cannot be unloaded individually except via reboot or `Settings > Plug-ins > Unload automatically` (which unloads plug-ins before loading another preset).
 

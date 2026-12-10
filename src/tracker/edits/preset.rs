@@ -113,6 +113,62 @@ impl Tracker {
         Some((exhausted, mem))
     }
 
+    /// Ensure a plug-in library entry is loaded on the NT (`0x38` if needed),
+    /// returning `(fresh_entry, did_load)`.
+    async fn ensure_plugin_loaded(
+        &mut self,
+        entry: crate::protocol::LibraryEntry,
+        fail_prefix: &str,
+    ) -> Result<(crate::protocol::LibraryEntry, bool), ToolError> {
+        // Live-check plug-in state: a preset load with "Unload automatically"
+        // can unload plug-ins, and an unloaded plug-in reports 0 specifications
+        // until 0x38 loads it.
+        let mut entry = self.refresh_library_entry(entry.index).await?;
+        if entry.is_loaded {
+            return Ok((entry, false));
+        }
+        self.send(wire::load_plugin(&entry.guid)?).await?;
+        self.settle(Until::Loaded(entry.index), SETTLE_LOAD).await?;
+        entry = self.refresh_library_entry(entry.index).await?;
+        if !entry.is_loaded {
+            return Err(not_confirmed(
+                format!(
+                    "{fail_prefix}{} did not load (check show_screen for any NT message)",
+                    entry.name
+                ),
+                json!({
+                    "guid": entry.guid,
+                    "name": entry.name,
+                    "loaded": false,
+                    "slots": self.slots_json(),
+                }),
+            ));
+        }
+        Ok((entry, true))
+    }
+
+    pub(super) async fn load_plugin(&mut self, guid: &str) -> Result<Value, ToolError> {
+        let entry = view::algorithm(&self.model_ref()?.library, guid)?.clone();
+        if !entry.is_plugin {
+            return Err(invalid(format!(
+                "{} (\"{}\") is a built-in algorithm, not a plug-in; use add_algorithm directly",
+                entry.name, entry.guid
+            )));
+        }
+        let (entry, did_load) = self.ensure_plugin_loaded(entry, "").await?;
+        let mut out = json!({
+            "guid": entry.guid,
+            "name": entry.name,
+            "loaded": true,
+            "already_loaded": !did_load,
+            "specifications": entry.specifications,
+        });
+        if let Some(f) = &entry.filename {
+            out["filename"] = json!(f);
+        }
+        Ok(out)
+    }
+
     pub(super) async fn add(
         &mut self,
         guid: &str,
@@ -132,20 +188,11 @@ impl Tracker {
         }
         let mut steps = Vec::new();
         if entry.is_plugin {
-            // Live-check plug-in state: a preset load with "Unload automatically"
-            // can unload plug-ins, and an unloaded plug-in reports 0 specifications
-            // until 0x38 loads it.
-            entry = self.refresh_library_entry(entry.index).await?;
-            if !entry.is_loaded {
-                self.send(wire::load_plugin(guid)?).await?;
-                self.settle(Until::Loaded(entry.index), SETTLE_LOAD).await?;
-                entry = self.refresh_library_entry(entry.index).await?;
-                if !entry.is_loaded {
-                    return Err(not_confirmed(
-                        format!("step \"load plug-in\" failed: {} did not load", entry.name),
-                        json!({ "slots": self.slots_json() }),
-                    ));
-                }
+            let (fresh, did_load) = self
+                .ensure_plugin_loaded(entry, "step \"load plug-in\" failed: ")
+                .await?;
+            entry = fresh;
+            if did_load {
                 steps.push("load plug-in");
             }
         }

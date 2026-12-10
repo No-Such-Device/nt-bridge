@@ -158,7 +158,7 @@ fn memory_request(
     let entry = crate::view::algorithm(library, guid)?;
     if entry.is_plugin && !entry.is_loaded {
         return Err(invalid(format!(
-            "{} is a plug-in the NT has not loaded, and the NT sizes only loaded algorithms; add_algorithm loads it",
+            "{} is a plug-in the NT has not loaded, and the NT sizes only loaded algorithms; call load_plugin first (or add_algorithm, which loads it automatically)",
             entry.name
         )));
     }

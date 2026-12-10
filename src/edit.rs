@@ -315,6 +315,11 @@ pub enum Edit {
         bytes: Vec<u8>,
         overwrite: bool,
     },
+    /// Load a plug-in into memory (`0x38`) without adding it to the preset, so
+    /// its specifications and memory requirements can be inspected first.
+    LoadPlugin {
+        guid: String,
+    },
 }
 
 impl Edit {

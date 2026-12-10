@@ -416,11 +416,70 @@ async fn screen_cpu_and_memory() {
     let c = cpu(&s).await.unwrap();
     assert_eq!(c["cores"], json!([40, 60]));
     assert_eq!(c["slots"], json!([3, 0, 12]));
-    let m = memory(&s, "clck", &[1]).await.unwrap();
+    let lib = library();
+    let m = memory(&s, &lib, "clck", &[1]).await.unwrap();
     assert_eq!(m["fits"], false, "SRAM has 10 free, 20 needed");
     assert_eq!(m["pools"]["dram"]["fits"], true);
-    assert!(memory(&s, "clck", &[70000]).await.is_err());
-    assert!(memory(&s, "clc", &[]).await.is_err());
+    assert_eq!(m["specifications"], json!([1]));
+    assert!(memory(&s, &lib, "clck", &[70000]).await.is_err());
+    assert!(memory(&s, &lib, "clc", &[]).await.is_err());
+}
+
+fn library() -> Vec<LibraryEntry> {
+    let entry =
+        |guid: &str, name: &str, specs: Vec<(i32, i32, i32)>, plugin, loaded| LibraryEntry {
+            index: 0,
+            guid: guid.into(),
+            name: name.into(),
+            specifications: specs
+                .into_iter()
+                .map(|(min, max, default)| crate::protocol::SpecificationInfo {
+                    name: "Channels".into(),
+                    min,
+                    max,
+                    default,
+                    kind: 0,
+                })
+                .collect(),
+            is_plugin: plugin,
+            is_loaded: loaded,
+            filename: None,
+        };
+    vec![
+        entry("clck", "Clock", vec![(1, 4, 1)], false, true),
+        entry(
+            "mix2",
+            "Mixer Stereo",
+            vec![(1, 12, 4), (0, 8, 1)],
+            false,
+            true,
+        ),
+        entry("Haar", "Haar", vec![], false, true),
+        entry("SLF2", "Shape LFO", vec![], true, false),
+    ]
+}
+
+#[test]
+fn memory_requests_are_checked_against_the_library() {
+    let lib = library();
+    // Left-out specifications take the algorithm's defaults, not 0.
+    assert_eq!(memory_request(&lib, "clck", &[]).unwrap(), vec![1]);
+    assert_eq!(memory_request(&lib, "mix2", &[2]).unwrap(), vec![2, 1]);
+    assert_eq!(
+        memory_request(&lib, "Haar", &[]).unwrap(),
+        Vec::<i32>::new()
+    );
+    // Unknown GUIDs and unloaded plug-ins are refused before the NT is asked.
+    let e = memory_request(&lib, "zzzz", &[]).unwrap_err();
+    assert_eq!(e.code, code::NOT_FOUND);
+    let e = memory_request(&lib, "SLF2", &[]).unwrap_err();
+    assert_eq!(e.code, code::INVALID);
+    assert!(e.message.contains("add_algorithm"), "{}", e.message);
+    // Out of range, or more than the algorithm takes.
+    let e = memory_request(&lib, "clck", &[99]).unwrap_err();
+    assert_eq!(e.message, "Channels must be 1–4");
+    assert!(memory_request(&lib, "clck", &[1, 1]).is_err());
+    assert!(memory_request(&lib, "Haar", &[1]).is_err());
 }
 
 #[tokio::test]

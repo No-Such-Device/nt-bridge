@@ -209,7 +209,8 @@ pub struct MemoryArgs {
     pub nt: Option<String>,
     /// Algorithm GUID from list_algorithms.
     pub guid: String,
-    /// Up to three specification values; omitted ones are 0.
+    /// Up to three specification values, as list_algorithms gives their
+    /// ranges; omitted ones take the algorithm's defaults.
     #[serde(default)]
     pub specifications: Vec<i32>,
 }
@@ -691,8 +692,12 @@ impl NtMcp {
         description = "Would this algorithm, with these specifications, fit in the NT's memory now? Shows total, used, free and required memory for each pool (SRAM, DRAM, DTC, ITC)."
     )]
     pub async fn check_memory(&self, Parameters(a): Parameters<MemoryArgs>) -> CallToolResult {
+        let library = match self.registry.find(a.nt.as_deref()).and_then(|e| e.model()) {
+            Ok(m) => m.library.clone(),
+            Err(e) => return reply(Err(e)),
+        };
         self.operate(a.nt.as_deref(), |s| async move {
-            crate::ops::memory(&s, &a.guid, &a.specifications).await
+            crate::ops::memory(&s, &library, &a.guid, &a.specifications).await
         })
         .await
     }

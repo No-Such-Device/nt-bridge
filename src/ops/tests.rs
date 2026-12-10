@@ -592,6 +592,28 @@ async fn a_file_is_read_in_pieces_from_one_download() {
     .unwrap();
     assert_eq!(piece(&v), [0; 4]);
 
+    // An overwrite of the same size, sent through the NT's session (as a
+    // tunnel client's or save_preset's would be), is never served stale.
+    let newer: Vec<u8> = data.iter().map(|b| b ^ 0xFF).collect();
+    write(&s, "/presets/a.bin", &newer, true, 1 << 20)
+        .await
+        .unwrap();
+    let v = read_range(
+        &s,
+        &cache,
+        "nt",
+        "/presets/a.bin",
+        1 << 20,
+        Piece {
+            offset: 0,
+            length: Some(8),
+            as_text: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(piece(&v), newer[..8]);
+
     // At the end: nothing more. Past it, or a bad length: refused.
     let v = read_range(
         &s,
@@ -671,6 +693,31 @@ async fn text_pieces_end_on_a_whole_character() {
     let e = read(3, 2).await.unwrap_err();
     assert!(e.message.contains("too short"), "{}", e.message);
 
+    // A file that is not UTF-8 is refused whole, whichever piece is asked
+    // for: one starting with a continuation byte, or a cut-off character.
+    write(&s, "/presets/c.bin", &[0x80, 0x41], false, 1 << 20)
+        .await
+        .unwrap();
+    write(&s, "/presets/d.bin", &[0xE2, 0x82, 0xFF], false, 1 << 20)
+        .await
+        .unwrap();
+    for (path, length) in [("/presets/c.bin", None), ("/presets/d.bin", Some(2))] {
+        let e = read_range(
+            &s,
+            &cache,
+            "nt",
+            path,
+            1 << 20,
+            Piece {
+                offset: 0,
+                length,
+                as_text: true,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(e.message.contains("not UTF-8"), "{path}: {}", e.message);
+    }
     write(&s, "/presets/b.bin", &[0x66, 0xFF, 0x66], false, 1 << 20)
         .await
         .unwrap();

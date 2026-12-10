@@ -285,7 +285,9 @@ async fn download(session: &Session, path: &str, entry: &Entry) -> Result<Vec<u8
 }
 
 /// The last file `read_sd_file` downloaded, so that reading it a piece at
-/// a time downloads it once. Shared by every MCP session.
+/// a time downloads it once. Shared by every MCP session. A copy is used
+/// only while the card lists the file unchanged and the NT's session has
+/// sent nothing that may change the card since it was made.
 #[derive(Default)]
 pub struct FileCache(std::sync::Mutex<Option<Cached>>);
 
@@ -294,31 +296,35 @@ struct Cached {
     path: String,
     size: u64,
     modified: Option<String>,
+    card: u64,
     bytes: std::sync::Arc<Vec<u8>>,
 }
 
 impl FileCache {
-    /// Forget the file: the Bridge changed something on the card.
-    pub fn clear(&self) {
-        *self.0.lock().unwrap() = None;
-    }
-
-    fn get(&self, nt: &str, path: &str, entry: &Entry) -> Option<std::sync::Arc<Vec<u8>>> {
+    fn get(
+        &self,
+        nt: &str,
+        path: &str,
+        entry: &Entry,
+        card: u64,
+    ) -> Option<std::sync::Arc<Vec<u8>>> {
         let c = self.0.lock().unwrap();
         let c = c.as_ref()?;
         (c.nt == nt
             && c.path.eq_ignore_ascii_case(path)
             && c.size == entry.size
-            && c.modified == entry.modified)
+            && c.modified == entry.modified
+            && c.card == card)
             .then(|| c.bytes.clone())
     }
 
-    fn put(&self, nt: &str, path: &str, entry: &Entry, bytes: std::sync::Arc<Vec<u8>>) {
+    fn put(&self, nt: &str, path: &str, entry: &Entry, card: u64, bytes: std::sync::Arc<Vec<u8>>) {
         *self.0.lock().unwrap() = Some(Cached {
             nt: nt.to_string(),
             path: path.to_string(),
             size: entry.size,
             modified: entry.modified.clone(),
+            card,
             bytes,
         });
     }
@@ -337,9 +343,9 @@ pub const READ_MAX: usize = 64 << 10;
 pub const READ_DEFAULT: usize = 32 << 10;
 
 /// `read_sd_file`: `length` bytes from `offset`. The file is downloaded
-/// whole and kept, so the next piece comes from the Bridge, as long as the
-/// card still lists it with the same size and date stamp. With `as_text`
-/// the piece ends before a character the length would cut.
+/// whole and kept (see [`FileCache`]), so the next piece comes from the
+/// Bridge. With `as_text` the file must be UTF-8 throughout, and the piece
+/// ends before a character the length would cut.
 pub async fn read_range(
     session: &Session,
     cache: &FileCache,
@@ -353,6 +359,12 @@ pub async fn read_range(
         length,
         as_text,
     } = piece;
+    let length = length.unwrap_or(READ_DEFAULT);
+    if !(1..=READ_MAX).contains(&length) {
+        return Err(invalid(format!("length is 1 to {READ_MAX}")));
+    }
+    check_path(path)?;
+    let card = session.card_changes();
     let entry = file_entry(session, path, max).await?;
     let size = entry.size as usize;
     if offset > size {
@@ -360,49 +372,45 @@ pub async fn read_range(
             "offset {offset} is past the end ({size} bytes)"
         )));
     }
-    let length = length.unwrap_or(READ_DEFAULT);
-    if !(1..=READ_MAX).contains(&length) {
-        return Err(invalid(format!("length is 1 to {READ_MAX}")));
-    }
-    let bytes = match cache.get(nt, path, &entry) {
-        Some(b) => b,
-        None => {
-            let b = std::sync::Arc::new(download(session, path, &entry).await?);
-            cache.put(nt, path, &entry, b.clone());
-            b
-        }
-    };
-    let mut end = (offset + length).min(size);
     let mut out = json!({ "path": path, "size": size, "offset": offset });
     if let Some(m) = &entry.modified {
         out["modified"] = json!(m);
     }
+    // Nothing left to send: no need to download (text must still be
+    // checked, unless there is none).
+    if offset == size && (!as_text || size == 0) {
+        out[if as_text { "text" } else { "base64" }] = json!("");
+        out["length"] = json!(0);
+        return Ok(out);
+    }
+    let bytes = match cache.get(nt, path, &entry, card) {
+        Some(b) => b,
+        None => {
+            let b = std::sync::Arc::new(download(session, path, &entry).await?);
+            if session.card_changes() == card {
+                cache.put(nt, path, &entry, card, b.clone());
+            }
+            b
+        }
+    };
+    let mut end = offset.saturating_add(length).min(size);
     if as_text {
-        let piece = &bytes[offset..end];
-        let text = match std::str::from_utf8(piece) {
-            Ok(t) => t,
-            // A character cut by the end of the piece: stop before it.
-            Err(e) if e.error_len().is_none() && end < size => {
-                if e.valid_up_to() == 0 {
-                    return Err(invalid(format!(
-                        "length {length} is too short for the character at offset {offset}"
-                    )));
-                }
-                end = offset + e.valid_up_to();
-                std::str::from_utf8(&bytes[offset..end]).expect("valid up to here")
-            }
-            Err(e) if e.valid_up_to() == 0 && piece[0] & 0xC0 == 0x80 => {
-                return Err(invalid(format!(
-                    "offset {offset} is inside a character; use the next_offset a reply gave"
-                )));
-            }
-            Err(_) => {
-                return Err(invalid(
-                    "the file is not UTF-8 text; read it without as_text",
-                ));
-            }
-        };
-        out["text"] = json!(text);
+        let full = std::str::from_utf8(&bytes)
+            .map_err(|_| invalid("the file is not UTF-8 text; read it without as_text"))?;
+        if !full.is_char_boundary(offset) {
+            return Err(invalid(format!(
+                "offset {offset} is inside a character; use the next_offset a reply gave"
+            )));
+        }
+        while !full.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == offset && offset < size {
+            return Err(invalid(format!(
+                "length {length} is too short for the character at offset {offset}"
+            )));
+        }
+        out["text"] = json!(&full[offset..end]);
     } else {
         out["base64"] = json!(b64(&bytes[offset..end]));
     }

@@ -5,6 +5,8 @@
 use crate::codec::{self, Discard, Expect, Framer, MidiMessage, ReplyClass};
 use crate::sd;
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout_at};
@@ -212,6 +214,8 @@ pub struct Session {
     busy: watch::Receiver<Option<std::time::SystemTime>>,
     id: watch::Receiver<u8>,
     other: broadcast::Sender<MidiMessage>,
+    /// Counts requests that may change the SD card, whoever sent them.
+    card: Arc<AtomicU64>,
 }
 
 impl Session {
@@ -229,7 +233,9 @@ impl Session {
         let (busy_tx, busy) = watch::channel(None);
         let (ports_tx, ports) = watch::channel(0u64);
         let (other, _) = broadcast::channel(1024);
+        let card = Arc::new(AtomicU64::new(0));
         let task = Task {
+            card: card.clone(),
             out,
             input,
             input_closed: false,
@@ -262,7 +268,16 @@ impl Session {
             busy,
             id,
             other,
+            card,
         }
+    }
+
+    /// Counts the requests sent so far that may change the SD card (saves,
+    /// uploads, deletes, renames, remounts, reboots) from any client, and
+    /// the NT's returns. A file read with no change since is current: the
+    /// queue runs one request at a time.
+    pub fn card_changes(&self) -> u64 {
+        self.card.load(Ordering::SeqCst)
     }
 
     /// Counts the times new ports were attached: a change means the NT went
@@ -349,6 +364,7 @@ enum Wait {
 }
 
 struct Task {
+    card: Arc<AtomicU64>,
     out: Box<dyn MidiOut>,
     input: mpsc::UnboundedReceiver<Vec<u8>>,
     input_closed: bool,
@@ -437,6 +453,8 @@ impl Task {
     fn reattach(&mut self, out: Box<dyn MidiOut>, input: mpsc::UnboundedReceiver<Vec<u8>>) {
         self.set_health(Health::Closed);
         self.fail_queued(SessionError::Closed, true);
+        // Away, the card may have changed (USB storage, another host).
+        self.card.fetch_add(1, Ordering::SeqCst);
         self.out = out;
         self.input = input;
         self.input_closed = false;
@@ -706,6 +724,9 @@ impl Task {
                 payload,
                 tunnel,
             } => {
+                if sd::changes_card(cmd, &payload) {
+                    self.card.fetch_add(1, Ordering::SeqCst);
+                }
                 let r = self.run_normal(cmd, &payload, tunnel).await;
                 let remounted = cmd == 0x7A
                     && payload.first() == Some(&sd::op::REMOUNT)

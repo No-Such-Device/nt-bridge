@@ -35,6 +35,20 @@ fn path_bytes(path: &str) -> Vec<u8> {
     d
 }
 
+/// Whether a request may change what the SD card holds: a preset save,
+/// an SD delete, upload, rename, remount or new directory, or a reboot
+/// (which may enter USB mass storage).
+pub fn changes_card(cmd: u8, payload: &[u8]) -> bool {
+    match cmd {
+        0x36 | 0x7F => true,
+        0x7A => matches!(
+            payload.first(),
+            Some(&(op::DELETE | op::UPLOAD | op::RENAME | op::REMOUNT | op::MKDIR))
+        ),
+        _ => false,
+    }
+}
+
 pub fn list(path: &str) -> Vec<u8> {
     request(op::LIST, path.as_bytes())
 }

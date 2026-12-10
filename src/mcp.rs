@@ -757,7 +757,6 @@ impl NtMcp {
         description = "Write a file to the NT's SD card from `text` or `base64`. Refused if the file exists, unless `overwrite`. Confirmed by the size the NT then lists."
     )]
     pub async fn write_sd_file(&self, Parameters(a): Parameters<WriteSdArgs>) -> CallToolResult {
-        self.files.clear();
         let max = self.max_file;
         let bytes = match (a.text, a.base64) {
             (Some(t), None) => t.into_bytes(),
@@ -788,7 +787,6 @@ impl NtMcp {
         description = "Delete a file, or an empty directory, from the NT's SD card. Confirmed by it no longer being listed."
     )]
     pub async fn delete_sd_file(&self, Parameters(a): Parameters<SdPathArgs>) -> CallToolResult {
-        self.files.clear();
         self.operate(a.nt.as_deref(), |s| async move {
             crate::ops::delete(&s, &a.path).await
         })
@@ -809,7 +807,6 @@ impl NtMcp {
         description = "Rename or move a file or directory on the NT's SD card. `to` may be in another directory that exists. Refused if `to` exists, unless only the case of the name changes. Renaming a preset, sample or plug-in the NT is using is not prevented. Confirmed by the listings."
     )]
     pub async fn rename_sd(&self, Parameters(a): Parameters<RenameSdArgs>) -> CallToolResult {
-        self.files.clear();
         self.operate(a.nt.as_deref(), |s| async move {
             crate::ops::rename(&s, &a.from, &a.to).await
         })
@@ -835,7 +832,6 @@ impl NtMcp {
         Parameters(a): Parameters<InstallPluginArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        self.files.clear();
         let bytes = match b64().decode(a.base64.trim()) {
             Ok(b) => b,
             Err(e) => {

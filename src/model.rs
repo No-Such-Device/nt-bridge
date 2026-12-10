@@ -126,7 +126,7 @@ pub struct Setting {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Source {
     /// A confirmed change made for an MCP request.
-    Client { request: String },
+    Client { request: Arc<str> },
     /// A tunnel client's write.
     Tunnel,
     /// Found by reading the NT: the front panel, or anything else.

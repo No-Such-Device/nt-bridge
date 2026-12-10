@@ -326,12 +326,17 @@ pub fn ascii(what: &str, s: &str, max: usize) -> Result<(), ToolError> {
 }
 
 fn cstring(s: &str) -> Vec<u8> {
-    let mut v: Vec<u8> = s.bytes().map(|b| b & 0x7F).collect();
+    assert!(
+        s.bytes().all(|b| (1..0x80).contains(&b)),
+        "SysEx string must be 7-bit ASCII without embedded NUL"
+    );
+    let mut v = Vec::with_capacity(s.len() + 1);
+    v.extend_from_slice(s.as_bytes());
     v.push(0);
     v
 }
 
-fn spec16(v: i32) -> Result<[u8; 3], ToolError> {
+pub(crate) fn spec16(v: i32) -> Result<[u8; 3], ToolError> {
     if !(-0x8000..=0x7FFF).contains(&v) {
         return Err(invalid(format!("{v} does not fit 16 bits")));
     }
@@ -356,6 +361,9 @@ pub mod wire {
     pub type Msg = (u8, Vec<u8>);
 
     pub fn set_value(slot: u8, parameter: u16, value: i32) -> Result<Msg, ToolError> {
+        if slot >= 0x80 {
+            return Err(invalid(format!("slot {slot} is out of range")));
+        }
         let mut p = vec![slot];
         p.extend(encode16(parameter as i32));
         p.extend(spec16(value)?);
@@ -363,6 +371,7 @@ pub mod wire {
     }
 
     pub fn focus(slot: u8, parameter: u16) -> Msg {
+        assert!(slot < 0x80, "slot byte must be 7-bit");
         let mut p = vec![slot];
         p.extend(encode16(parameter as i32));
         (0x4A, p)
@@ -375,17 +384,20 @@ pub mod wire {
     /// A Scala file's text for `0x11` (.scl) or `0x12` (.kbm): a 0, then
     /// the text, as Expert Sleepers' Scala tool sends it. 7-bit text only.
     pub fn tuning(cmd: u8, text: &str) -> Result<Msg, ToolError> {
-        if !text
-            .bytes()
-            .all(|b| (0x20..0x7F).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t'))
-        {
-            return Err(invalid("Scala files are sent as printable ASCII text"));
-        }
         if text.len() > TUNING_MAX {
             return Err(invalid(format!(
                 "a Scala file of {} bytes is over the {TUNING_MAX}-byte limit",
                 text.len()
             )));
+        }
+        if text.trim().is_empty() {
+            return Err(invalid("Scala file is empty"));
+        }
+        if !text
+            .bytes()
+            .all(|b| (0x20..0x7F).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t'))
+        {
+            return Err(invalid("Scala files are sent as printable ASCII text"));
         }
         let mut p = vec![0];
         p.extend(text.as_bytes());
@@ -393,6 +405,7 @@ pub mod wire {
     }
 
     pub fn set_string(slot: u8, parameter: u16, text: &str) -> Msg {
+        assert!(slot < 0x80, "slot byte must be 7-bit");
         let mut p = vec![slot];
         p.extend(encode16(parameter as i32));
         p.extend(cstring(text));
@@ -400,12 +413,14 @@ pub mod wire {
     }
 
     pub fn slot_name(slot: u8, name: &str) -> Msg {
+        assert!(slot < 0x80, "slot byte must be 7-bit");
         let mut p = vec![slot];
         p.extend(cstring(name));
         (0x51, p)
     }
 
     pub fn visual_style(slot: u8, s: &VisualStyle) -> Msg {
+        assert!(slot < 0x80, "slot byte must be 7-bit");
         (
             0x54,
             vec![
@@ -433,14 +448,19 @@ pub mod wire {
     }
 
     pub fn remove(slot: u8) -> Msg {
+        assert!(slot < 0x80, "slot byte must be 7-bit");
         (0x33, vec![slot])
     }
 
     pub fn move_to(slot: u8, to: u8) -> Msg {
+        assert!(slot < 0x80 && to < 0x80, "slot bytes must be 7-bit");
         (0x37, vec![slot, to])
     }
 
     pub fn respecify(slot: u8, specifications: &[i32]) -> Result<Msg, ToolError> {
+        if slot >= 0x80 {
+            return Err(invalid(format!("slot {slot} is out of range")));
+        }
         let n = u8::try_from(specifications.len())
             .ok()
             .filter(|n| *n < 0x80)
@@ -497,6 +517,7 @@ pub mod wire {
 
     /// `bus` from 1. An empty name restores the default.
     pub fn bus_name(bus: u8, name: &str) -> Msg {
+        assert!(bus < 0x80, "bus byte must be 7-bit");
         let mut p = vec![1, 1, bus];
         p.extend(cstring(name));
         (0x5A, p)
@@ -539,7 +560,7 @@ pub mod wire {
     }
 
     fn guid_bytes(guid: &str) -> Result<Vec<u8>, ToolError> {
-        if guid.len() != 4 || !guid.is_ascii() {
+        if guid.len() != 4 || !guid.bytes().all(|b| (0x20..0x7F).contains(&b)) {
             return Err(invalid(format!("\"{guid}\" is not a 4-character GUID")));
         }
         Ok(guid.bytes().collect())
@@ -547,15 +568,24 @@ pub mod wire {
 
     /// `0x4D`/`0x4E`/`0x4F`: one section of a mapping.
     pub fn mapping(slot: u8, parameter: u16, kind: MappingKind, version: u8, raw: &[u8]) -> Msg {
+        assert!(
+            slot < 0x80 && version < 0x80,
+            "mapping header bytes must be 7-bit"
+        );
         let (cmd, range) = match kind {
             MappingKind::Cv => (0x4D, 0..7),
             MappingKind::Midi => (0x4E, 7..16),
             MappingKind::I2c | MappingKind::PerfPage => (0x4F, 16..25),
         };
+        let slice = &raw[range];
+        assert!(
+            slice.iter().all(|&b| b < 0x80),
+            "mapping payload bytes must be 7-bit"
+        );
         let mut p = vec![slot];
         p.extend(encode16(parameter as i32));
         p.push(version);
-        p.extend(&raw[range]);
+        p.extend(slice);
         (cmd, p)
     }
 
@@ -564,10 +594,16 @@ pub mod wire {
         index: u8,
         item: Option<(u8, u16, i32, i32, &str, &str)>,
     ) -> Result<Msg, ToolError> {
+        if index >= 0x80 {
+            return Err(invalid(format!("perf item {index} is out of range")));
+        }
         let mut p = vec![1, index];
         match item {
             None => p.push(0),
             Some((slot, parameter, min, max, upper, lower)) => {
+                if slot >= 0x80 {
+                    return Err(invalid(format!("slot {slot} is out of range")));
+                }
                 p.extend([1, slot]);
                 p.extend(encode16(parameter as i32));
                 p.extend(spec16(min)?);
@@ -663,6 +699,10 @@ pub fn change_mapping(
                 // Stored inverted: bit 2 set means "no view change".
                 bit(&mut d[8], 4, f.view_change.map(|v| !v));
                 bit(&mut d[9], 2, f.ignore_when_bypassed);
+            } else if f.view_change.is_some() || f.ignore_when_bypassed.is_some() {
+                return Err(invalid(format!(
+                    "view_change and ignore_when_bypassed require mapping layout version 8 or later (NT reports {version})"
+                )));
             }
             bit(&mut d[9], 1, f.relative);
             if let Some(t) = f.midi_type {
@@ -691,6 +731,10 @@ pub fn change_mapping(
             bit(&mut d[18], 2, f.symmetric);
             if v8 {
                 bit(&mut d[18], 4, f.ignore_when_bypassed);
+            } else if f.ignore_when_bypassed.is_some() {
+                return Err(invalid(format!(
+                    "ignore_when_bypassed requires mapping layout version 8 or later (NT reports {version})"
+                )));
             }
             if let Some(m) = f.min {
                 put16(&mut d, 19, m)?;

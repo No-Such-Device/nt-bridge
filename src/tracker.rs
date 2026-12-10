@@ -81,12 +81,15 @@ impl Command {
     }
 }
 
+/// Maximum queued commands waiting for one NT's tracker.
+const COMMAND_QUEUE: usize = 256;
+
 /// A handle to one NT's model. Cheap to clone.
 #[derive(Clone)]
 pub struct ModelHandle {
     model: watch::Receiver<Option<Arc<NtModel>>>,
     log: Arc<Mutex<EventLog>>,
-    commands: mpsc::UnboundedSender<Command>,
+    commands: mpsc::Sender<Command>,
     /// Edits and tunnel writes sent but not yet taken; background reads
     /// give way to them.
     edits_waiting: Arc<AtomicUsize>,
@@ -122,7 +125,7 @@ impl ModelHandle {
     #[cfg(test)]
     pub(crate) fn fixed(model: NtModel) -> ModelHandle {
         let (_, model_rx) = watch::channel(Some(Arc::new(model)));
-        let (commands, _) = mpsc::unbounded_channel();
+        let (commands, _) = mpsc::channel(1);
         ModelHandle {
             model: model_rx,
             log: Arc::new(Mutex::new(EventLog::new(10))),
@@ -135,7 +138,7 @@ impl ModelHandle {
     #[cfg(test)]
     pub(crate) fn pending() -> ModelHandle {
         let (_, model_rx) = watch::channel(None);
-        let (commands, _) = mpsc::unbounded_channel();
+        let (commands, _) = mpsc::channel(1);
         ModelHandle {
             model: model_rx,
             log: Arc::new(Mutex::new(EventLog::new(10))),
@@ -155,8 +158,11 @@ impl ModelHandle {
     /// A tunnel write of this scope has been sent to the NT.
     pub fn tunnel_changed(&self, s: Scope) {
         self.edits_waiting.fetch_add(1, Ordering::SeqCst);
-        if self.commands.send(Command::Tunnel(s)).is_err() {
+        if let Err(e) = self.commands.try_send(Command::Tunnel(s)) {
             self.edits_waiting.fetch_sub(1, Ordering::SeqCst);
+            if matches!(e, mpsc::error::TrySendError::Full(_)) {
+                warn!("tracker command queue full; tunnel readback dropped");
+            }
         }
     }
 
@@ -166,7 +172,7 @@ impl ModelHandle {
     /// NT is absent, unresponsive, or busy downloading.
     pub async fn ensure_fresh(&self, want: Fresh) {
         let (tx, rx) = oneshot::channel();
-        if self.commands.send(Command::Fresh(want, tx)).is_ok() {
+        if self.commands.try_send(Command::Fresh(want, tx)).is_ok() {
             let _ = rx.await;
         }
     }
@@ -174,9 +180,12 @@ impl ModelHandle {
     /// Re-read everything now. Returns the revision afterwards.
     pub async fn refresh(&self) -> Result<u64, ReadError> {
         let (tx, rx) = oneshot::channel();
-        self.commands
-            .send(Command::Refresh(tx))
-            .map_err(|_| ReadError::Session(crate::session::SessionError::Closed))?;
+        self.commands.try_send(Command::Refresh(tx)).map_err(|e| {
+            ReadError::Session(match e {
+                mpsc::error::TrySendError::Full(_) => SessionError::Timeout,
+                mpsc::error::TrySendError::Closed(_) => SessionError::Closed,
+            })
+        })?;
         rx.await.unwrap_or(Err(ReadError::Session(
             crate::session::SessionError::Closed,
         )))
@@ -188,13 +197,15 @@ impl ModelHandle {
             || ToolError::from_read(&ReadError::Session(crate::session::SessionError::Closed));
         let (tx, rx) = oneshot::channel();
         self.edits_waiting.fetch_add(1, Ordering::SeqCst);
-        if self
-            .commands
-            .send(Command::Edit(Box::new(req), tx))
-            .is_err()
-        {
+        if let Err(e) = self.commands.try_send(Command::Edit(Box::new(req), tx)) {
             self.edits_waiting.fetch_sub(1, Ordering::SeqCst);
-            return Err(closed());
+            return Err(match e {
+                mpsc::error::TrySendError::Full(_) => ToolError::new(
+                    crate::view::code::NT_UNRESPONSIVE,
+                    "too many commands queued for this NT; try again shortly",
+                ),
+                mpsc::error::TrySendError::Closed(_) => closed(),
+            });
         }
         rx.await.unwrap_or_else(|_| Err(closed()))
     }
@@ -204,7 +215,7 @@ impl ModelHandle {
 pub fn spawn(session: Session, info: NtInfo, cfg: TrackerConfig) -> ModelHandle {
     let (model_tx, model) = watch::channel(None);
     let log = Arc::new(Mutex::new(EventLog::new(cfg.history)));
-    let (commands, commands_rx) = mpsc::unbounded_channel();
+    let (commands, commands_rx) = mpsc::channel(COMMAND_QUEUE);
     let edits_waiting = Arc::new(AtomicUsize::new(0));
     let tracker = Tracker {
         edits_waiting: edits_waiting.clone(),
@@ -281,7 +292,7 @@ enum SyncOutcome {
 }
 
 impl Tracker {
-    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
+    async fn run(mut self, mut commands: mpsc::Receiver<Command>) {
         let mut state = self.session.watch_state();
         let mut other = self.session.subscribe();
         // Commands that arrive during the initial read wait for it.

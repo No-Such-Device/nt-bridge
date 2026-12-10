@@ -1,23 +1,9 @@
 //! Finding the SysEx ID an NT answers to.
 
 use crate::codec::{self, Firmware};
-use crate::session::{Priority, Request, Session, SessionError};
+use crate::session::{Health, Priority, Request, Session, SessionError};
 use std::time::Duration;
-
-/// The order IDs are tried in: the preferred one, then 0, then 1…126.
-pub(crate) fn scan_order(preferred: Option<u8>) -> Vec<u8> {
-    let pref = preferred.filter(|&p| p <= 126);
-    let mut order = Vec::with_capacity(127);
-    if let Some(p) = pref {
-        order.push(p);
-    }
-    for id in 0..=126u8 {
-        if Some(id) != pref {
-            order.push(id);
-        }
-    }
-    order
-}
+use tokio::time::{Instant, sleep};
 
 /// An NT that answered a version request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +23,7 @@ impl Found {
 /// or immediately if the port closes.
 pub async fn discover(session: &Session, preferred: Option<u8>, all: bool) -> Vec<Found> {
     let mut found = Vec::new();
-    for id in scan_order(preferred) {
+    for id in codec::sysex_id_scan_order(preferred) {
         match probe_raw(session, id, None).await {
             Ok(Some(f)) => {
                 found.push(f);
@@ -57,6 +43,77 @@ pub async fn discover(session: &Session, preferred: Option<u8>, all: bool) -> Ve
 /// short discovery probe time.
 pub async fn probe(session: &Session, id: u8, timeout: Option<Duration>) -> Option<Found> {
     probe_raw(session, id, timeout).await.ok().flatten()
+}
+
+/// Find the SysEx ID the NT answers to, for up to `settle` (e.g. after a
+/// settings revert while the NT restarts its audio): its current ID first,
+/// then every other. Switches the session if the ID moved and returns whether
+/// it moved.
+pub(crate) async fn find_sysex_id(
+    session: &Session,
+    settle: Duration,
+    probe_wait: Duration,
+    poll: Duration,
+) -> Result<bool, SessionError> {
+    let old = session.sysex_id();
+    let deadline = Instant::now() + settle;
+    let left = || deadline.saturating_duration_since(Instant::now());
+    loop {
+        if session.health() == Health::Closed {
+            return Err(SessionError::Closed);
+        }
+        if probe(session, old, Some(probe_wait.min(left())))
+            .await
+            .is_some()
+        {
+            return Ok(false);
+        }
+        for id in codec::sysex_id_scan_order(Some(old)) {
+            if session.health() == Health::Closed {
+                return Err(SessionError::Closed);
+            }
+            if left().is_zero() {
+                break;
+            }
+            if id != old && probe(session, id, None).await.is_some() {
+                session.set_sysex_id(id).await?;
+                return Ok(true);
+            }
+        }
+        if session.health() == Health::Closed {
+            return Err(SessionError::Closed);
+        }
+        if left().is_zero() {
+            return Err(SessionError::Unresponsive);
+        }
+        sleep(poll).await;
+    }
+}
+
+/// Address the NT by SysEx ID `id` once it answers there within `settle`.
+/// Returns whether it moved.
+pub(crate) async fn follow_sysex_id(
+    session: &Session,
+    id: u8,
+    settle: Duration,
+    probe_wait: Duration,
+    poll: Duration,
+) -> Result<bool, SessionError> {
+    let deadline = Instant::now() + settle;
+    loop {
+        if session.health() == Health::Closed {
+            return Err(SessionError::Closed);
+        }
+        let wait = probe_wait.min(deadline.saturating_duration_since(Instant::now()));
+        if probe(session, id, Some(wait)).await.is_some() {
+            session.set_sysex_id(id).await?;
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        sleep(poll).await;
+    }
 }
 
 async fn probe_raw(
@@ -87,11 +144,11 @@ mod tests {
 
     #[test]
     fn order_starts_with_preferred() {
-        let o = scan_order(Some(5));
+        let o: Vec<u8> = codec::sysex_id_scan_order(Some(5)).collect();
         assert_eq!(&o[..3], &[5, 0, 1]);
         assert_eq!(o.len(), 127);
-        assert_eq!(scan_order(None)[0], 0);
-        assert_eq!(scan_order(Some(127)).len(), 127);
+        assert_eq!(codec::sysex_id_scan_order(None).next(), Some(0));
+        assert_eq!(codec::sysex_id_scan_order(Some(127)).count(), 127);
     }
 
     #[tokio::test(start_paused = true)]
@@ -136,5 +193,39 @@ mod tests {
         let found = discover(&s, None, true).await;
         assert!(found.is_empty());
         assert!(nt.cmds().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn follow_and_find_sysex_id_switch_the_session() {
+        let (s, _nt) = fake(7, SessionConfig::default(), |id, cmd, _, _| {
+            if cmd == 0x22 && id == 7 {
+                now(7, 0x32, b"v1.21.0\0x\0")
+            } else {
+                vec![]
+            }
+        });
+        assert!(
+            follow_sysex_id(
+                &s,
+                7,
+                Duration::from_secs(1),
+                Duration::from_millis(100),
+                Duration::from_millis(20),
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(s.sysex_id(), 7);
+        assert!(
+            !find_sysex_id(
+                &s,
+                Duration::from_secs(1),
+                Duration::from_millis(100),
+                Duration::from_millis(20),
+            )
+            .await
+            .unwrap(),
+            "already at ID 7"
+        );
     }
 }

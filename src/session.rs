@@ -632,23 +632,22 @@ impl Task {
 
     fn frame(&mut self, bytes: &[u8]) {
         let before = self.framer.sysex_bytes();
-        let mut out = Vec::new();
-        let mut discards = Vec::new();
-        self.framer.push(bytes, &mut out, &mut discards);
+        let pending = &mut self.pending;
+        self.framer.push_with(
+            bytes,
+            |m| pending.push_back(m),
+            |d| match d {
+                Discard::Aborted { len } => {
+                    warn!(len, "partial SysEx discarded: status byte arrived first")
+                }
+                Discard::Oversize { len } => warn!(len, "SysEx over the size limit discarded"),
+            },
+        );
         // Only SysEx bytes count as activity: MIDI clock or CCs (even mid-SysEx)
         // must not hold off a timeout or settling.
         if self.framer.sysex_bytes() != before {
             self.last_sysex_rx = Instant::now();
         }
-        for d in discards {
-            match d {
-                Discard::Aborted { len } => {
-                    warn!(len, "partial SysEx discarded: status byte arrived first")
-                }
-                Discard::Oversize { len } => warn!(len, "SysEx over the size limit discarded"),
-            }
-        }
-        self.pending.extend(out);
     }
 
     /// A message that answers no request.
@@ -1054,7 +1053,7 @@ impl Task {
             return;
         }
         self.failed_pings = 0;
-        for candidate in crate::discovery::scan_order(Some(id)) {
+        for candidate in codec::sysex_id_scan_order(Some(id)) {
             if self.input_closed {
                 return;
             }

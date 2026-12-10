@@ -30,8 +30,49 @@ pub fn parse(m: &[u8]) -> Option<NtSysex<'_>> {
 }
 
 /// Whether `m` begins with the disting NT SysEx header (`F0 00 21 27 6D`).
-pub(crate) fn has_nt_header(m: &[u8]) -> bool {
+fn has_nt_header(m: &[u8]) -> bool {
     m.len() >= 5 && m[0] == 0xF0 && m[1..5] == NT_PREFIX
+}
+
+/// The order SysEx IDs are tried in during discovery or rescan: the preferred
+/// one (if 0–126), then 0…126.
+pub fn sysex_id_scan_order(preferred: Option<u8>) -> impl Iterator<Item = u8> {
+    let pref = preferred.filter(|&p| p <= 126);
+    pref.into_iter()
+        .chain((0..=126u8).filter(move |&id| Some(id) != pref))
+}
+
+/// One complete MIDI message framed by a tunnel client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MidiFrame<'a> {
+    /// A disting NT SysEx message (`F0 00 21 27 6D <id> <cmd> <payload> F7`).
+    Nt(NtSysex<'a>),
+    /// A complete short MIDI message or non-NT SysEx.
+    Other,
+}
+
+/// Classify one complete MIDI frame. Returns `None` if the slice is not
+/// exactly one valid MIDI message (including truncated NT SysEx or bad status
+/// bytes inside a SysEx).
+pub fn classify_frame(b: &[u8]) -> Option<MidiFrame<'_>> {
+    match b.first() {
+        Some(0xF0) => {
+            if b.len() < 2 || b[b.len() - 1] != 0xF7 || b[1..b.len() - 1].iter().any(|&x| x >= 0x80)
+            {
+                return None;
+            }
+            match parse(b) {
+                Some(p) => Some(MidiFrame::Nt(p)),
+                None if has_nt_header(b) => None,
+                None => Some(MidiFrame::Other),
+            }
+        }
+        Some(&s) if s >= 0x80 && s != 0xF7 => {
+            let data = &b[1..];
+            (b.len() == short_len(s) && data.iter().all(|&x| x < 0x80)).then_some(MidiFrame::Other)
+        }
+        _ => None,
+    }
 }
 
 /// Rewrite the SysEx ID byte in a complete disting NT SysEx message.
@@ -201,7 +242,7 @@ impl Default for Framer {
 }
 
 /// Bytes in a short message that starts with this status byte.
-pub(crate) fn short_len(status: u8) -> usize {
+fn short_len(status: u8) -> usize {
     match status {
         0x80..=0xBF | 0xE0..=0xEF | 0xF2 => 3,
         0xC0..=0xDF | 0xF1 | 0xF3 => 2,
@@ -244,11 +285,18 @@ impl Framer {
         }
     }
 
-    pub fn push(&mut self, bytes: &[u8], out: &mut Vec<MidiMessage>, discards: &mut Vec<Discard>) {
+    /// Feed raw bytes and invoke `on_msg` / `on_discard` directly with zero
+    /// intermediate vector allocations.
+    pub fn push_with(
+        &mut self,
+        bytes: &[u8],
+        mut on_msg: impl FnMut(MidiMessage),
+        mut on_discard: impl FnMut(Discard),
+    ) {
         for &b in bytes {
             if b >= 0xF8 {
                 // Real-time: may appear anywhere, even inside a SysEx.
-                out.push(MidiMessage::Short(vec![b]));
+                on_msg(MidiMessage::Short(vec![b]));
                 continue;
             }
             if !matches!(self.sysex, SysexBuf::Idle) {
@@ -258,9 +306,9 @@ impl Framer {
                     match std::mem::replace(&mut self.sysex, SysexBuf::Idle) {
                         SysexBuf::Collecting(mut buf) if len <= self.max_sysex => {
                             buf.push(0xF7);
-                            out.push(MidiMessage::Sysex(buf));
+                            on_msg(MidiMessage::Sysex(buf));
                         }
-                        _ => discards.push(Discard::Oversize { len }),
+                        _ => on_discard(Discard::Oversize { len }),
                     }
                     continue;
                 }
@@ -279,7 +327,7 @@ impl Framer {
                 }
                 // Any other status byte ends the SysEx unfinished.
                 self.sysex = SysexBuf::Idle;
-                discards.push(Discard::Aborted {
+                on_discard(Discard::Aborted {
                     len: self.sysex_len,
                 });
             }
@@ -303,7 +351,7 @@ impl Framer {
                     // Stray end of exclusive.
                     self.short.clear();
                 } else if short_len(b) == 1 {
-                    out.push(MidiMessage::Short(std::mem::take(&mut self.short)));
+                    on_msg(MidiMessage::Short(std::mem::take(&mut self.short)));
                 }
                 continue;
             }
@@ -316,9 +364,13 @@ impl Framer {
             }
             self.short.push(b);
             if self.short.len() == short_len(self.short[0]) {
-                out.push(MidiMessage::Short(std::mem::take(&mut self.short)));
+                on_msg(MidiMessage::Short(std::mem::take(&mut self.short)));
             }
         }
+    }
+
+    pub fn push(&mut self, bytes: &[u8], out: &mut Vec<MidiMessage>, discards: &mut Vec<Discard>) {
+        self.push_with(bytes, |m| out.push(m), |d| discards.push(d));
     }
 }
 

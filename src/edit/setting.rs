@@ -1,11 +1,12 @@
 //! `set_setting`: which of the NT's settings a client means, and the `0x66`
 //! write that gives it a value. Pure: the tracker sends it and reads back.
 
-use super::{ascii, invalid, wire::Msg};
+use super::{ascii, invalid, spec16, wire::Msg};
 use crate::codec::{encode_u64_le, encode16};
 use crate::model::Setting;
 use crate::protocol::{SettingInfo, SettingValue, setting_flag, setting_type};
-use crate::view::ToolError;
+use crate::view::{ToolError, code};
+use serde_json::json;
 
 /// The setting that sets the SysEx ID the NT answers to.
 pub const SYSEX_ID_SETTING: &str = "SysEx Device ID";
@@ -30,7 +31,7 @@ pub enum SettingInput {
 /// What the setting should hold once the NT has the write.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Want {
-    Number(i64),
+    Number(i32),
     Name(String),
     Bits(u64),
 }
@@ -46,7 +47,7 @@ impl Want {
     }
 
     /// The number the setting now stores (an ID, for the SysEx ID).
-    pub fn number(&self) -> Option<i64> {
+    pub fn number(&self) -> Option<i32> {
         match self {
             Want::Number(n) => Some(*n),
             _ => None,
@@ -65,13 +66,15 @@ fn path(s: &Setting) -> String {
 
 /// The setting `r` names.
 pub fn find<'a>(settings: &'a [Setting], r: &SettingRef) -> Result<&'a Setting, ToolError> {
-    let by_id =
-        match r.id {
-            Some(id) => Some(settings.iter().find(|s| s.info.id == id).ok_or_else(|| {
-                invalid(format!("the NT has no setting {id}; see show_settings"))
-            })?),
-            None => None,
-        };
+    let by_id = match r.id {
+        Some(id) => Some(settings.iter().find(|s| s.info.id == id).ok_or_else(|| {
+            ToolError::new(
+                code::NOT_FOUND,
+                format!("the NT has no setting {id}; see show_settings"),
+            )
+        })?),
+        None => None,
+    };
     let Some(name) = r.name.as_deref() else {
         return by_id.ok_or_else(|| invalid("give the setting's id or name"));
     };
@@ -99,9 +102,10 @@ pub fn find<'a>(settings: &'a [Setting], r: &SettingRef) -> Result<&'a Setting, 
     let found: Vec<&Setting> = settings.iter().filter(named).collect();
     match found[..] {
         [s] => Ok(s),
-        [] => Err(invalid(format!(
-            "the NT has no setting \"{name}\"; see show_settings"
-        ))),
+        [] => Err(ToolError::new(
+            code::NOT_FOUND,
+            format!("the NT has no setting \"{name}\"; see show_settings"),
+        )),
         _ => Err(invalid(format!(
             "\"{name}\" names {}; give the id, or the group too",
             found
@@ -131,8 +135,12 @@ fn writable(info: &SettingInfo) -> Result<(), ToolError> {
 
 fn parse_bits(s: &str) -> Option<u64> {
     let s = s.trim();
+    if s.starts_with('+') {
+        return None;
+    }
     match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        Some(hex) => u64::from_str_radix(hex, 16).ok(),
+        Some(hex) if !hex.starts_with('+') => u64::from_str_radix(hex, 16).ok(),
+        Some(_) => None,
         None => s.parse().ok(),
     }
 }
@@ -177,7 +185,10 @@ pub fn write(info: &SettingInfo, value: &SettingInput) -> Result<(Msg, Want), To
                     info.name, info.min, info.max
                 )));
             }
-            p.extend(encode16(n as i32));
+            let n = i32::try_from(n).map_err(|_| {
+                invalid(format!("\"{}\" value {n} does not fit 16 bits", info.name))
+            })?;
+            p.extend(spec16(n)?);
             Want::Number(n)
         }
     };
@@ -187,7 +198,11 @@ pub fn write(info: &SettingInfo, value: &SettingInput) -> Result<(Msg, Want), To
 /// An option's number from its label, or a number given as text.
 fn option(info: &SettingInfo, text: &str) -> Result<i64, ToolError> {
     let t = text.trim();
-    if let Some(i) = info.enums.iter().position(|e| e.eq_ignore_ascii_case(t)) {
+    if let Some(i) = info
+        .enums
+        .iter()
+        .position(|e| e.trim().eq_ignore_ascii_case(t))
+    {
         return Ok(i as i64);
     }
     t.parse().map_err(|_| {
@@ -199,6 +214,7 @@ fn option(info: &SettingInfo, text: &str) -> Result<i64, ToolError> {
                 info.name,
                 info.enums.join(", ")
             ))
+            .with_current(json!({ "options": info.enums }))
         }
     })
 }
@@ -298,9 +314,17 @@ mod tests {
             two.message
         );
         // Part of a word is not a group.
-        assert!(find(&all, &r(None, Some("IDI > CC changes view"))).is_err());
+        assert_eq!(
+            find(&all, &r(None, Some("IDI > CC changes view")))
+                .unwrap_err()
+                .code,
+            code::NOT_FOUND
+        );
         assert!(find(&all, &r(Some(41), Some("CC changes view"))).is_err());
-        assert!(find(&all, &r(Some(99), None)).is_err());
+        assert_eq!(
+            find(&all, &r(Some(99), None)).unwrap_err().code,
+            code::NOT_FOUND
+        );
         assert!(find(&all, &r(None, None)).is_err());
     }
 
@@ -328,6 +352,15 @@ mod tests {
         assert!(e.message.contains("0–2"), "{}", e.message);
         let e = write(&rate, &SettingInput::Text("50kHz".into())).unwrap_err();
         assert!(e.message.contains("32kHz, 44.1kHz, 48kHz"), "{}", e.message);
+        assert_eq!(
+            e.current.unwrap()["options"],
+            serde_json::json!(["32kHz", "44.1kHz", "48kHz"])
+        );
+        let padded = info(26, "Padded", 0, 0, &["Off ", " On "]);
+        assert_eq!(
+            write(&padded, &SettingInput::Text("on".into())).unwrap().1,
+            Want::Number(1)
+        );
         // Labels are indexed by the value, whatever the minimum.
         let mut from_one = info(5, "From one", 0, 0, &["A", "B", "C"]);
         from_one.min = 1;
@@ -370,6 +403,8 @@ mod tests {
             Want::Bits(255)
         );
         assert!(write(&enables, &SettingInput::Number(-1)).is_err());
+        assert!(write(&enables, &SettingInput::Text("+10".into())).is_err());
+        assert!(write(&enables, &SettingInput::Text("0x+ff".into())).is_err());
 
         let folder = info(
             56,

@@ -2209,7 +2209,7 @@ async fn an_edit_whose_client_went_away_is_not_made() {
     drop(rx);
     h.edits_waiting.fetch_add(1, Ordering::SeqCst);
     h.commands
-        .send(Command::Edit(
+        .try_send(Command::Edit(
             Box::new(EditRequest {
                 request: "gone".into(),
                 expect: None,

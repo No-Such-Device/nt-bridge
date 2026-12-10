@@ -21,6 +21,11 @@ pub const CHUNK: usize = 512;
 /// A `0x7A` payload: the op, its data, and a checksum that makes the 7-bit
 /// sum of all three zero.
 pub fn request(op: u8, data: &[u8]) -> Vec<u8> {
+    assert!(op < 0x80, "SD op byte must be 7-bit");
+    assert!(
+        data.iter().all(|&b| b < 0x80),
+        "SD request payload bytes must be 7-bit"
+    );
     let mut body = Vec::with_capacity(data.len() + 2);
     body.push(op);
     body.extend_from_slice(data);
@@ -29,7 +34,15 @@ pub fn request(op: u8, data: &[u8]) -> Vec<u8> {
     body
 }
 
+fn assert_sd_path(path: &str) {
+    assert!(
+        path.bytes().all(|b| (1..0x80).contains(&b)),
+        "SD path must be 7-bit ASCII without embedded NUL"
+    );
+}
+
 fn path_bytes(path: &str) -> Vec<u8> {
+    assert_sd_path(path);
     let mut d = path.as_bytes().to_vec();
     d.push(0);
     d
@@ -50,22 +63,28 @@ pub fn changes_card(cmd: u8, payload: &[u8]) -> bool {
 }
 
 pub fn list(path: &str) -> Vec<u8> {
+    assert_sd_path(path);
     request(op::LIST, path.as_bytes())
 }
 
 pub fn download(path: &str) -> Vec<u8> {
+    assert_sd_path(path);
     request(op::DOWNLOAD, path.as_bytes())
 }
 
 pub fn delete(path: &str) -> Vec<u8> {
+    assert_sd_path(path);
     request(op::DELETE, path.as_bytes())
 }
 
 pub fn mkdir(path: &str) -> Vec<u8> {
+    assert_sd_path(path);
     request(op::MKDIR, path.as_bytes())
 }
 
 pub fn rename(from: &str, to: &str) -> Vec<u8> {
+    assert_sd_path(from);
+    assert_sd_path(to);
     let mut d = Vec::with_capacity(from.len() + to.len() + 2);
     d.extend_from_slice(from.as_bytes());
     d.push(0);

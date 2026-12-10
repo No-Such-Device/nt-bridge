@@ -13,6 +13,7 @@ use crate::reader::{ReadError, Reader};
 use crate::session::{Health, Priority, Request, SessionError};
 use crate::view::{self, ToolError, code};
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
@@ -343,7 +344,7 @@ impl Tracker {
             (crate::routing::derive(model), moved)
         });
         let source = Source::Client {
-            request: req.request.clone(),
+            request: Arc::from(req.request.as_str()),
         };
         let mut reply = match req.edit {
             Edit::SetParameter {
@@ -1519,77 +1520,24 @@ impl Tracker {
     /// answer while it restarts its audio): its current one first, then
     /// every other. Whether it moved.
     async fn find_sysex_id(&self) -> Result<bool, ToolError> {
-        let old = self.session.sysex_id();
-        let deadline = Instant::now() + SETTLE;
-        let absent = || ToolError::new(code::NT_ABSENT, "the NT is absent");
-        let left = || deadline.saturating_duration_since(Instant::now());
-        loop {
-            if self.session.health() == Health::Closed {
-                return Err(absent());
-            }
-            if crate::discovery::probe(&self.session, old, Some(PROBE.min(left())))
-                .await
-                .is_some()
-            {
-                return Ok(false);
-            }
-            for id in crate::discovery::scan_order(Some(old)) {
-                if self.session.health() == Health::Closed {
-                    return Err(absent());
-                }
-                if left().is_zero() {
-                    break;
-                }
-                if id != old
-                    && crate::discovery::probe(&self.session, id, None)
-                        .await
-                        .is_some()
-                {
-                    self.session
-                        .set_sysex_id(id)
-                        .await
-                        .map_err(|e| ToolError::from_session(&e))?;
-                    return Ok(true);
-                }
-            }
-            if self.session.health() == Health::Closed {
-                return Err(absent());
-            }
-            if left().is_zero() {
-                return Err(ToolError::new(
+        crate::discovery::find_sysex_id(&self.session, SETTLE, PROBE, PROGRAM_POLL)
+            .await
+            .map_err(|e| match e {
+                SessionError::Unresponsive => ToolError::new(
                     code::NT_UNRESPONSIVE,
                     "the NT answers at no SysEx ID after the revert",
-                ));
-            }
-            sleep(PROGRAM_POLL).await;
-        }
+                ),
+                other => ToolError::from_session(&other),
+            })
     }
 
     /// Address the NT by SysEx ID `id` once it answers there (within
     /// `SETTLE`). A probe does not count as the NT not answering, so an NT
     /// that keeps its old ID is still reached there. Whether it moved.
     async fn follow_sysex_id(&self, id: u8) -> Result<bool, ToolError> {
-        let deadline = Instant::now() + SETTLE;
-        loop {
-            if self.session.health() == Health::Closed {
-                return Err(ToolError::new(code::NT_ABSENT, "the NT is absent"));
-            }
-            let wait = PROBE.min(deadline.saturating_duration_since(Instant::now()));
-            if crate::discovery::probe(&self.session, id, Some(wait))
-                .await
-                .is_some()
-            {
-                self.session
-                    .set_sysex_id(id)
-                    .await
-                    .map_err(|e| ToolError::from_session(&e))?;
-                return Ok(true);
-            }
-            if Instant::now() >= deadline {
-                return Ok(false);
-            }
-            sleep(PROGRAM_POLL).await;
-        }
+        crate::discovery::follow_sysex_id(&self.session, id, SETTLE, PROBE, PROGRAM_POLL)
+            .await
+            .map_err(|e| ToolError::from_session(&e))
     }
 
     /// Read a setting until it holds `want`, for up to `SETTLE`: the NT may

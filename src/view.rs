@@ -47,7 +47,7 @@ impl ToolError {
         }
     }
 
-    pub fn too_large(what: &str, size: usize, max: usize) -> ToolError {
+    pub fn too_large(what: &str, size: u64, max: usize) -> ToolError {
         ToolError::new(
             code::TOO_LARGE,
             format!(
@@ -62,6 +62,11 @@ impl ToolError {
             message: message.into(),
             current: None,
         }
+    }
+
+    pub fn with_current(mut self, current: Value) -> ToolError {
+        self.current = Some(current);
+        self
     }
 
     pub fn to_json(&self) -> Value {

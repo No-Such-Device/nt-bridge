@@ -3,7 +3,7 @@
 //! message. Requests join the NT's queue; each reply goes only to the client
 //! that asked; the NT's other output goes to every client.
 
-use crate::codec::{self, MidiMessage};
+use crate::codec::{self, MidiFrame, MidiMessage};
 use crate::registry::Registry;
 use crate::session::{Health, Priority, Reply, Request, Session, SessionError};
 use crate::tracker::{ModelHandle, tunnel_scope};
@@ -199,49 +199,6 @@ impl InFlight {
     }
 }
 
-/// What a client sent.
-#[derive(Debug, PartialEq)]
-enum Frame<'a> {
-    /// A disting NT SysEx: its ID byte, command and payload.
-    Nt {
-        id: u8,
-        cmd: u8,
-        payload: &'a [u8],
-    },
-    /// A short message, or SysEx for something else: passed on as it is.
-    Other,
-    Invalid,
-}
-
-fn frame(b: &[u8]) -> Frame<'_> {
-    match b.first() {
-        Some(0xF0) => {
-            let inner = &b[1..b.len().saturating_sub(1)];
-            if b.len() < 2 || b[b.len() - 1] != 0xF7 || inner.iter().any(|&x| x >= 0x80) {
-                return Frame::Invalid;
-            }
-            match codec::parse(b) {
-                Some(p) => Frame::Nt {
-                    id: p.id,
-                    cmd: p.cmd,
-                    payload: p.payload,
-                },
-                None if codec::has_nt_header(b) => Frame::Invalid,
-                None => Frame::Other,
-            }
-        }
-        Some(&s) if s >= 0x80 && s != 0xF7 => {
-            let data = &b[1..];
-            if b.len() == codec::short_len(s) && data.iter().all(|&x| x < 0x80) {
-                Frame::Other
-            } else {
-                Frame::Invalid
-            }
-        }
-        _ => Frame::Invalid,
-    }
-}
-
 /// A request sent on, waiting for its reply.
 struct Pending {
     /// The ID the client used, for its reply.
@@ -341,14 +298,14 @@ async fn run(
             () = in_flight.done.notified(), if in_flight.full() => {}
             msg = socket.recv(), if !in_flight.full() => match msg {
                 Some(Ok(Message::Binary(b))) => {
-                    let (req, id, scope) = match frame(&b) {
-                        Frame::Nt { id, cmd, payload } => {
-                            last_id.store(id, Ordering::SeqCst);
-                            let scope = model.as_ref().and(tunnel_scope(cmd, payload));
-                            (Request::tunnel(cmd, payload), Some(id), scope)
+                    let (req, id, scope) = match codec::classify_frame(&b) {
+                        Some(MidiFrame::Nt(p)) => {
+                            last_id.store(p.id, Ordering::SeqCst);
+                            let scope = model.as_ref().and(tunnel_scope(p.cmd, p.payload));
+                            (Request::tunnel(p.cmd, p.payload), Some(p.id), scope)
                         }
-                        Frame::Other => (Request::raw(&b), None, None),
-                        Frame::Invalid => {
+                        Some(MidiFrame::Other) => (Request::raw(&b), None, None),
+                        None => {
                             debug!(len = b.len(), "tunnel frame is not one MIDI message; dropped");
                             continue;
                         }

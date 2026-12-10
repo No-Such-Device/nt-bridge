@@ -289,16 +289,19 @@ async fn a_client_that_falls_behind_is_closed() {
 fn frames_are_one_midi_message() {
     let v = version_request(3);
     assert_eq!(
-        frame(&v),
-        Frame::Nt {
+        codec::classify_frame(&v),
+        Some(MidiFrame::Nt(codec::NtSysex {
             id: 3,
             cmd: 0x22,
             payload: &[]
-        }
+        }))
     );
-    assert_eq!(frame(&[0xF0, 0x7E, 0x7F, 0x06, 0x01, 0xF7]), Frame::Other);
-    assert_eq!(frame(&[0xC0, 5]), Frame::Other);
-    assert_eq!(frame(&[0xF8]), Frame::Other);
+    assert_eq!(
+        codec::classify_frame(&[0xF0, 0x7E, 0x7F, 0x06, 0x01, 0xF7]),
+        Some(MidiFrame::Other)
+    );
+    assert_eq!(codec::classify_frame(&[0xC0, 5]), Some(MidiFrame::Other));
+    assert_eq!(codec::classify_frame(&[0xF8]), Some(MidiFrame::Other));
     for bad in [
         &[][..],
         &[0x40, 1, 2],
@@ -310,7 +313,7 @@ fn frames_are_one_midi_message() {
         &[0xF7],
         &[0xF0, 0x00, 0x21, 0x27, 0x6D, 0x00, 0xF7],
     ] {
-        assert_eq!(frame(bad), Frame::Invalid, "{bad:?}");
+        assert_eq!(codec::classify_frame(bad), None, "{bad:?}");
     }
 }
 

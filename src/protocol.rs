@@ -677,7 +677,7 @@ pub fn setting_info(p: &[u8]) -> Option<SettingInfo> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SettingValue {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub raw: Option<i64>,
+    pub raw: Option<i32>,
     pub display: String,
 }
 
@@ -699,7 +699,7 @@ pub fn setting_value(p: &[u8], kind: u8) -> Option<(u16, SettingValue)> {
             }
         }
         _ => SettingValue {
-            raw: Some(i16_at(p, 3)? as i64),
+            raw: Some(i16_at(p, 3)?),
             display: cstr_strict(p.get(6..)?)?.0,
         },
     };

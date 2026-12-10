@@ -14,8 +14,11 @@ fn run_length_screens_decode() {
     let px = decode_screen(&p).unwrap();
     assert_eq!(px.len(), n);
     assert_eq!(&px[..4], &[5, 5, 5, 0]);
-    // Too short is refused.
+    // Too short or unknown format byte is refused.
     assert!(decode_screen(&[1, 0x25]).is_none());
+    let mut bad_fmt = vec![2];
+    bad_fmt.extend(std::iter::repeat_n(0u8, n));
+    assert!(decode_screen(&bad_fmt).is_none());
     // The raw form: one byte per pixel.
     let mut raw = vec![0];
     raw.extend((0..n).map(|i| (i % 16) as u8));
@@ -25,7 +28,7 @@ fn run_length_screens_decode() {
 #[test]
 fn screens_become_pngs() {
     let px = vec![15u8; SCREEN_WIDTH * SCREEN_HEIGHT];
-    let png = screen_png(&px, 2);
+    let png = screen_png(&px, 2).unwrap();
     assert_eq!(&png[1..4], b"PNG");
     // Width and height in the IHDR chunk.
     assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 512);

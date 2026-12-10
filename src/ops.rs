@@ -41,22 +41,24 @@ fn decode_screen(p: &[u8]) -> Option<Vec<u8>> {
     let n = SCREEN_WIDTH * SCREEN_HEIGHT;
     let (&format, data) = p.split_first()?;
     let mut px = Vec::with_capacity(n);
-    if format == 1 {
-        let mut i = 0;
-        while i < data.len() && px.len() < n {
-            let b = data[i];
-            i += 1;
-            let len = if b < 0x70 {
-                (b >> 4) as usize + 1
-            } else {
-                let l = *data.get(i)? as usize + 8;
+    match format {
+        1 => {
+            let mut i = 0;
+            while i < data.len() && px.len() < n {
+                let b = data[i];
                 i += 1;
-                l
-            };
-            px.extend(std::iter::repeat_n(b & 0x0F, len));
+                let len = if b < 0x70 {
+                    (b >> 4) as usize + 1
+                } else {
+                    let l = *data.get(i)? as usize + 8;
+                    i += 1;
+                    l
+                };
+                px.extend(std::iter::repeat_n(b & 0x0F, len));
+            }
         }
-    } else {
-        px.extend(data.iter().take(n).map(|b| b & 0x0F));
+        0 => px.extend(data.iter().take(n).map(|b| b & 0x0F)),
+        _ => return None,
     }
     (px.len() >= n).then(|| {
         px.truncate(n);
@@ -65,7 +67,7 @@ fn decode_screen(p: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The screen as a greyscale PNG, each pixel `scale` × `scale`.
-fn screen_png(pixels: &[u8], scale: usize) -> Vec<u8> {
+fn screen_png(pixels: &[u8], scale: usize) -> Result<Vec<u8>, ToolError> {
     let (w, h) = (SCREEN_WIDTH * scale, SCREEN_HEIGHT * scale);
     // The display's 16 levels, brightened as the NT's own panel looks.
     let level: Vec<u8> = (0..16)
@@ -85,10 +87,13 @@ fn screen_png(pixels: &[u8], scale: usize) -> Vec<u8> {
     let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
     enc.set_color(png::ColorType::Grayscale);
     enc.set_depth(png::BitDepth::Eight);
-    if let Ok(mut wr) = enc.write_header() {
-        let _ = wr.write_image_data(&img);
-    }
-    out
+    let mut wr = enc
+        .write_header()
+        .map_err(|e| ToolError::new(code::NT_ERROR, format!("PNG encoding failed: {e}")))?;
+    wr.write_image_data(&img)
+        .map_err(|e| ToolError::new(code::NT_ERROR, format!("PNG encoding failed: {e}")))?;
+    drop(wr);
+    Ok(out)
 }
 
 /// `show_screen`: a PNG of the NT's display (`scale` 1–4).
@@ -100,7 +105,7 @@ pub async fn screen(session: &Session, scale: usize) -> Result<Vec<u8>, ToolErro
     let p = ask(session, 0x01, &[0x01]).await?;
     let px = decode_screen(&p)
         .ok_or_else(|| ToolError::new(code::NT_ERROR, "the screenshot could not be decoded"))?;
-    Ok(screen_png(&px, scale))
+    screen_png(&px, scale)
 }
 
 /// `show_cpu`: both cores and each slot, in percent.
@@ -297,7 +302,7 @@ async fn file_entry(session: &Session, path: &str, max: usize) -> Result<Entry, 
         return Err(invalid(format!("{path} is a directory; use list_sd")));
     }
     if entry.size > max as u64 {
-        return Err(ToolError::too_large(path, entry.size as usize, max));
+        return Err(ToolError::too_large(path, entry.size, max));
     }
     Ok(entry)
 }
@@ -345,7 +350,14 @@ impl FileCache {
         entry: &Entry,
         card: u64,
     ) -> Option<std::sync::Arc<Vec<u8>>> {
-        let c = self.0.lock().unwrap();
+        let c = match self.0.lock() {
+            Ok(g) => g,
+            Err(e) => {
+                let mut g = e.into_inner();
+                *g = None;
+                return None;
+            }
+        };
         let c = c.as_ref()?;
         (c.nt == nt
             && c.path.eq_ignore_ascii_case(path)
@@ -356,7 +368,8 @@ impl FileCache {
     }
 
     fn put(&self, nt: &str, path: &str, entry: &Entry, card: u64, bytes: std::sync::Arc<Vec<u8>>) {
-        *self.0.lock().unwrap() = Some(Cached {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(Cached {
             nt: nt.to_string(),
             path: path.to_string(),
             size: entry.size,
@@ -494,7 +507,7 @@ pub async fn write(
 ) -> Result<Value, ToolError> {
     check_path(path)?;
     if bytes.len() > max {
-        return Err(ToolError::too_large("the file", bytes.len(), max));
+        return Err(ToolError::too_large("the file", bytes.len() as u64, max));
     }
     let existed = match stat(session, path).await? {
         Some(e) if e.directory => return Err(invalid(format!("{path} is a directory"))),

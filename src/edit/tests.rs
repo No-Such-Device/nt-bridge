@@ -222,6 +222,36 @@ fn mapping_changes_refuse_bad_input() {
     );
     assert!(change_mapping(5, &d, MappingKind::Cv, &MappingFields::default()).is_err());
     assert!(change_mapping(8, &d[..20], MappingKind::Cv, &MappingFields::default()).is_err());
+    // v8-only fields are refused on v6/v7 instead of silently ignored.
+    assert!(
+        change_mapping(
+            7,
+            &d,
+            MappingKind::Midi,
+            &MappingFields {
+                view_change: Some(false),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        change_mapping(
+            7,
+            &d,
+            MappingKind::I2c,
+            &MappingFields {
+                ignore_when_bypassed: Some(true),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    // GUIDs must be printable ASCII (no NUL or control chars), tuning non-empty.
+    assert!(wire::add("\0\0\0\0", &[]).is_err());
+    assert!(wire::add("\x01abc", &[]).is_err());
+    assert!(wire::tuning(0x11, "").is_err());
+    assert!(wire::tuning(0x11, "   \n\t").is_err());
 }
 
 #[test]

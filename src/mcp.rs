@@ -24,10 +24,25 @@ fn b64() -> base64::engine::GeneralPurpose {
     base64::engine::general_purpose::STANDARD
 }
 
-fn decode_base64(input: &str) -> Result<Vec<u8>, ToolError> {
-    b64()
-        .decode(input.trim())
-        .map_err(|e| ToolError::new(code::INVALID, format!("bad base64: {e}")))
+fn decode_base64(input: &str, what: &str, max: usize) -> Result<Vec<u8>, ToolError> {
+    let trimmed = input.trim();
+    let max_encoded = max.div_ceil(3).saturating_mul(4);
+    if trimmed.len() > max_encoded {
+        let pad = if trimmed.ends_with("==") {
+            2
+        } else {
+            usize::from(trimmed.ends_with('='))
+        };
+        let est = (trimmed.len() / 4).saturating_mul(3).saturating_sub(pad);
+        return Err(ToolError::too_large(what, est.max(max + 1) as u64, max));
+    }
+    let bytes = b64()
+        .decode(trimmed)
+        .map_err(|e| ToolError::new(code::INVALID, format!("bad base64: {e}")))?;
+    if bytes.len() > max {
+        return Err(ToolError::too_large(what, bytes.len() as u64, max));
+    }
+    Ok(bytes)
 }
 
 const INSTRUCTIONS: &str = "Tools for disting NT modules attached to this Bridge. \
@@ -48,14 +63,13 @@ Errors are {code, message, current?}.";
 /// MCP request ID (which repeats across sessions).
 static EDITS: AtomicU64 = AtomicU64::new(0);
 
+const REQUEST_ID_MAX: usize = 64;
+
 fn request_name(ctx: &RequestContext<RoleServer>) -> String {
     let n = EDITS.fetch_add(1, Ordering::Relaxed) + 1;
-    format!(
-        "{n}:{}",
-        serde_json::to_string(&ctx.id)
-            .unwrap_or_default()
-            .trim_matches('"')
-    )
+    let raw = serde_json::to_string(&ctx.id).unwrap_or_default();
+    let id: String = raw.trim_matches('"').chars().take(REQUEST_ID_MAX).collect();
+    format!("{n}:{id}")
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -782,8 +796,13 @@ impl NtMcp {
     pub async fn write_sd_file(&self, Parameters(a): Parameters<WriteSdArgs>) -> CallToolResult {
         let max = self.max_file;
         let bytes = match (a.text, a.base64) {
-            (Some(t), None) => t.into_bytes(),
-            (None, Some(b)) => match decode_base64(&b) {
+            (Some(t), None) => {
+                if t.len() > max {
+                    return reply(Err(ToolError::too_large("the file", t.len() as u64, max)));
+                }
+                t.into_bytes()
+            }
+            (None, Some(b)) => match decode_base64(&b, "the file", max) {
                 Ok(b) => b,
                 Err(e) => return reply(Err(e)),
             },
@@ -849,17 +868,10 @@ impl NtMcp {
         Parameters(a): Parameters<InstallPluginArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let bytes = match decode_base64(&a.base64) {
+        let bytes = match decode_base64(&a.base64, "the plug-in", self.max_file) {
             Ok(b) => b,
             Err(e) => return reply(Err(e)),
         };
-        if bytes.len() > self.max_file {
-            return reply(Err(ToolError::too_large(
-                "the plug-in",
-                bytes.len(),
-                self.max_file,
-            )));
-        }
         self.run_edit(
             a.nt.as_deref(),
             &ctx,

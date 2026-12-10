@@ -10,9 +10,10 @@ Expert Sleepers disting NT modules and makes them usable from elsewhere:
   `/nts/{name}/midi`, carrying MIDI as if over USB.
 - **Discovery** at `/nts`: the NTs served and their status.
 
-Several clients can use one NT at once. The Bridge keeps a model of each NT
-current with background sweeps, so a change made at the front panel, through
-the tunnel or by an agent is seen by everyone.
+Several clients can use one NT at once. The Bridge stays silent on USB when
+idle (so USB traffic does not bleed into the NT's analog outputs) and keeps
+its model fresh on demand when tools read it, on edits and tunnel writes, and
+when the NT sends CC notifications.
 
 The design is in [docs/spec/v1.md](docs/spec/v1.md), and the terms it uses
 are in [GLOSSARY.md](GLOSSARY.md).
@@ -67,7 +68,6 @@ logs every SysEx message sent to the NT.
 listen = "0.0.0.0:3848"
 token_file = "~/.config/nt-bridge/token"
 scan_all_ids = false
-sweep_interval_ms = 1000   # value sweep; at least 100
 max_file_mib = 8           # largest SD file the tools accept, 1–50
 
 [nts."11112-0077"]         # by serial (or 8-hex-digit device ID)

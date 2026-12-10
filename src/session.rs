@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout_at};
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
 /// Where the session writes bytes: a USB MIDI output, or a fake in tests.
 pub trait MidiOut: Send + 'static {
@@ -664,6 +664,8 @@ impl Task {
             return Err(SessionError::Closed);
         }
         let m = codec::build(id, cmd, payload);
+        // Every message on the wire (RUST_LOG=nt_bridge::session=trace).
+        trace!(cmd = format_args!("{cmd:#04x}"), len = m.len(), "sent");
         self.out.send(&m).map_err(SessionError::Send)?;
         if is_write {
             self.last_write = Some(Instant::now());
@@ -695,6 +697,7 @@ impl Task {
         if self.input_closed {
             return Err(SessionError::Closed);
         }
+        trace!(len = bytes.len(), "sent raw");
         self.out.send(bytes).map_err(SessionError::Send)?;
         self.last_write = Some(Instant::now());
         Ok(())

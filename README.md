@@ -57,7 +57,8 @@ Options, before or after the command:
 | `serve --token-file FILE` | bearer token file; also `NT_BRIDGE_TOKEN`. Required for any address other than loopback |
 
 Logging goes to stderr, at `info` for `serve`. Set `RUST_LOG` to change it,
-e.g. `RUST_LOG=nt_bridge=debug`.
+e.g. `RUST_LOG=nt_bridge=debug`. `RUST_LOG=info,nt_bridge::session=trace`
+logs every SysEx message sent to the NT.
 
 ### Configuration
 

@@ -159,3 +159,7 @@ Remote `nt_helper` integration over `/nts/{name}/midi` is planned on the
 
 For architecture notes, design specs, running tests, wire-level SysEx tracing,
 and hardware probes, see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+
+## License
+
+Licensed under the [MIT License](LICENSE).

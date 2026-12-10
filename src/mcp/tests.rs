@@ -151,6 +151,7 @@ fn every_tool_has_a_schema() {
         "show_parameter",
         "search_parameters",
         "list_algorithms",
+        "show_settings",
         "show_routing",
         "show_screen",
         "show_cpu",

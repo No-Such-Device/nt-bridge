@@ -1,30 +1,20 @@
-//! Operations on an NT (spec §5, "operations, not state"): the screen, CPU
-//! and memory, and SD-card files. They go straight to the session; none of
-//! them changes the NT model.
+//! Operations on an NT (not model state): the screen, CPU, memory, and
+//! SD-card files. They go straight to the session; none changes the NT model.
 
 use crate::codec;
 use crate::protocol::LibraryEntry;
 use crate::sd::{self, Entry};
-use crate::session::{Priority, Request, Session, SessionError};
+use crate::session::{Priority, Request, Session};
 use crate::view::{ToolError, code};
 use serde_json::{Value, json};
 
 /// The largest file the Bridge reads or writes, unless configured.
-pub const DEFAULT_MAX_FILE: usize = 8 << 20;
+pub const DEFAULT_MAX_FILE: usize = crate::config::DEFAULT_MAX_FILE_MIB as usize * (1 << 20);
 /// The NT refuses longer requests.
 const PATH_MAX: usize = 1000;
 
-pub const SCREEN_WIDTH: usize = 256;
-pub const SCREEN_HEIGHT: usize = 64;
-
-pub fn session_error(e: SessionError) -> ToolError {
-    let c = match e {
-        SessionError::Timeout | SessionError::Unresponsive => code::NT_UNRESPONSIVE,
-        SessionError::Closed => code::NT_ABSENT,
-        _ => code::NT_ERROR,
-    };
-    ToolError::new(c, e.to_string())
-}
+const SCREEN_WIDTH: usize = 256;
+const SCREEN_HEIGHT: usize = 64;
 
 fn invalid(m: impl Into<String>) -> ToolError {
     ToolError::new(code::INVALID, m)
@@ -34,7 +24,7 @@ async fn ask(session: &Session, cmd: u8, payload: &[u8]) -> Result<Vec<u8>, Tool
     let r = session
         .request(Request::new(cmd, payload), Priority::Client)
         .await
-        .map_err(session_error)?;
+        .map_err(|e| ToolError::from_session(&e))?;
     r.payload()
         .map(<[u8]>::to_vec)
         .ok_or_else(|| ToolError::new(code::NT_ERROR, "empty reply"))
@@ -47,7 +37,7 @@ async fn ask(session: &Session, cmd: u8, payload: &[u8]) -> Result<Vec<u8>, Tool
 /// a format byte, then either one byte per pixel or (format 1) runs. A run
 /// byte's low nibble is the pixel; below 0x70 its high nibble is the length
 /// less one, else the next byte is the length less eight.
-pub fn decode_screen(p: &[u8]) -> Option<Vec<u8>> {
+fn decode_screen(p: &[u8]) -> Option<Vec<u8>> {
     let n = SCREEN_WIDTH * SCREEN_HEIGHT;
     let (&format, data) = p.split_first()?;
     let mut px = Vec::with_capacity(n);
@@ -75,7 +65,7 @@ pub fn decode_screen(p: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The screen as a greyscale PNG, each pixel `scale` × `scale`.
-pub fn screen_png(pixels: &[u8], scale: usize) -> Vec<u8> {
+fn screen_png(pixels: &[u8], scale: usize) -> Vec<u8> {
     let (w, h) = (SCREEN_WIDTH * scale, SCREEN_HEIGHT * scale);
     // The display's 16 levels, brightened as the NT's own panel looks.
     let level: Vec<u8> = (0..16)
@@ -101,9 +91,12 @@ pub fn screen_png(pixels: &[u8], scale: usize) -> Vec<u8> {
     out
 }
 
-/// `show_screen`: a PNG of the NT's display.
+/// `show_screen`: a PNG of the NT's display (`scale` 1–4).
 pub async fn screen(session: &Session, scale: usize) -> Result<Vec<u8>, ToolError> {
-    // 1 asks for the run-length form (fw 1.21+).
+    if !(1..=4).contains(&scale) {
+        return Err(invalid("scale is 1–4"));
+    }
+    // 1 asks for the run-length form.
     let p = ask(session, 0x01, &[0x01]).await?;
     let px = decode_screen(&p)
         .ok_or_else(|| ToolError::new(code::NT_ERROR, "the screenshot could not be decoded"))?;
@@ -123,7 +116,7 @@ const POOLS: [&str; 4] = ["sram", "dram", "dtc", "itc"];
 
 /// A `0x39` reply: status 3, then twelve 5-byte numbers: totals, used, and
 /// what the algorithm asked about needs, each for SRAM, DRAM, DTC and ITC.
-pub fn parse_memory(p: &[u8]) -> Option<Value> {
+fn parse_memory(p: &[u8]) -> Option<Value> {
     if p.len() != 61 || p[0] != 3 {
         return None;
     }
@@ -152,7 +145,7 @@ pub fn parse_memory(p: &[u8]) -> Option<Value> {
 /// for a GUID the NT does not list, a plug-in it has not loaded (the NT
 /// cannot size one), or values outside the algorithm's ranges: the NT
 /// answers those with no sizes, or sizes for values it clamped.
-pub fn memory_request(
+fn memory_request(
     library: &[LibraryEntry],
     guid: &str,
     specs: &[i32],
@@ -287,15 +280,9 @@ pub async fn stat(session: &Session, path: &str) -> Result<Option<Entry>, ToolEr
         .find(|e| e.name.eq_ignore_ascii_case(name)))
 }
 
-fn too_large(what: &str, size: usize, max: usize) -> ToolError {
-    ToolError::new(
-        "too_large",
-        format!("{what} is {size} bytes; the limit is {max} (max_file_mib in the Bridge's config)"),
-    )
-}
-
-/// `read_sd_file`: the whole file, after checking its listing.
-pub async fn read(session: &Session, path: &str, max: usize) -> Result<Vec<u8>, ToolError> {
+/// Whole-file read helper for unit tests.
+#[cfg(test)]
+async fn read(session: &Session, path: &str, max: usize) -> Result<Vec<u8>, ToolError> {
     let entry = file_entry(session, path, max).await?;
     download(session, path, &entry).await
 }
@@ -310,14 +297,13 @@ async fn file_entry(session: &Session, path: &str, max: usize) -> Result<Entry, 
         return Err(invalid(format!("{path} is a directory; use list_sd")));
     }
     if entry.size > max as u64 {
-        return Err(too_large(path, entry.size as usize, max));
+        return Err(ToolError::too_large(path, entry.size as usize, max));
     }
     Ok(entry)
 }
 
-/// Download a whole file (the NT has no partial download: offset and count
-/// fields after the path are ignored, checked on fw 1.21.0beta) and check
-/// its length against the listing.
+/// Download a whole file (the NT has no partial download) and check its length
+/// against the listing.
 async fn download(session: &Session, path: &str, entry: &Entry) -> Result<Vec<u8>, ToolError> {
     let p = sd(session, sd::download(path)).await?;
     let bytes = sd::parse_download(&p)
@@ -390,8 +376,8 @@ pub struct Piece {
 }
 
 /// Most of a file one `read_sd_file` reply carries, and the default.
-pub const READ_MAX: usize = 64 << 10;
-pub const READ_DEFAULT: usize = 32 << 10;
+const READ_MAX: usize = 64 << 10;
+const READ_DEFAULT: usize = 32 << 10;
 
 /// `read_sd_file`: `length` bytes from `offset`. The file is downloaded
 /// whole and kept (see [`FileCache`]), so the next piece comes from the
@@ -508,7 +494,7 @@ pub async fn write(
 ) -> Result<Value, ToolError> {
     check_path(path)?;
     if bytes.len() > max {
-        return Err(too_large("the file", bytes.len(), max));
+        return Err(ToolError::too_large("the file", bytes.len(), max));
     }
     let existed = match stat(session, path).await? {
         Some(e) if e.directory => return Err(invalid(format!("{path} is a directory"))),

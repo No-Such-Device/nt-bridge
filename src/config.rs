@@ -1,4 +1,4 @@
-//! `~/.config/nt-bridge/config.toml` (spec §11). Flags override it.
+//! `~/.config/nt-bridge/config.toml`. Flags override it.
 //!
 //! ```toml
 //! listen = "0.0.0.0:3848"
@@ -16,8 +16,9 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-/// Largest file the SD tools accept, at most (spec §8).
-pub const MAX_FILE_MIB: u64 = 50;
+/// Default and maximum SD file size limit, in MiB.
+pub const DEFAULT_MAX_FILE_MIB: u64 = 8;
+const MAX_FILE_MIB: u64 = 50;
 
 #[derive(Debug, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -43,19 +44,26 @@ fn home() -> Option<PathBuf> {
 }
 
 /// `~/` at the start of a path means the home directory.
-pub fn expand(p: &Path) -> PathBuf {
+fn expand(p: &Path) -> PathBuf {
     match (p.strip_prefix("~"), home()) {
         (Ok(rest), Some(h)) => h.join(rest),
         _ => p.to_path_buf(),
     }
 }
 
-pub fn default_path() -> Option<PathBuf> {
+fn default_path() -> Option<PathBuf> {
     home().map(|h| h.join(".config/nt-bridge/config.toml"))
 }
 
+fn valid_nt_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| (0x21..=0x7E).contains(&b) && b != b'/')
+}
+
 impl Config {
-    pub fn parse(text: &str) -> anyhow::Result<Config> {
+    fn parse(text: &str) -> anyhow::Result<Config> {
         let c: Config = toml::from_str(text)?;
         if let Some(m) = c.max_file_mib
             && !(1..=MAX_FILE_MIB).contains(&m)
@@ -64,10 +72,15 @@ impl Config {
         }
         let mut names = std::collections::BTreeSet::new();
         for (id, nt) in &c.nts {
-            if let Some(n) = &nt.name
-                && !names.insert(n.as_str())
-            {
-                anyhow::bail!("NT name \"{n}\" is given twice");
+            if let Some(n) = &nt.name {
+                if !valid_nt_name(n) {
+                    anyhow::bail!(
+                        "nts.\"{id}\".name \"{n}\" must be non-empty printable ASCII without spaces or '/'"
+                    );
+                }
+                if !names.insert(n.as_str()) {
+                    anyhow::bail!("NT name \"{n}\" is given twice");
+                }
             }
             if nt.sysex_id.is_some_and(|s| s > 126) {
                 anyhow::bail!("nts.\"{id}\".sysex_id must be 0–126");
@@ -96,8 +109,23 @@ impl Config {
         }
     }
 
-    pub fn nt(&self, identity: &str) -> Option<&NtConfig> {
-        self.nts.get(identity)
+    pub fn max_file_bytes(&self) -> usize {
+        self.max_file_mib.unwrap_or(DEFAULT_MAX_FILE_MIB) as usize * (1 << 20)
+    }
+
+    pub fn scan_all(&self, flag: bool) -> bool {
+        flag || self.scan_all_ids.unwrap_or(false)
+    }
+
+    pub fn nt_name(&self, identity: &str, default: impl FnOnce() -> String) -> String {
+        self.nts
+            .get(identity)
+            .and_then(|c| c.name.clone())
+            .unwrap_or_else(default)
+    }
+
+    pub fn sysex_id(&self, identity: &str, flag: Option<u8>) -> Option<u8> {
+        flag.or_else(|| self.nts.get(identity).and_then(|c| c.sysex_id))
     }
 }
 
@@ -138,17 +166,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.listen, Some("0.0.0.0:3848".parse().unwrap()));
-        assert_eq!(c.nt("11112-0077").unwrap().name.as_deref(), Some("left"));
-        assert_eq!(c.nt("11112-0077").unwrap().sysex_id, Some(3));
+        assert_eq!(c.nt_name("11112-0077", || "fallback".into()), "left");
+        assert_eq!(c.sysex_id("11112-0077", None), Some(3));
+        assert_eq!(c.sysex_id("11112-0077", Some(7)), Some(7));
     }
 
     #[test]
     fn rejects_bad_values_and_unknown_keys() {
         assert!(Config::parse("max_file_mib = 51").is_err());
-        assert!(Config::parse("sweep_interval_ms = 1000").is_err());
         assert!(Config::parse("[nts.x]\nsysex_id = 127").is_err());
         assert!(Config::parse("lisen = \"x\"").is_err());
         assert!(Config::parse("[nts.a]\nname = \"x\"\n[nts.b]\nname = \"x\"").is_err());
+        assert!(Config::parse("[nts.a]\nname = \"\"").is_err());
+        assert!(Config::parse("[nts.a]\nname = \"a/b\"").is_err());
+        assert!(Config::parse("[nts.a]\nname = \"a b\"").is_err());
     }
 
     #[test]

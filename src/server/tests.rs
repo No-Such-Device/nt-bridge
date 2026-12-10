@@ -5,12 +5,7 @@ use axum::response::Response;
 use tower::ServiceExt;
 
 fn cfg(listen: &str, token: Option<&str>) -> ServeConfig {
-    ServeConfig {
-        listen: listen.parse().unwrap(),
-        token: token.map(Into::into),
-        max_body: body_limit(8 << 20),
-        max_file: 8 << 20,
-    }
+    ServeConfig::new(listen.parse().unwrap(), token.map(Into::into), 8 << 20).unwrap()
 }
 
 async fn get(app: &Router, path: &str, token: Option<&str>) -> (StatusCode, Value) {
@@ -30,12 +25,26 @@ async fn get(app: &Router, path: &str, token: Option<&str>) -> (StatusCode, Valu
 
 #[test]
 fn a_token_is_required_beyond_loopback() {
-    assert!(check(&cfg("127.0.0.1:3848", None)).is_ok());
-    assert!(check(&cfg("[::1]:3848", None)).is_ok());
-    let e = check(&cfg("0.0.0.0:3848", None)).unwrap_err();
+    assert!(ServeConfig::new("127.0.0.1:3848".parse().unwrap(), None, 8 << 20).is_ok());
+    assert!(ServeConfig::new("[::1]:3848".parse().unwrap(), None, 8 << 20).is_ok());
+    let e = ServeConfig::new("0.0.0.0:3848".parse().unwrap(), None, 8 << 20).unwrap_err();
     assert!(e.to_string().contains("needs a token"));
-    assert!(check(&cfg("192.168.1.5:3848", Some("s3cret"))).is_ok());
-    assert!(check(&cfg("127.0.0.1:3848", Some(""))).is_err());
+    assert!(
+        ServeConfig::new(
+            "192.168.1.5:3848".parse().unwrap(),
+            Some("s3cret".into()),
+            8 << 20
+        )
+        .is_ok()
+    );
+    assert!(
+        ServeConfig::new(
+            "127.0.0.1:3848".parse().unwrap(),
+            Some(String::new()),
+            8 << 20
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -252,15 +261,31 @@ async fn loopback_refuses_browser_origins_and_foreign_hosts_everywhere() {
         app.clone().oneshot(req).await.unwrap().status(),
         StatusCode::FORBIDDEN
     );
-    let req = HttpRequest::get("/nts")
-        .header(header::HOST, "evil.example:3848")
-        .body(Body::empty())
-        .unwrap();
-    assert_eq!(
-        app.clone().oneshot(req).await.unwrap().status(),
-        StatusCode::FORBIDDEN
-    );
-    for host in ["localhost:3848", "[::1]:3848", "127.0.0.1"] {
+    for bad in [
+        "evil.example:3848",
+        "[::1]evil.example",
+        "[localhost]foo",
+        "[::1",
+        "localhost:notaport",
+        "user@localhost:3848",
+    ] {
+        let req = HttpRequest::get("/nts")
+            .header(header::HOST, bad)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::FORBIDDEN,
+            "{bad}"
+        );
+    }
+    for host in [
+        "localhost:3848",
+        "LOCALHOST:3848",
+        "[::1]:3848",
+        "127.0.0.1",
+        "127.0.0.2:3848",
+    ] {
         let req = HttpRequest::get("/nts")
             .header(header::HOST, host)
             .body(Body::empty())
@@ -276,8 +301,7 @@ async fn loopback_refuses_browser_origins_and_foreign_hosts_everywhere() {
 #[tokio::test]
 async fn bodies_over_the_limit_are_refused() {
     let reg = crate::mcp::tests::registry(true);
-    let mut c = cfg("127.0.0.1:3848", None);
-    c.max_body = 1024;
+    let c = cfg("127.0.0.1:3848", None).with_max_body(1024);
     let app = router(reg, &c, CancellationToken::new());
     let big = format!(
         r#"{{"jsonrpc":"2.0","id":1,"method":"ping","params":{{"pad":"{}"}}}}"#,

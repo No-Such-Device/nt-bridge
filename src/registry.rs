@@ -56,19 +56,24 @@ impl NtEntry {
         v
     }
 
-    /// The model, for reading. Reads come from the model even while the NT
-    /// is unresponsive or absent; the reply then says so.
-    pub fn model(&self) -> Result<Arc<NtModel>, ToolError> {
-        let Some(handle) = &self.model else {
-            return Err(ToolError::new(
+    /// The tracker handle for a supported NT (even while its initial read is
+    /// still in progress).
+    pub fn handle(&self) -> Result<&ModelHandle, ToolError> {
+        self.model.as_ref().ok_or_else(|| {
+            ToolError::new(
                 code::NT_UNSUPPORTED,
                 format!(
                     "{} runs firmware {}; the Bridge supports 1.21 and later",
                     self.name, self.firmware
                 ),
-            ));
-        };
-        handle.current().ok_or_else(|| {
+            )
+        })
+    }
+
+    /// The tracker handle and current model, once the initial read is done.
+    pub fn ready(&self) -> Result<(&ModelHandle, Arc<NtModel>), ToolError> {
+        let handle = self.handle()?;
+        let model = handle.current().ok_or_else(|| {
             let (c, why) = match self.status() {
                 NtStatus::Absent => (code::NT_ABSENT, "is absent"),
                 _ => (
@@ -77,7 +82,14 @@ impl NtEntry {
                 ),
             };
             ToolError::new(c, format!("{} {why}", self.name))
-        })
+        })?;
+        Ok((handle, model))
+    }
+
+    /// The model, for reading. Reads come from the model even while the NT
+    /// is unresponsive or absent; the reply then says so.
+    pub fn model(&self) -> Result<Arc<NtModel>, ToolError> {
+        self.ready().map(|(_, m)| m)
     }
 }
 

@@ -24,25 +24,36 @@ pub mod code {
     pub const NT_UNSUPPORTED: &str = "nt_unsupported";
     pub const NT_ERROR: &str = "nt_error";
     pub const NOT_CONFIRMED: &str = "not_confirmed";
+    pub const TOO_LARGE: &str = "too_large";
     /// A request the Bridge cannot send as asked (bad range, wrong kind).
     pub const INVALID: &str = "invalid_argument";
 }
 
 impl ToolError {
-    /// The error for a failed read of the NT.
-    pub fn from_read(e: &crate::reader::ReadError) -> ToolError {
-        use crate::reader::ReadError;
+    pub fn from_session(e: &crate::session::SessionError) -> ToolError {
         use crate::session::SessionError;
         let c = match e {
-            ReadError::Session(SessionError::Timeout | SessionError::Unresponsive) => {
-                code::NT_UNRESPONSIVE
-            }
-            ReadError::Session(SessionError::Closed) => code::NT_ABSENT,
-            // Retrying usually works: the preset changed under the read.
-            ReadError::Session(SessionError::NoReply) => code::NT_ERROR,
-            ReadError::Session(_) | ReadError::Malformed(_) => code::NT_ERROR,
+            SessionError::Timeout | SessionError::Unresponsive => code::NT_UNRESPONSIVE,
+            SessionError::Closed => code::NT_ABSENT,
+            _ => code::NT_ERROR,
         };
         ToolError::new(c, e.to_string())
+    }
+
+    pub fn from_read(e: &crate::reader::ReadError) -> ToolError {
+        match e {
+            crate::reader::ReadError::Session(s) => ToolError::from_session(s),
+            crate::reader::ReadError::Malformed(_) => ToolError::new(code::NT_ERROR, e.to_string()),
+        }
+    }
+
+    pub fn too_large(what: &str, size: usize, max: usize) -> ToolError {
+        ToolError::new(
+            code::TOO_LARGE,
+            format!(
+                "{what} is {size} bytes; the limit is {max} (max_file_mib in the Bridge's config)"
+            ),
+        )
     }
 
     pub fn new(code: &'static str, message: impl Into<String>) -> ToolError {
@@ -86,13 +97,13 @@ pub struct ParamRef {
 
 /// The most items one page holds, whatever `limit` asks for: a page of
 /// detailed parameters or search matches stays near 25 KB.
-pub const PAGE_MAX: usize = 100;
+const PAGE_MAX: usize = 100;
 
 /// A page of a longer list.
 #[derive(Debug, Clone, Copy)]
 pub struct Paging {
-    pub offset: usize,
-    pub limit: usize,
+    offset: usize,
+    limit: usize,
 }
 
 impl Paging {
@@ -103,13 +114,15 @@ impl Paging {
         }
     }
 
-    /// The page of `items`, plus `{total, offset, next_offset?}`.
-    pub fn apply<T>(&self, items: Vec<T>) -> (Vec<T>, Value) {
+    /// Slice `items` to this page, mapping only the items on the page, and
+    /// return `{total, offset, next_offset?}`.
+    pub fn page<T, U>(&self, items: Vec<T>, map: impl FnMut(T) -> U) -> (Vec<U>, Value) {
         let total = items.len();
-        let page: Vec<T> = items
+        let page: Vec<U> = items
             .into_iter()
             .skip(self.offset)
             .take(self.limit)
+            .map(map)
             .collect();
         let end = self.offset + page.len();
         let mut info = json!({ "total": total, "offset": self.offset });
@@ -148,14 +161,13 @@ pub fn display(model: &NtModel, slot: &Slot, number: u16) -> Option<String> {
         format!("{scaled:.pot$}")
     };
     // The NT's unit strings carry their own spacing (" BPM", "Hz").
-    let suffix = model
-        .unit_strings
-        .get((p.info.unit as usize).wrapping_sub(1))
+    let suffix = (p.info.unit as usize)
+        .checked_sub(1)
+        .and_then(|idx| model.unit_strings.get(idx))
         .map_or("", String::as_str);
     Some(format!("{number}{suffix}").trim_end().to_string())
 }
 
-/// The algorithm's name from the library.
 fn algorithm_name<'a>(model: &'a NtModel, guid: &str) -> Option<&'a str> {
     model
         .library
@@ -171,14 +183,16 @@ pub fn slot<'a>(
     expect: Option<&Expect>,
 ) -> Result<&'a Slot, ToolError> {
     let Some(s) = model.preset.slots.get(index) else {
-        return Err(ToolError::new(
-            code::NOT_FOUND,
+        let len = model.preset.slots.len();
+        let msg = if len == 0 {
+            format!("no slot {index}; the preset has no slots")
+        } else {
             format!(
-                "no slot {index}; the preset has {} slots (0–{})",
-                model.preset.slots.len(),
-                model.preset.slots.len().saturating_sub(1)
-            ),
-        ));
+                "no slot {index}; the preset has {len} slots (0–{})",
+                len - 1
+            )
+        };
+        return Err(ToolError::new(code::NOT_FOUND, msg));
     };
     if let Some(e) = expect {
         let specs_ok = e
@@ -202,29 +216,40 @@ pub fn slot<'a>(
 /// Resolve a parameter reference to its number.
 pub fn parameter(s: &Slot, r: &ParamRef) -> Result<u16, ToolError> {
     let count = s.shape.parameters.len();
+    if r.parameter.is_some() && r.name.is_some() {
+        return Err(ToolError::new(
+            code::INVALID,
+            "give either a parameter number or a name, not both",
+        ));
+    }
     if let Some(n) = r.parameter {
         return if (n as usize) < count {
             Ok(n)
         } else {
-            Err(ToolError::new(
-                code::NOT_FOUND,
-                format!(
-                    "no parameter {n}; slot has {count} (0–{})",
-                    count.saturating_sub(1)
-                ),
-            ))
+            let msg = if count == 0 {
+                format!("no parameter {n}; slot has no parameters")
+            } else {
+                format!("no parameter {n}; slot has {count} (0–{})", count - 1)
+            };
+            Err(ToolError::new(code::NOT_FOUND, msg))
         };
     }
     let Some(name) = r.name.as_deref() else {
         return Err(ToolError::new(
-            code::NOT_FOUND,
+            code::INVALID,
             "give a parameter number or a name",
         ));
     };
     let want = name.trim().to_lowercase();
+    if want.is_empty() {
+        return Err(ToolError::new(
+            code::INVALID,
+            "parameter name cannot be empty",
+        ));
+    }
     let occurrence = r.occurrence.unwrap_or(1) as usize;
     if occurrence == 0 {
-        return Err(ToolError::new(code::NOT_FOUND, "occurrence counts from 1"));
+        return Err(ToolError::new(code::INVALID, "occurrence counts from 1"));
     }
     let matches: Vec<u16> = s
         .shape
@@ -392,11 +417,7 @@ pub fn preset(model: &NtModel) -> Value {
 /// `show_slot`: the slot and a page of its parameters.
 pub fn slot_view(model: &NtModel, index: usize, s: &Slot, detail: bool, paging: Paging) -> Value {
     let numbers: Vec<u16> = (0..s.shape.parameters.len() as u16).collect();
-    let (page, info) = paging.apply(numbers);
-    let parameters: Vec<Value> = page
-        .into_iter()
-        .map(|n| parameter_json(model, s, n, detail))
-        .collect();
+    let (parameters, info) = paging.page(numbers, |n| parameter_json(model, s, n, detail));
     let mut v = slot_summary(model, index, s);
     v["revision"] = json!(model.revision);
     v["parameters_page"] = info;
@@ -438,28 +459,30 @@ pub fn search(
         slot(model, i, None)?;
     }
     let want = query.trim().to_lowercase();
-    let mut hits = Vec::new();
+    let mut hits: Vec<(usize, &Slot, u16)> = Vec::new();
     for (i, s) in model.preset.slots.iter().enumerate() {
         if only_slot.is_some_and(|o| o != i) {
             continue;
         }
         for (n, p) in s.shape.parameters.iter().enumerate() {
             if p.info.name.to_lowercase().contains(&want) {
-                let mut v = parameter_json(model, s, n as u16, false);
-                v["slot"] = json!(i);
-                v["slot_name"] = json!(s.name);
-                hits.push(v);
+                hits.push((i, s, n as u16));
             }
         }
     }
-    let (page, info) = paging.apply(hits);
+    let (page, info) = paging.page(hits, |(i, s, n)| {
+        let mut v = parameter_json(model, s, n, false);
+        v["slot"] = json!(i);
+        v["slot_name"] = json!(s.name);
+        v
+    });
     Ok(json!({ "revision": model.revision, "page": info, "matches": page }))
 }
 
 /// `list_algorithms`: the library, optionally filtered by name or GUID.
 pub fn algorithms(model: &NtModel, query: Option<&str>, paging: Paging) -> Value {
     let want = query.map(|q| q.trim().to_lowercase());
-    let items: Vec<Value> = model
+    let matched: Vec<_> = model
         .library
         .iter()
         .filter(|a| {
@@ -467,22 +490,21 @@ pub fn algorithms(model: &NtModel, query: Option<&str>, paging: Paging) -> Value
                 a.name.to_lowercase().contains(w) || a.guid.to_lowercase().contains(w)
             })
         })
-        .map(|a| {
-            let mut v = json!({ "guid": a.guid, "name": a.name });
-            if !a.specifications.is_empty() {
-                v["specifications"] = json!(a.specifications);
-            }
-            if a.is_plugin {
-                v["plugin"] = json!(true);
-                v["loaded"] = json!(a.is_loaded);
-                if let Some(f) = &a.filename {
-                    v["filename"] = json!(f);
-                }
-            }
-            v
-        })
         .collect();
-    let (page, info) = paging.apply(items);
+    let (page, info) = paging.page(matched, |a| {
+        let mut v = json!({ "guid": a.guid, "name": a.name });
+        if !a.specifications.is_empty() {
+            v["specifications"] = json!(a.specifications);
+        }
+        if a.is_plugin {
+            v["plugin"] = json!(true);
+            v["loaded"] = json!(a.is_loaded);
+            if let Some(f) = &a.filename {
+                v["filename"] = json!(f);
+            }
+        }
+        v
+    });
     json!({ "revision": model.revision, "page": info, "algorithms": page })
 }
 
@@ -490,7 +512,7 @@ pub fn algorithms(model: &NtModel, query: Option<&str>, paging: Paging) -> Value
 pub fn settings(model: &NtModel, query: Option<&str>, paging: Paging) -> Value {
     use crate::protocol::{setting_flag, setting_type};
     let want = query.map(|q| q.trim().to_lowercase());
-    let items: Vec<Value> = model
+    let matched: Vec<_> = model
         .settings
         .iter()
         .filter(|s| {
@@ -499,40 +521,55 @@ pub fn settings(model: &NtModel, query: Option<&str>, paging: Paging) -> Value {
                     || s.group.join(" > ").to_lowercase().contains(w)
             })
         })
-        .map(|s| {
-            let mut v = json!({
-                "id": s.info.id,
-                "group": s.group.join(" > "),
-                "name": s.info.name,
-                "display": s.value.display,
-            });
-            if let Some(raw) = s.value.raw {
-                v["value"] = json!(raw);
-            }
-            if !s.info.enums.is_empty() {
-                v["options"] = json!(s.info.enums);
-            } else if s.info.kind < setting_type::NAME {
-                v["min"] = json!(s.info.min);
-                v["max"] = json!(s.info.max);
-                v["default"] = json!(s.info.default);
-            }
-            let flags: Vec<&str> = [
-                (setting_flag::RESTART, "restarts_audio"),
-                (setting_flag::REBOOT, "needs_reboot"),
-                (setting_flag::READ_ONLY, "read_only"),
-            ]
-            .iter()
-            .filter(|(f, _)| s.info.flags & f != 0)
-            .map(|&(_, n)| n)
-            .collect();
-            if !flags.is_empty() {
-                v["flags"] = json!(flags);
-            }
-            v
-        })
         .collect();
-    let (page, info) = paging.apply(items);
+    let (page, info) = paging.page(matched, |s| {
+        let mut v = json!({
+            "id": s.info.id,
+            "group": s.group.join(" > "),
+            "name": s.info.name,
+            "display": s.value.display,
+        });
+        if let Some(raw) = s.value.raw {
+            v["value"] = json!(raw);
+        }
+        if !s.info.enums.is_empty() {
+            v["options"] = json!(s.info.enums);
+        } else if s.info.kind < setting_type::NAME {
+            v["min"] = json!(s.info.min);
+            v["max"] = json!(s.info.max);
+            v["default"] = json!(s.info.default);
+        }
+        let flags: Vec<&str> = [
+            (setting_flag::RESTART, "restarts_audio"),
+            (setting_flag::REBOOT, "needs_reboot"),
+            (setting_flag::READ_ONLY, "read_only"),
+        ]
+        .iter()
+        .filter(|(f, _)| s.info.flags & f != 0)
+        .map(|&(_, n)| n)
+        .collect();
+        if !flags.is_empty() {
+            v["flags"] = json!(flags);
+        }
+        v
+    });
     json!({ "revision": model.revision, "page": info, "settings": page })
+}
+
+/// `list_sd`: paged directory entries.
+pub(crate) fn sd_list(path: &str, entries: Vec<crate::sd::Entry>, paging: Paging) -> Value {
+    let (page, info) = paging.page(entries, |e| {
+        let mut v = if e.directory {
+            json!({ "name": format!("{}/", e.name) })
+        } else {
+            json!({ "name": e.name, "size": e.size })
+        };
+        if let Some(m) = e.modified {
+            v["modified"] = json!(m);
+        }
+        v
+    });
+    json!({ "path": path, "entries": page, "page": info })
 }
 
 /// `changes_since`: `{revision, events: [{revision, kind, source, …}], truncated}`.

@@ -180,7 +180,22 @@ fn parameters_by_number_name_and_occurrence() {
         code::NOT_FOUND
     );
     let e = parameter(s, &r(None, Some("Gain"), Some(0))).unwrap_err();
+    assert_eq!(e.code, code::INVALID);
     assert_eq!(e.message, "occurrence counts from 1");
+    assert_eq!(
+        parameter(s, &r(None, None, None)).unwrap_err().code,
+        code::INVALID
+    );
+    assert_eq!(
+        parameter(s, &r(Some(0), Some("Bypass"), None))
+            .unwrap_err()
+            .code,
+        code::INVALID
+    );
+    assert_eq!(
+        parameter(s, &r(None, Some("   "), None)).unwrap_err().code,
+        code::INVALID
+    );
 }
 
 #[test]

@@ -20,20 +20,20 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 /// The largest message a client may send or be sent.
-pub const MAX_MESSAGE: usize = codec::MAX_SYSEX;
+const MAX_MESSAGE: usize = codec::MAX_SYSEX;
 /// What may wait to be sent to one client before it is closed as too slow.
 /// A single message may be larger (an SD download).
-pub const QUEUE_MESSAGES: usize = 1000;
-pub const QUEUE_BYTES: usize = 16 << 20;
+const QUEUE_MESSAGES: usize = 1000;
+const QUEUE_BYTES: usize = 16 << 20;
 /// Requests from one client sent on but not yet answered; at either limit
 /// the Bridge stops reading from the client until replies come.
-pub const IN_FLIGHT: usize = 1000;
-pub const IN_FLIGHT_BYTES: usize = 128 << 20;
+const IN_FLIGHT: usize = 1000;
+const IN_FLIGHT_BYTES: usize = 128 << 20;
 /// How long a close frame may take to go to a client that is not reading.
 const CLOSE_WAIT: Duration = Duration::from_secs(1);
 
-/// Close codes (spec §10).
-pub mod close {
+/// WebSocket close codes.
+mod close {
     /// The Bridge is shutting down.
     pub const GOING_AWAY: u16 = 1001;
     pub const NT_ABSENT: u16 = 4001;
@@ -41,7 +41,7 @@ pub mod close {
 }
 
 /// `GET /nts/{name}/midi`.
-pub async fn handler(
+pub(crate) async fn handler(
     ws: WebSocketUpgrade,
     Path(name): Path<String>,
     State(registry): State<Arc<Registry>>,
@@ -208,7 +208,8 @@ async fn run(
     let outbox = Arc::new(Outbox::new(out_tx, close_tx));
     let in_flight = Arc::new(InFlight::default());
     // The ID this client last used: for NT output that answers nothing.
-    let last_id = Arc::new(AtomicU8::new(0));
+    // Defaults to the NT's current ID until the client sends its first frame.
+    let last_id = Arc::new(AtomicU8::new(session.sysex_id()));
 
     // Replies, in the order their requests were sent.
     let (pending_tx, mut pending_rx) = mpsc::unbounded_channel::<Pending>();

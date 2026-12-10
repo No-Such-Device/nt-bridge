@@ -24,6 +24,12 @@ fn b64() -> base64::engine::GeneralPurpose {
     base64::engine::general_purpose::STANDARD
 }
 
+fn decode_base64(input: &str) -> Result<Vec<u8>, ToolError> {
+    b64()
+        .decode(input.trim())
+        .map_err(|e| ToolError::new(code::INVALID, format!("bad base64: {e}")))
+}
+
 const INSTRUCTIONS: &str = "Tools for disting NT modules attached to this Bridge. \
 Every tool takes an optional `nt` (an NT name from list_nts; omit it when only one NT is connected). \
 Slots are addressed by position from 0; parameters by number, or by `name` plus `occurrence` (from 1). \
@@ -42,17 +48,14 @@ Errors are {code, message, current?}.";
 /// MCP request ID (which repeats across sessions).
 static EDITS: AtomicU64 = AtomicU64::new(0);
 
-fn request_name(ctx: Option<&RequestContext<RoleServer>>) -> String {
+fn request_name(ctx: &RequestContext<RoleServer>) -> String {
     let n = EDITS.fetch_add(1, Ordering::Relaxed) + 1;
-    match ctx {
-        Some(c) => format!(
-            "{n}:{}",
-            serde_json::to_string(&c.id)
-                .unwrap_or_default()
-                .trim_matches('"')
-        ),
-        None => n.to_string(),
-    }
+    format!(
+        "{n}:{}",
+        serde_json::to_string(&ctx.id)
+            .unwrap_or_default()
+            .trim_matches('"')
+    )
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -494,10 +497,10 @@ fn with_status(nt: &NtEntry, mut v: Value) -> Value {
 
 impl NtMcp {
     /// Run an edit on the named NT.
-    pub async fn edit(
+    async fn run_edit(
         &self,
         nt: Option<&str>,
-        request: String,
+        ctx: &RequestContext<RoleServer>,
         expect: Option<Expect>,
         edit: Edit,
     ) -> CallToolResult {
@@ -505,14 +508,14 @@ impl NtMcp {
             Ok(e) => e,
             Err(e) => return reply(Err(e)),
         };
-        if let Err(e) = entry.model() {
-            return reply(Err(e));
-        }
-        let handle = entry.model.as_ref().expect("model() checked it");
+        let handle = match entry.ready() {
+            Ok((h, _)) => h,
+            Err(e) => return reply(Err(e)),
+        };
         reply(
             handle
                 .edit(EditRequest {
-                    request,
+                    request: request_name(ctx),
                     expect,
                     edit,
                 })
@@ -540,28 +543,21 @@ impl NtMcp {
         self
     }
 
-    /// The session of a supported NT, for an operation.
-    fn session(
-        &self,
-        nt: Option<&str>,
-    ) -> Result<(Arc<NtEntry>, crate::session::Session), ToolError> {
-        let entry = self.registry.find(nt)?;
-        entry.model()?;
-        let session = entry.session.clone();
-        Ok((entry, session))
-    }
-
-    /// Run an operation and reply with its result and the NT's status.
+    /// Run an operation on a ready supported NT and reply with its result,
+    /// current revision, and NT status.
     async fn operate<F, Fut>(&self, nt: Option<&str>, f: F) -> CallToolResult
     where
-        F: FnOnce(crate::session::Session) -> Fut,
+        F: FnOnce(Arc<NtEntry>, Arc<crate::model::NtModel>) -> Fut,
         Fut: std::future::Future<Output = Result<Value, ToolError>>,
     {
-        let (entry, session) = match self.session(nt) {
-            Ok(s) => s,
+        let (entry, model) = match self.registry.find(nt).and_then(|e| {
+            let m = e.model()?;
+            Ok((e, m))
+        }) {
+            Ok(v) => v,
             Err(e) => return reply(Err(e)),
         };
-        reply(f(session).await.map(|mut v| {
+        reply(f(entry.clone(), model).await.map(|mut v| {
             if let Some(m) = entry.model.as_ref().and_then(|h| h.current()) {
                 v["revision"] = json!(m.revision);
             }
@@ -593,10 +589,10 @@ impl NtMcp {
             Ok(e) => e,
             Err(e) => return reply(Err(e)),
         };
-        if let Err(e) = entry.model() {
-            return reply(Err(e));
-        }
-        let handle = entry.model.as_ref().expect("model() checked it");
+        let handle = match entry.ready() {
+            Ok((h, _)) => h,
+            Err(e) => return reply(Err(e)),
+        };
         handle.ensure_fresh(want).await;
         reply(
             entry
@@ -707,14 +703,14 @@ impl NtMcp {
     )]
     pub async fn show_screen(&self, Parameters(a): Parameters<ScreenArgs>) -> CallToolResult {
         let scale = a.scale.unwrap_or(2);
-        if !(1..=4).contains(&scale) {
-            return reply(Err(ToolError::new(code::INVALID, "scale is 1–4")));
-        }
-        let session = match self.session(a.nt.as_deref()) {
-            Ok((_, s)) => s,
+        let entry = match self.registry.find(a.nt.as_deref()).and_then(|e| {
+            e.model()?;
+            Ok(e)
+        }) {
+            Ok(e) => e,
             Err(e) => return reply(Err(e)),
         };
-        match crate::ops::screen(&session, scale).await {
+        match crate::ops::screen(&entry.session, scale).await {
             Ok(png) => CallToolResult::success(vec![rmcp::model::ContentBlock::image(
                 b64().encode(png),
                 "image/png",
@@ -727,10 +723,9 @@ impl NtMcp {
         description = "Show the NT's CPU load now: each of its two cores and each slot, in percent."
     )]
     pub async fn show_cpu(&self, Parameters(a): Parameters<NtArgs>) -> CallToolResult {
-        self.operate(
-            a.nt.as_deref(),
-            |s| async move { crate::ops::cpu(&s).await },
-        )
+        self.operate(a.nt.as_deref(), |e, _| async move {
+            crate::ops::cpu(&e.session).await
+        })
         .await
     }
 
@@ -738,12 +733,8 @@ impl NtMcp {
         description = "Would this algorithm, with these specifications, fit in the NT's memory now? Shows total, used, free and required memory for each pool (SRAM, DRAM, DTC, ITC)."
     )]
     pub async fn check_memory(&self, Parameters(a): Parameters<MemoryArgs>) -> CallToolResult {
-        let library = match self.registry.find(a.nt.as_deref()).and_then(|e| e.model()) {
-            Ok(m) => m.library.clone(),
-            Err(e) => return reply(Err(e)),
-        };
-        self.operate(a.nt.as_deref(), |s| async move {
-            crate::ops::memory(&s, &library, &a.guid, &a.specifications).await
+        self.operate(a.nt.as_deref(), |e, m| async move {
+            crate::ops::memory(&e.session, &m.library, &a.guid, &a.specifications).await
         })
         .await
     }
@@ -754,24 +745,9 @@ impl NtMcp {
     pub async fn list_sd(&self, Parameters(a): Parameters<ListSdArgs>) -> CallToolResult {
         let paging = Paging::new(a.offset, a.limit, 100);
         let path = a.path.unwrap_or_else(|| "/".into());
-        self.operate(a.nt.as_deref(), |s| async move {
-            let entries = crate::ops::list(&s, &path).await?;
-            let (page, info) = paging.apply(entries);
-            let entries: Vec<Value> = page
-                .into_iter()
-                .map(|e| {
-                    let mut v = if e.directory {
-                        json!({ "name": format!("{}/", e.name) })
-                    } else {
-                        json!({ "name": e.name, "size": e.size })
-                    };
-                    if let Some(m) = e.modified {
-                        v["modified"] = json!(m);
-                    }
-                    v
-                })
-                .collect();
-            Ok(json!({ "path": path, "entries": entries, "page": info }))
+        self.operate(a.nt.as_deref(), |e, _| async move {
+            let entries = crate::ops::list(&e.session, &path).await?;
+            Ok(view::sd_list(&path, entries, paging))
         })
         .await
     }
@@ -782,15 +758,11 @@ impl NtMcp {
     pub async fn read_sd_file(&self, Parameters(a): Parameters<ReadSdArgs>) -> CallToolResult {
         let max = self.max_file;
         let files = self.files.clone();
-        let nt = match self.registry.find(a.nt.as_deref()) {
-            Ok(e) => e.identity.clone(),
-            Err(e) => return reply(Err(e)),
-        };
-        self.operate(a.nt.as_deref(), |s| async move {
+        self.operate(a.nt.as_deref(), |e, _| async move {
             crate::ops::read_range(
-                &s,
+                &e.session,
                 &files,
-                &nt,
+                &e.identity,
                 &a.path,
                 max,
                 crate::ops::Piece {
@@ -811,14 +783,9 @@ impl NtMcp {
         let max = self.max_file;
         let bytes = match (a.text, a.base64) {
             (Some(t), None) => t.into_bytes(),
-            (None, Some(b)) => match b64().decode(b.trim()) {
+            (None, Some(b)) => match decode_base64(&b) {
                 Ok(b) => b,
-                Err(e) => {
-                    return reply(Err(ToolError::new(
-                        code::INVALID,
-                        format!("bad base64: {e}"),
-                    )));
-                }
+                Err(e) => return reply(Err(e)),
             },
             _ => {
                 return reply(Err(ToolError::new(
@@ -828,8 +795,8 @@ impl NtMcp {
             }
         };
         let overwrite = a.overwrite.unwrap_or(false);
-        self.operate(a.nt.as_deref(), |s| async move {
-            crate::ops::write(&s, &a.path, &bytes, overwrite, max).await
+        self.operate(a.nt.as_deref(), |e, _| async move {
+            crate::ops::write(&e.session, &a.path, &bytes, overwrite, max).await
         })
         .await
     }
@@ -838,8 +805,8 @@ impl NtMcp {
         description = "Delete a file, or an empty directory, from the NT's SD card. Confirmed by it no longer being listed."
     )]
     pub async fn delete_sd_file(&self, Parameters(a): Parameters<SdPathArgs>) -> CallToolResult {
-        self.operate(a.nt.as_deref(), |s| async move {
-            crate::ops::delete(&s, &a.path).await
+        self.operate(a.nt.as_deref(), |e, _| async move {
+            crate::ops::delete(&e.session, &a.path).await
         })
         .await
     }
@@ -848,8 +815,8 @@ impl NtMcp {
         description = "Make a directory on the NT's SD card, one level at a time: its parent must exist. A directory already there is not an error (created: false). Confirmed by the listing."
     )]
     pub async fn make_sd_directory(&self, Parameters(a): Parameters<SdDirArgs>) -> CallToolResult {
-        self.operate(a.nt.as_deref(), |s| async move {
-            crate::ops::make_directory(&s, &a.path).await
+        self.operate(a.nt.as_deref(), |e, _| async move {
+            crate::ops::make_directory(&e.session, &a.path).await
         })
         .await
     }
@@ -858,8 +825,8 @@ impl NtMcp {
         description = "Rename or move a file or directory on the NT's SD card. `to` may be in another directory that exists. Refused if `to` exists, unless only the case of the name changes. Renaming a preset, sample or plug-in the NT is using is not prevented. Confirmed by the listings."
     )]
     pub async fn rename_sd(&self, Parameters(a): Parameters<RenameSdArgs>) -> CallToolResult {
-        self.operate(a.nt.as_deref(), |s| async move {
-            crate::ops::rename(&s, &a.from, &a.to).await
+        self.operate(a.nt.as_deref(), |e, _| async move {
+            crate::ops::rename(&e.session, &a.from, &a.to).await
         })
         .await
     }
@@ -868,10 +835,9 @@ impl NtMcp {
         description = "Remount the NT's SD card, so the NT sees changes made to it elsewhere (as nt_helper's Remount SD Card does). The running preset carries on. Returns once the card answers again: with a preset running that can take over 30 s, and other SD requests wait meanwhile. Plug-ins are not rescanned: install_plugin does that."
     )]
     pub async fn remount_sd(&self, Parameters(a): Parameters<NtArgs>) -> CallToolResult {
-        self.operate(
-            a.nt.as_deref(),
-            |s| async move { crate::ops::remount(&s).await },
-        )
+        self.operate(a.nt.as_deref(), |e, _| async move {
+            crate::ops::remount(&e.session).await
+        })
         .await
     }
 
@@ -883,28 +849,20 @@ impl NtMcp {
         Parameters(a): Parameters<InstallPluginArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let bytes = match b64().decode(a.base64.trim()) {
+        let bytes = match decode_base64(&a.base64) {
             Ok(b) => b,
-            Err(e) => {
-                return reply(Err(ToolError::new(
-                    code::INVALID,
-                    format!("bad base64: {e}"),
-                )));
-            }
+            Err(e) => return reply(Err(e)),
         };
         if bytes.len() > self.max_file {
-            return reply(Err(ToolError::new(
-                "too_large",
-                format!(
-                    "the plug-in is {} bytes; the limit is {}",
-                    bytes.len(),
-                    self.max_file
-                ),
+            return reply(Err(ToolError::too_large(
+                "the plug-in",
+                bytes.len(),
+                self.max_file,
             )));
         }
-        self.edit(
+        self.run_edit(
             a.nt.as_deref(),
-            request_name(Some(&ctx)),
+            &ctx,
             None,
             Edit::InstallPlugin {
                 filename: a.filename,
@@ -933,10 +891,10 @@ impl NtMcp {
             Ok(e) => e,
             Err(e) => return reply(Err(e)),
         };
-        if let Err(e) = entry.model() {
-            return reply(Err(e));
-        }
-        let handle = entry.model.as_ref().expect("model() checked it");
+        let handle = match entry.ready() {
+            Ok((h, _)) => h,
+            Err(e) => return reply(Err(e)),
+        };
         handle.ensure_fresh(crate::tracker::Fresh::Values).await;
         reply(Ok(with_status(
             &entry,
@@ -952,10 +910,10 @@ impl NtMcp {
             Ok(e) => e,
             Err(e) => return reply(Err(e)),
         };
-        if let Err(e) = entry.model() {
-            return reply(Err(e));
-        }
-        let handle = entry.model.as_ref().expect("model() checked it");
+        let handle = match entry.ready() {
+            Ok((h, _)) => h,
+            Err(e) => return reply(Err(e)),
+        };
         reply(
             handle
                 .refresh()
@@ -983,8 +941,7 @@ impl NtMcp {
             value,
             expect_value: a.expect_value,
         };
-        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), a.expect, edit)
-            .await
+        self.run_edit(a.nt.as_deref(), &ctx, a.expect, edit).await
     }
 
     #[tool(
@@ -1001,8 +958,7 @@ impl NtMcp {
             kind: a.kind,
             fields: a.fields,
         };
-        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), a.expect, edit)
-            .await
+        self.run_edit(a.nt.as_deref(), &ctx, a.expect, edit).await
     }
 
     #[tool(description = "Give a slot its own display name (printable ASCII).")]
@@ -1015,8 +971,7 @@ impl NtMcp {
             slot: a.slot,
             name: a.name,
         };
-        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), a.expect, edit)
-            .await
+        self.run_edit(a.nt.as_deref(), &ctx, a.expect, edit).await
     }
 
     #[tool(
@@ -1037,8 +992,7 @@ impl NtMcp {
                 bracket: a.bracket,
             },
         };
-        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), a.expect, edit)
-            .await
+        self.run_edit(a.nt.as_deref(), &ctx, a.expect, edit).await
     }
 
     #[tool(
@@ -1054,8 +1008,7 @@ impl NtMcp {
             specifications: a.specifications,
             position: a.position,
         };
-        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), None, edit)
-            .await
+        self.run_edit(a.nt.as_deref(), &ctx, None, edit).await
     }
 
     #[tool(description = "Remove the algorithm in a slot. Later slots move up one.")]
@@ -1065,8 +1018,7 @@ impl NtMcp {
         ctx: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let edit = Edit::RemoveAlgorithm { slot: a.slot };
-        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), a.expect, edit)
-            .await
+        self.run_edit(a.nt.as_deref(), &ctx, a.expect, edit).await
     }
 
     #[tool(description = "Move the algorithm in `slot` to position `to` (processing order).")]
@@ -1079,8 +1031,7 @@ impl NtMcp {
             slot: a.slot,
             to: a.to,
         };
-        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), a.expect, edit)
-            .await
+        self.run_edit(a.nt.as_deref(), &ctx, a.expect, edit).await
     }
 
     #[tool(
@@ -1095,8 +1046,7 @@ impl NtMcp {
             slot: a.slot,
             specifications: a.specifications,
         };
-        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), a.expect, edit)
-            .await
+        self.run_edit(a.nt.as_deref(), &ctx, a.expect, edit).await
     }
 
     #[tool(
@@ -1108,8 +1058,7 @@ impl NtMcp {
         ctx: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let edit = Edit::RenamePreset { name: a.name };
-        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), None, edit)
-            .await
+        self.run_edit(a.nt.as_deref(), &ctx, None, edit).await
     }
 
     #[tool(
@@ -1124,8 +1073,7 @@ impl NtMcp {
             path: a.path,
             append: a.append.unwrap_or(false),
         };
-        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), None, edit)
-            .await
+        self.run_edit(a.nt.as_deref(), &ctx, None, edit).await
     }
 
     #[tool(
@@ -1136,13 +1084,8 @@ impl NtMcp {
         Parameters(a): Parameters<NtArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        self.edit(
-            a.nt.as_deref(),
-            request_name(Some(&ctx)),
-            None,
-            Edit::NewPreset,
-        )
-        .await
+        self.run_edit(a.nt.as_deref(), &ctx, None, Edit::NewPreset)
+            .await
     }
 
     #[tool(
@@ -1157,8 +1100,7 @@ impl NtMcp {
             bus: a.bus,
             name: a.name,
         };
-        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), None, edit)
-            .await
+        self.run_edit(a.nt.as_deref(), &ctx, None, edit).await
     }
 
     #[tool(description = "Give a bus its default name back.")]
@@ -1171,8 +1113,7 @@ impl NtMcp {
             bus: a.bus,
             name: String::new(),
         };
-        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), None, edit)
-            .await
+        self.run_edit(a.nt.as_deref(), &ctx, None, edit).await
     }
 
     #[tool(
@@ -1186,8 +1127,7 @@ impl NtMcp {
         let edit = Edit::SavePreset {
             overwrite: a.overwrite.unwrap_or(false),
         };
-        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), None, edit)
-            .await
+        self.run_edit(a.nt.as_deref(), &ctx, None, edit).await
     }
 
     #[tool(
@@ -1216,8 +1156,7 @@ impl NtMcp {
             value,
             save: a.save.unwrap_or(false),
         };
-        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), None, edit)
-            .await
+        self.run_edit(a.nt.as_deref(), &ctx, None, edit).await
     }
 
     #[tool(
@@ -1229,8 +1168,7 @@ impl NtMcp {
         ctx: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let edit = Edit::SetDisplayMode { mode: a.mode };
-        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), None, edit)
-            .await
+        self.run_edit(a.nt.as_deref(), &ctx, None, edit).await
     }
 
     #[tool(
@@ -1245,8 +1183,7 @@ impl NtMcp {
             slot: a.slot,
             parameter: a.parameter,
         };
-        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), a.expect, edit)
-            .await
+        self.run_edit(a.nt.as_deref(), &ctx, a.expect, edit).await
     }
 
     #[tool(
@@ -1257,8 +1194,7 @@ impl NtMcp {
         Parameters(a): Parameters<NtArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), None, Edit::Wake)
-            .await
+        self.run_edit(a.nt.as_deref(), &ctx, None, Edit::Wake).await
     }
 
     #[tool(
@@ -1276,8 +1212,7 @@ impl NtMcp {
             scl: a.scl,
             kbm: a.kbm,
         };
-        self.edit(a.nt.as_deref(), request_name(Some(&ctx)), None, edit)
-            .await
+        self.run_edit(a.nt.as_deref(), &ctx, None, edit).await
     }
 
     #[tool(
@@ -1288,13 +1223,8 @@ impl NtMcp {
         Parameters(a): Parameters<NtArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        self.edit(
-            a.nt.as_deref(),
-            request_name(Some(&ctx)),
-            None,
-            Edit::RevertSettings,
-        )
-        .await
+        self.run_edit(a.nt.as_deref(), &ctx, None, Edit::RevertSettings)
+            .await
     }
 
     #[tool(
@@ -1309,13 +1239,8 @@ impl NtMcp {
             Ok(r) => r,
             Err(e) => return reply(Err(e)),
         };
-        self.edit(
-            a.nt.as_deref(),
-            request_name(Some(&ctx)),
-            None,
-            Edit::RemoteControl { action },
-        )
-        .await
+        self.run_edit(a.nt.as_deref(), &ctx, None, Edit::RemoteControl { action })
+            .await
     }
 }
 

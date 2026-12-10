@@ -1548,7 +1548,7 @@ impl Tracker {
                     self.session
                         .set_sysex_id(id)
                         .await
-                        .map_err(crate::ops::session_error)?;
+                        .map_err(|e| ToolError::from_session(&e))?;
                     return Ok(true);
                 }
             }
@@ -1582,7 +1582,7 @@ impl Tracker {
                 self.session
                     .set_sysex_id(id)
                     .await
-                    .map_err(crate::ops::session_error)?;
+                    .map_err(|e| ToolError::from_session(&e))?;
                 return Ok(true);
             }
             if Instant::now() >= deadline {

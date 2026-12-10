@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::registry::{NtEntry, Registry};
-use crate::server::{ServeConfig, body_limit, router};
+use crate::server::{ServeConfig, router};
 use crate::session::tests::{FakeNt, fake, now};
 use crate::session::{MidiOut, SessionConfig};
 use futures_util::{SinkExt, StreamExt};
@@ -51,12 +51,12 @@ async fn serve_full(
     token: Option<&str>,
     cancel: CancellationToken,
 ) -> String {
-    let cfg = ServeConfig {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        token: token.map(Into::into),
-        max_body: body_limit(1 << 20),
-        max_file: 1 << 20,
-    };
+    let cfg = ServeConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        token.map(Into::into),
+        1 << 20,
+    )
+    .unwrap();
     let app = router(Arc::new(Registry::new(entries)), &cfg, cancel);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

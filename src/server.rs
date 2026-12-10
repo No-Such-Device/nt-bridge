@@ -1,5 +1,5 @@
-//! HTTP: `/mcp` (Streamable HTTP via rmcp) and `/nts`, behind a bearer
-//! token (spec §3, §10, §11).
+//! HTTP server: `/mcp` (Streamable HTTP via rmcp), `/nts`, and the
+//! `/nts/{name}/midi` WebSocket tunnel, behind optional bearer-token auth.
 
 use crate::mcp::NtMcp;
 use crate::registry::Registry;
@@ -12,7 +12,7 @@ use axum::{Json, Router};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::{Value, json};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -20,32 +20,47 @@ pub const DEFAULT_LISTEN: &str = "127.0.0.1:3848";
 
 #[derive(Debug, Clone)]
 pub struct ServeConfig {
-    pub listen: SocketAddr,
-    /// Required unless `listen` is loopback.
-    pub token: Option<String>,
-    /// Largest request body, from the largest file an MCP tool accepts.
-    pub max_body: usize,
-    /// Largest file the SD tools read or write.
-    pub max_file: usize,
+    listen: SocketAddr,
+    token: Option<String>,
+    max_body: usize,
+    max_file: usize,
 }
 
 /// Request body limit for files of up to `max_file` bytes sent as base64.
-pub fn body_limit(max_file: usize) -> usize {
+fn body_limit(max_file: usize) -> usize {
     max_file.div_ceil(3) * 4 + (1 << 20)
 }
 
-/// Refuse to listen beyond loopback without a token.
-pub fn check(cfg: &ServeConfig) -> anyhow::Result<()> {
-    if !cfg.listen.ip().is_loopback() && cfg.token.is_none() {
-        anyhow::bail!(
-            "listening on {} needs a token: pass --token-file or set NT_BRIDGE_TOKEN",
-            cfg.listen
-        );
+impl ServeConfig {
+    /// Build and validate a server config: refuses to listen beyond loopback
+    /// without a non-empty bearer token, and derives the HTTP body limit from
+    /// `max_file`.
+    pub fn new(
+        listen: SocketAddr,
+        token: Option<String>,
+        max_file: usize,
+    ) -> anyhow::Result<ServeConfig> {
+        if !listen.ip().is_loopback() && token.is_none() {
+            anyhow::bail!(
+                "listening on {listen} needs a token: pass --token-file or set NT_BRIDGE_TOKEN"
+            );
+        }
+        if token.as_deref().is_some_and(str::is_empty) {
+            anyhow::bail!("the token is empty");
+        }
+        Ok(ServeConfig {
+            listen,
+            token,
+            max_body: body_limit(max_file),
+            max_file,
+        })
     }
-    if cfg.token.as_deref().is_some_and(str::is_empty) {
-        anyhow::bail!("the token is empty");
+
+    #[cfg(test)]
+    pub(crate) fn with_max_body(mut self, max_body: usize) -> Self {
+        self.max_body = max_body;
+        self
     }
-    Ok(())
 }
 
 /// `given == token`, in time that depends only on the token's length.
@@ -83,19 +98,37 @@ async fn auth(State(token): State<Arc<str>>, req: Request, next: Next) -> Respon
         .into_response()
 }
 
+fn is_loopback_host(raw: &str) -> bool {
+    if let Some(rest) = raw.strip_prefix('[') {
+        let Some((v6, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty()
+            && after
+                .strip_prefix(':')
+                .is_none_or(|p| p.parse::<u16>().is_err())
+        {
+            return false;
+        }
+        return v6.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback());
+    }
+    let host = match raw.rsplit_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok() => h,
+        Some(_) => return false,
+        None => raw,
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 /// On loopback: only loopback Host names, and no browser Origin, so a web
 /// page (directly or by DNS rebinding) cannot reach the NTs.
 async fn loopback_only(req: Request, next: Next) -> Response {
-    let host = req
+    let host_ok = req
         .headers()
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let name = match host.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or(""),
-        None => host.split(':').next().unwrap_or(""),
-    };
-    let host_ok = matches!(name, "localhost" | "127.0.0.1" | "::1");
+        .is_some_and(is_loopback_host);
     let origin_ok = !req.headers().contains_key(header::ORIGIN);
     if host_ok && origin_ok {
         return next.run(req).await;
@@ -126,7 +159,11 @@ async fn nts(State(registry): State<Arc<Registry>>) -> Json<Value> {
     Json(json!(list))
 }
 
-pub fn router(registry: Arc<Registry>, cfg: &ServeConfig, cancel: CancellationToken) -> Router {
+pub(crate) fn router(
+    registry: Arc<Registry>,
+    cfg: &ServeConfig,
+    cancel: CancellationToken,
+) -> Router {
     let mut mcp_cfg = StreamableHttpServerConfig::default()
         .with_cancellation_token(cancel.clone())
         .with_max_request_body_bytes(cfg.max_body);
@@ -173,7 +210,6 @@ pub async fn serve(
     cfg: ServeConfig,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
-    check(&cfg)?;
     let app = router(registry, &cfg, cancel.child_token());
     let listener = tokio::net::TcpListener::bind(cfg.listen)
         .await

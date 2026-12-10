@@ -78,26 +78,19 @@ fn ports(cli: &Cli, cfg: &Config) -> anyhow::Result<Vec<UsbNt>> {
 /// The NT's name before any `-<SysEx ID>` suffix: from config, else
 /// `nt-<last 4 of serial>`.
 fn base_name(nt: &UsbNt, cfg: &Config) -> String {
-    cfg.nt(&nt.identity())
-        .and_then(|c| c.name.clone())
-        .unwrap_or_else(|| nt.default_name())
+    cfg.nt_name(&nt.identity(), || nt.default_name())
 }
 
 /// Open an NT's port and find the NTs answering on it.
 async fn connect(cli: &Cli, cfg: &Config, nt: &UsbNt) -> anyhow::Result<(Session, Vec<Found>)> {
-    let preferred = cli
-        .sysex_id
-        .or_else(|| cfg.nt(&nt.identity()).and_then(|c| c.sysex_id));
+    let preferred = cfg.sysex_id(&nt.identity(), cli.sysex_id);
     let session = platform::open(nt, preferred.unwrap_or(0), SessionConfig::default())?;
     let found = match cli.sysex_id {
         Some(id) => discovery::probe(&session, id, Some(SessionConfig::default().reply_timeout))
             .await
             .into_iter()
             .collect(),
-        None => {
-            let all = cli.scan_all_ids || cfg.scan_all_ids.unwrap_or(false);
-            discovery::discover(&session, preferred, all).await
-        }
+        None => discovery::discover(&session, preferred, cfg.scan_all(cli.scan_all_ids)).await,
     };
     Ok((session, found))
 }
@@ -155,16 +148,10 @@ async fn serve(
         std::env::var("NT_BRIDGE_TOKEN").ok(),
         cfg,
     )?;
-    let max_file = cfg.max_file_mib.unwrap_or(8) as usize * (1 << 20);
-    let serve_cfg = ServeConfig {
-        listen: listen
-            .or(cfg.listen)
-            .unwrap_or_else(|| server::DEFAULT_LISTEN.parse().expect("valid default")),
-        token,
-        max_body: server::body_limit(max_file),
-        max_file,
-    };
-    server::check(&serve_cfg)?;
+    let listen_addr = listen
+        .or(cfg.listen)
+        .unwrap_or_else(|| server::DEFAULT_LISTEN.parse().expect("valid default"));
+    let serve_cfg = ServeConfig::new(listen_addr, token, cfg.max_file_bytes())?;
     let tracker_cfg = TrackerConfig::default();
 
     // Before any port is opened: CoreMIDI updates this process's port list

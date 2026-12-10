@@ -191,8 +191,17 @@ pub fn diff(old: &Preset, new: &Preset) -> Vec<Change> {
             after: labels(new),
         });
     } else {
+        // A renamed bus renames that entry in every bus parameter's enum
+        // strings; that is the bus's change, not each slot's.
+        let renamed: Vec<(&str, &str)> = old
+            .bus_names
+            .iter()
+            .zip(&new.bus_names)
+            .filter(|(a, b)| a != b)
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
         for (i, (a, b)) in old.slots.iter().zip(&new.slots).enumerate() {
-            diff_slot(i, a, b, &mut out);
+            diff_slot(i, a, b, &renamed, &mut out);
         }
     }
     for bus in 0..old.bus_names.len().max(new.bus_names.len()) {
@@ -225,8 +234,28 @@ pub fn diff(old: &Preset, new: &Preset) -> Vec<Change> {
     out
 }
 
-fn diff_slot(slot: usize, a: &Slot, b: &Slot, out: &mut Vec<Change>) {
-    let shape_changed = !Arc::ptr_eq(&a.shape, &b.shape) && a.shape != b.shape;
+/// Whether two shapes differ by more than the renamed buses' names.
+fn shape_differs(a: &AlgorithmShape, b: &AlgorithmShape, renamed: &[(&str, &str)]) -> bool {
+    if a.pages != b.pages
+        || a.output_mode_links != b.output_mode_links
+        || a.parameters.len() != b.parameters.len()
+    {
+        return true;
+    }
+    a.parameters.iter().zip(&b.parameters).any(|(p, q)| {
+        p.info != q.info
+            || p.enums.len() != q.enums.len()
+            || p.enums
+                .iter()
+                .zip(&q.enums)
+                .any(|(x, y)| x != y && !renamed.contains(&(x.as_str(), y.as_str())))
+    })
+}
+
+fn diff_slot(slot: usize, a: &Slot, b: &Slot, renamed: &[(&str, &str)], out: &mut Vec<Change>) {
+    let shape_changed = !Arc::ptr_eq(&a.shape, &b.shape)
+        && a.shape != b.shape
+        && shape_differs(&a.shape, &b.shape, renamed);
     if a.name != b.name
         || a.style != b.style
         || a.specifications != b.specifications
@@ -515,6 +544,52 @@ mod tests {
             old: "Input 1".into(),
             new: "Kick".into()
         }));
+    }
+
+    /// A slot whose one parameter picks a bus, with these enum strings.
+    fn bus_slot(enums: &[&str]) -> Slot {
+        let mut s = slot("clck", &[1]);
+        s.shape = Arc::new(AlgorithmShape {
+            parameters: vec![Parameter {
+                info: ParamInfo {
+                    number: 0,
+                    name: "Input".into(),
+                    min: 0,
+                    max: enums.len() as i32 - 1,
+                    default: 0,
+                    unit: 1,
+                    power_of_ten: 0,
+                    io_flags: 1,
+                },
+                enums: enums.iter().map(|e| e.to_string()).collect(),
+            }],
+            pages: vec![],
+            output_mode_links: BTreeMap::new(),
+        });
+        s
+    }
+
+    #[test]
+    fn a_renamed_bus_is_not_a_change_to_every_slot() {
+        let a = preset(vec![bus_slot(&["None", "Input 1"])]);
+        let mut b = a.clone();
+        b.bus_names[0] = "Kick".into();
+        b.slots[0] = bus_slot(&["None", "Kick"]);
+        assert_eq!(
+            diff(&a, &b),
+            vec![Change::BusNameChanged {
+                bus: 1,
+                old: "Input 1".into(),
+                new: "Kick".into()
+            }]
+        );
+        // Any other difference in the enum strings is still the slot's.
+        b.slots[0] = bus_slot(&["Off", "Kick"]);
+        assert!(
+            diff(&a, &b)
+                .iter()
+                .any(|c| matches!(c, Change::SlotChanged { slot: 0, .. }))
+        );
     }
 
     #[test]

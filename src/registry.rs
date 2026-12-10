@@ -75,10 +75,10 @@ impl NtEntry {
         let handle = self.handle()?;
         let model = handle.current().ok_or_else(|| {
             let (c, why) = match self.status() {
-                NtStatus::Absent => (code::NT_ABSENT, "is absent"),
+                NtStatus::Absent => (code::NT_ABSENT, "is absent (disconnected); check list_nts"),
                 _ => (
                     code::NT_UNRESPONSIVE,
-                    "is still being read for the first time; try again shortly",
+                    "is still being read for the first time; retry shortly",
                 ),
             };
             ToolError::new(c, format!("{} {why}", self.name))
@@ -182,33 +182,65 @@ impl Registry {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        let nts_json = || {
+            json!({
+                "nts": nts.iter().map(|n| json!({
+                    "name": n.name,
+                    "identity": n.identity,
+                    "status": n.status(),
+                })).collect::<Vec<_>>()
+            })
+        };
         match name {
             Some(want) => nts
                 .iter()
                 .find(|n| n.name == want || n.identity == want)
                 .cloned()
                 .ok_or_else(|| {
-                    ToolError::new(
-                        code::NOT_FOUND,
-                        format!("no NT named {want}; known: {}", names()),
-                    )
+                    if nts.is_empty() {
+                        ToolError::new(
+                            code::NOT_FOUND,
+                            format!(
+                                "no NT named \"{want}\"; no NTs are connected (check list_nts)"
+                            ),
+                        )
+                    } else {
+                        ToolError::new(
+                            code::NOT_FOUND,
+                            format!("no NT named \"{want}\"; valid `nt` names: {}", names()),
+                        )
+                        .with_current(nts_json())
+                    }
                 }),
             None => {
                 let supported: Vec<&Arc<NtEntry>> =
                     nts.iter().filter(|n| n.model.is_some()).collect();
                 match supported.as_slice() {
                     [one] => Ok(Arc::clone(one)),
-                    [] if nts.is_empty() => {
-                        Err(ToolError::new(code::NT_ABSENT, "no NT is connected"))
-                    }
+                    [] if nts.is_empty() => Err(ToolError::new(
+                        code::NT_ABSENT,
+                        "no NT is connected; check USB connection and call list_nts",
+                    )),
                     [] => Err(ToolError::new(
                         code::NT_UNSUPPORTED,
-                        format!("no NT with supported firmware; known: {}", names()),
-                    )),
+                        format!(
+                            "no NT with supported firmware (requires 1.21+); known: {} (see list_nts)",
+                            names()
+                        ),
+                    )
+                    .with_current(nts_json())),
                     _ => Err(ToolError::new(
                         code::NOT_FOUND,
-                        format!("several NTs are connected; name one with `nt`: {}", names()),
-                    )),
+                        format!(
+                            "several NTs are connected; pass `nt` with one of: {}",
+                            supported
+                                .iter()
+                                .map(|n| n.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    )
+                    .with_current(nts_json())),
                 }
             }
         }
@@ -240,11 +272,14 @@ mod tests {
         r.add(nt("nt-0077", "11112-0077"));
         assert_eq!(r.find(None).unwrap().name, "nt-0077", "the only one");
         r.add(nt("left", "11112-0099"));
-        assert_eq!(
-            r.find(None).err().unwrap().code,
-            code::NOT_FOUND,
-            "now name one"
-        );
+        let e = r.find(None).err().unwrap();
+        assert_eq!(e.code, code::NOT_FOUND, "now name one");
+        assert!(e.message.contains("nt-0077") && e.message.contains("left"));
+        assert_eq!(e.current.unwrap()["nts"].as_array().unwrap().len(), 2);
+        let e = r.find(Some("missing")).err().unwrap();
+        assert_eq!(e.code, code::NOT_FOUND);
+        assert!(e.message.contains("nt-0077") && e.message.contains("left"));
+        assert_eq!(e.current.unwrap()["nts"].as_array().unwrap().len(), 2);
         assert_eq!(r.find(Some("left")).unwrap().identity, "11112-0099");
         assert_eq!(r.find(Some("11112-0077")).unwrap().name, "nt-0077");
         assert_eq!(r.by_identity("11112-0099").unwrap().name, "left");

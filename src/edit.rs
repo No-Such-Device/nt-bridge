@@ -93,20 +93,77 @@ pub struct MappingFields {
     pub lower_label: Option<String>,
 }
 
+impl MappingKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MappingKind::Cv => "cv",
+            MappingKind::Midi => "midi",
+            MappingKind::I2c => "i2c",
+            MappingKind::PerfPage => "perf_page",
+        }
+    }
+
+    pub fn allowed_fields(self) -> &'static [&'static str] {
+        match self {
+            MappingKind::Cv => &["source", "input", "unipolar", "gate", "volts", "delta"],
+            MappingKind::Midi => &[
+                "channel",
+                "cc",
+                "midi_type",
+                "enabled",
+                "symmetric",
+                "relative",
+                "min",
+                "max",
+                "view_change",
+                "ignore_when_bypassed",
+            ],
+            MappingKind::I2c => &[
+                "cc",
+                "enabled",
+                "symmetric",
+                "min",
+                "max",
+                "ignore_when_bypassed",
+            ],
+            MappingKind::PerfPage => &[
+                "item",
+                "enabled",
+                "min",
+                "max",
+                "upper_label",
+                "lower_label",
+            ],
+        }
+    }
+}
+
 impl MappingFields {
     /// Validate that at least one field is set and every set field belongs to `kind`.
     pub fn validate(&self, kind: MappingKind) -> Result<(), ToolError> {
+        let allowed = kind.allowed_fields();
+        let kind_name = kind.as_str();
+        let current = || {
+            serde_json::json!({
+                "kind": kind_name,
+                "allowed_fields": allowed,
+            })
+        };
         if *self == MappingFields::default() {
-            return Err(invalid(
-                "give at least one mapping field (source, input, volts, cc, …) next to `kind`",
-            ));
+            return Err(invalid(format!(
+                "give at least one `{kind_name}` mapping field: {}",
+                allowed.join(", ")
+            ))
+            .with_current(current()));
         }
         let wrong = misplaced(kind, self);
         if !wrong.is_empty() {
             return Err(invalid(format!(
-                "not for a {kind:?} mapping: {}",
-                wrong.join(", ")
-            )));
+                "not valid for a `{kind_name}` mapping: {}; allowed fields for `{kind_name}`: {}",
+                wrong.join(", "),
+                allowed.join(", ")
+            ))
+            .with_current(current()));
         }
         Ok(())
     }
@@ -160,10 +217,10 @@ impl StylePatch {
         };
         // The NT's header carries indents 0–15 (`protocol::slot_header`).
         if style.left_indent > 15 || style.right_indent > 15 {
-            return Err(invalid("indents are 0–15"));
+            return Err(invalid("`left_indent` and `right_indent` must be 0–15"));
         }
         if style.bracket > 127 {
-            return Err(invalid("bracket is 0–127"));
+            return Err(invalid("`bracket` must be 0–127"));
         }
         Ok(style)
     }
@@ -338,7 +395,9 @@ fn cstring(s: &str) -> Vec<u8> {
 
 pub(crate) fn spec16(v: i32) -> Result<[u8; 3], ToolError> {
     if !(-0x8000..=0x7FFF).contains(&v) {
-        return Err(invalid(format!("{v} does not fit 16 bits")));
+        return Err(invalid(format!(
+            "{v} does not fit signed 16-bit range (-32768–32767)"
+        )));
     }
     Ok(encode16(v))
 }
@@ -391,13 +450,17 @@ pub mod wire {
             )));
         }
         if text.trim().is_empty() {
-            return Err(invalid("Scala file is empty"));
+            return Err(invalid(
+                "Scala file is empty; provide a .scl or .kbm file body in `scl` or `kbm`",
+            ));
         }
         if !text
             .bytes()
             .all(|b| (0x20..0x7F).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t'))
         {
-            return Err(invalid("Scala files are sent as printable ASCII text"));
+            return Err(invalid(
+                "Scala files must be printable ASCII text (spaces, tabs, and newlines allowed)",
+            ));
         }
         let mut p = vec![0];
         p.extend(text.as_bytes());
@@ -534,7 +597,9 @@ pub mod wire {
             Remote::Release(i) if i <= 8 => vec![(0x78, vec![0x02, i])],
             Remote::Turn { encoder, delta } if encoder <= 1 => {
                 if delta == 0 || !(-6400..=6400).contains(&delta) {
-                    return Err(invalid("turn by 1–6400 steps, up or down"));
+                    return Err(invalid(
+                        "encoder `amount` must be non-zero in -6400..=6400 steps",
+                    ));
                 }
                 let mut out = Vec::new();
                 let mut left = delta;
@@ -552,10 +617,12 @@ pub mod wire {
                 )]
             }
             Remote::Press(_) | Remote::Release(_) => {
-                return Err(invalid("buttons are 0–8"));
+                return Err(invalid("button `index` must be 0–8"));
             }
-            Remote::Turn { .. } => return Err(invalid("encoders are 0–1")),
-            Remote::Pot { .. } => return Err(invalid("pots are 0–2, values 0–4095")),
+            Remote::Turn { .. } => return Err(invalid("encoder `index` must be 0–1")),
+            Remote::Pot { .. } => {
+                return Err(invalid("pot `index` must be 0–2 and `amount` 0–4095"));
+            }
         })
     }
 
@@ -665,7 +732,7 @@ pub fn change_mapping(
             ] {
                 if let Some(v) = v {
                     if v > 127 {
-                        return Err(invalid(format!("{what} is 0–127")));
+                        return Err(invalid(format!("`{what}` must be 0–127")));
                     }
                     d[at] = v;
                 }
@@ -675,7 +742,7 @@ pub fn change_mapping(
             if let Some(delta) = f.delta {
                 // Read back unsigned (`protocol::mapping`).
                 if !(0..=0xFFFF).contains(&delta) {
-                    return Err(invalid("delta is 0–65535"));
+                    return Err(invalid("`delta` must be 0–65535"));
                 }
                 d[4..7].copy_from_slice(&encode16(delta));
             }
@@ -683,7 +750,7 @@ pub fn change_mapping(
         MappingKind::Midi => {
             if let Some(cc) = f.cc {
                 if cc > 127 {
-                    return Err(invalid("MIDI CC or note is 0–127"));
+                    return Err(invalid("`cc` (MIDI CC or note) must be 0–127"));
                 }
                 d[7] = cc as u8;
             }
@@ -691,7 +758,9 @@ pub fn change_mapping(
             bit(&mut d[8], 2, f.symmetric);
             if let Some(ch) = f.channel {
                 if ch > 15 {
-                    return Err(invalid("MIDI channel is 0–15"));
+                    return Err(invalid(
+                        "`channel` must be 0–15 (0-based MIDI channels 1–16)",
+                    ));
                 }
                 d[8] = (d[8] & !0x78) | (ch << 3);
             }
@@ -722,7 +791,7 @@ pub fn change_mapping(
         MappingKind::I2c => {
             if let Some(cc) = f.cc {
                 if cc > 255 {
-                    return Err(invalid("I2C control is 0–255"));
+                    return Err(invalid("`cc` (I2C control) must be 0–255"));
                 }
                 d[16] = (cc & 0x7F) as u8;
                 d[17] = (d[17] & !1) | (cc >> 7) as u8;

@@ -30,7 +30,7 @@ impl Tracker {
         let base = filename.rsplit('/').next().unwrap_or(filename);
         if !base.ends_with(".o") || base.len() < 3 || filename.starts_with('/') {
             return Err(invalid(
-                "a plug-in filename ends in .o and is relative to /programs/plug-ins",
+                "a plug-in `filename` ends in .o and must be relative to /programs/plug-ins (e.g. \"my_plugin.o\", without a leading /)",
             ));
         }
         let path = format!("{PLUGIN_DIR}/{filename}");

@@ -370,3 +370,31 @@ fn style_patches_merge_and_check_ranges() {
         assert!(p.apply(Some(current)).is_err(), "{p:?}");
     }
 }
+
+#[test]
+fn mapping_validation_lists_allowed_fields() {
+    let empty = MappingFields::default()
+        .validate(MappingKind::Midi)
+        .unwrap_err();
+    assert_eq!(empty.code, "invalid_argument");
+    assert!(empty.message.contains("channel"), "{}", empty.message);
+    let cur = empty.current.unwrap();
+    assert_eq!(cur["kind"], "midi");
+    assert!(
+        cur["allowed_fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "cc")
+    );
+
+    let wrong = MappingFields {
+        input: Some(1),
+        ..Default::default()
+    }
+    .validate(MappingKind::Midi)
+    .unwrap_err();
+    assert!(wrong.message.contains("input"), "{}", wrong.message);
+    assert!(wrong.message.contains("allowed"), "{}", wrong.message);
+    assert_eq!(wrong.current.unwrap()["kind"], "midi");
+}

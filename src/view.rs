@@ -189,15 +189,29 @@ pub fn slot<'a>(
 ) -> Result<&'a Slot, ToolError> {
     let Some(s) = model.preset.slots.get(index) else {
         let len = model.preset.slots.len();
-        let msg = if len == 0 {
-            format!("no slot {index}; the preset has no slots")
-        } else {
+        if len == 0 {
+            return Err(ToolError::new(
+                code::NOT_FOUND,
+                format!(
+                    "no slot {index}; the preset has no slots (use add_algorithm or load_preset)"
+                ),
+            ));
+        }
+        let slots: Vec<Value> = model
+            .preset
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(i, sl)| json!({ "slot": i, "guid": sl.guid, "name": sl.name }))
+            .collect();
+        return Err(ToolError::new(
+            code::NOT_FOUND,
             format!(
                 "no slot {index}; the preset has {len} slots (0–{})",
                 len - 1
-            )
-        };
-        return Err(ToolError::new(code::NOT_FOUND, msg));
+            ),
+        )
+        .with_current(json!({ "slots": slots })));
     };
     if let Some(e) = expect {
         let specs_ok = e
@@ -205,14 +219,17 @@ pub fn slot<'a>(
             .as_ref()
             .is_none_or(|v| *v == s.specifications);
         if e.guid != s.guid || !specs_ok {
-            return Err(ToolError {
-                code: code::STALE_EXPECTATION,
-                message: format!(
-                    "slot {index} holds {} {:?}, not what was expected",
-                    s.guid, s.specifications
+            return Err(ToolError::new(
+                code::STALE_EXPECTATION,
+                format!(
+                    "slot {index} holds {} {:?}, not {} {:?} (re-read with show_slot)",
+                    s.guid,
+                    s.specifications,
+                    e.guid,
+                    e.specifications.as_deref().unwrap_or(&[])
                 ),
-                current: Some(slot_summary(model, index, s)),
-            });
+            )
+            .with_current(slot_summary(model, index, s)));
         }
     }
     Ok(s)
@@ -224,7 +241,7 @@ pub fn parameter(s: &Slot, r: &ParamRef) -> Result<u16, ToolError> {
     if r.parameter.is_some() && r.name.is_some() {
         return Err(ToolError::new(
             code::INVALID,
-            "give either a parameter number or a name, not both",
+            "give either `parameter` (number) or `name`, not both",
         ));
     }
     if let Some(n) = r.parameter {
@@ -234,7 +251,10 @@ pub fn parameter(s: &Slot, r: &ParamRef) -> Result<u16, ToolError> {
             let msg = if count == 0 {
                 format!("no parameter {n}; slot has no parameters")
             } else {
-                format!("no parameter {n}; slot has {count} (0–{})", count - 1)
+                format!(
+                    "no parameter {n}; slot has {count} parameters (0–{}, see show_slot)",
+                    count - 1
+                )
             };
             Err(ToolError::new(code::NOT_FOUND, msg))
         };
@@ -242,14 +262,14 @@ pub fn parameter(s: &Slot, r: &ParamRef) -> Result<u16, ToolError> {
     let Some(name) = r.name.as_deref() else {
         return Err(ToolError::new(
             code::INVALID,
-            "give a parameter number or a name",
+            "give either `parameter` (number) or `name` (plus optional `occurrence`)",
         ));
     };
     let want = name.trim().to_lowercase();
     if want.is_empty() {
         return Err(ToolError::new(
             code::INVALID,
-            "parameter name cannot be empty",
+            "parameter `name` cannot be empty; use show_slot to list parameters",
         ));
     }
     let occurrence = r.occurrence.unwrap_or(1) as usize;
@@ -267,27 +287,64 @@ pub fn parameter(s: &Slot, r: &ParamRef) -> Result<u16, ToolError> {
     if let Some(n) = matches.get(occurrence - 1) {
         return Ok(*n);
     }
-    let similar: Vec<&str> = s
+    if !matches.is_empty() {
+        return Err(ToolError::new(
+            code::NOT_FOUND,
+            format!(
+                "\"{name}\" occurs {} times (use occurrence 1–{}); occurrence {occurrence} does not exist",
+                matches.len(),
+                matches.len()
+            ),
+        )
+        .with_current(json!({ "occurrences": matches })));
+    }
+    let mut similar_pairs: Vec<(u16, &str)> = s
         .shape
         .parameters
         .iter()
-        .map(|p| p.info.name.as_str())
-        .filter(|n| n.to_lowercase().contains(&want))
+        .filter(|p| p.info.name.to_lowercase().contains(&want))
+        .map(|p| (p.info.number, p.info.name.as_str()))
         .take(10)
         .collect();
-    let message = if matches.is_empty() {
-        format!("no parameter named \"{name}\" in slot")
-    } else {
+    if similar_pairs.is_empty() {
+        let words: Vec<&str> = want
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 2)
+            .collect();
+        similar_pairs = s
+            .shape
+            .parameters
+            .iter()
+            .filter(|p| {
+                let lower = p.info.name.to_lowercase();
+                (!lower.is_empty() && want.contains(&lower))
+                    || words.iter().any(|w| lower.contains(w))
+            })
+            .map(|p| (p.info.number, p.info.name.as_str()))
+            .take(10)
+            .collect();
+    }
+    let similar: Vec<&str> = similar_pairs.iter().map(|(_, n)| *n).collect();
+    let message = if similar_pairs.is_empty() {
         format!(
-            "\"{name}\" occurs {} times; occurrence {occurrence} does not exist",
-            matches.len()
+            "no parameter named \"{name}\" in slot; use show_slot or search_parameters to list parameters"
+        )
+    } else {
+        let hint: Vec<String> = similar_pairs
+            .iter()
+            .take(5)
+            .map(|(num, n)| format!("{num} \"{n}\""))
+            .collect();
+        format!(
+            "no parameter named \"{name}\" in slot; similar: {}",
+            hint.join(", ")
         )
     };
-    Err(ToolError {
-        code: code::NOT_FOUND,
-        message,
-        current: (!similar.is_empty()).then(|| json!({ "similar": similar })),
-    })
+    let mut err = ToolError::new(code::NOT_FOUND, message);
+    if !similar.is_empty() {
+        err = err.with_current(json!({ "similar": similar }));
+    }
+    Err(err)
 }
 
 fn slot_summary(model: &NtModel, index: usize, s: &Slot) -> Value {
@@ -321,20 +378,122 @@ fn io_role(flags: u8) -> Option<&'static str> {
     }
 }
 
+fn similar_algorithms<'a>(library: &'a [LibraryEntry], query: &str) -> Vec<&'a LibraryEntry> {
+    let want = query.trim().to_lowercase();
+    if want.is_empty() {
+        return Vec::new();
+    }
+    let mut hits: Vec<&LibraryEntry> = library
+        .iter()
+        .filter(|a| {
+            a.guid.eq_ignore_ascii_case(query)
+                || a.name.to_lowercase().contains(&want)
+                || (want.len() >= 2 && a.guid.to_lowercase().contains(&want))
+        })
+        .take(8)
+        .collect();
+    if hits.is_empty() {
+        let words: Vec<&str> = want
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 2)
+            .collect();
+        hits = library
+            .iter()
+            .filter(|a| {
+                let lower = a.name.to_lowercase();
+                words.iter().any(|w| lower.contains(w))
+            })
+            .take(8)
+            .collect();
+    }
+    hits
+}
+
 /// Look up an algorithm by its 4-character printable-ASCII GUID.
 pub(crate) fn algorithm<'a>(
     library: &'a [LibraryEntry],
     guid: &str,
 ) -> Result<&'a LibraryEntry, ToolError> {
+    let format_matches = |hits: &[&LibraryEntry]| -> (String, Value) {
+        let hint: Vec<String> = hits
+            .iter()
+            .take(5)
+            .map(|a| format!("\"{}\" ({})", a.guid, a.name))
+            .collect();
+        let list: Vec<Value> = hits
+            .iter()
+            .map(|a| json!({ "guid": a.guid, "name": a.name }))
+            .collect();
+        (hint.join(", "), json!({ "matches": list }))
+    };
     if guid.len() != 4 || !guid.bytes().all(|b| (0x20..0x7F).contains(&b)) {
-        return Err(ToolError::new(code::INVALID, "a GUID is four characters"));
+        let hits = similar_algorithms(library, guid);
+        if !hits.is_empty() {
+            let (hint, current) = format_matches(&hits);
+            return Err(ToolError::new(
+                code::INVALID,
+                format!(
+                    "\"{guid}\" is not a 4-character GUID; did you mean {hint}? Pass the 4-character `guid` from list_algorithms"
+                ),
+            )
+            .with_current(current));
+        }
+        return Err(ToolError::new(
+            code::INVALID,
+            "a GUID is four printable ASCII characters (e.g. \"clck\"); use list_algorithms to find GUIDs",
+        ));
     }
     library.iter().find(|a| a.guid == guid).ok_or_else(|| {
-        ToolError::new(
-            code::NOT_FOUND,
-            format!("no algorithm with GUID \"{guid}\"; see list_algorithms"),
-        )
+        let hits = similar_algorithms(library, guid);
+        if !hits.is_empty() {
+            let (hint, current) = format_matches(&hits);
+            ToolError::new(
+                code::NOT_FOUND,
+                format!(
+                    "no algorithm with GUID \"{guid}\"; did you mean {hint}? (see list_algorithms)"
+                ),
+            )
+            .with_current(current)
+        } else {
+            ToolError::new(
+                code::NOT_FOUND,
+                format!(
+                    "no algorithm with GUID \"{guid}\"; use list_algorithms to find valid GUIDs"
+                ),
+            )
+        }
     })
+}
+
+fn specs_json(entry: &LibraryEntry) -> Value {
+    json!(
+        entry
+            .specifications
+            .iter()
+            .map(|s| json!({
+                "name": s.name,
+                "min": s.min,
+                "max": s.max,
+                "default": s.default,
+            }))
+            .collect::<Vec<_>>()
+    )
+}
+
+fn specs_summary(entry: &LibraryEntry) -> String {
+    entry
+        .specifications
+        .iter()
+        .map(|s| {
+            let what = if s.name.is_empty() {
+                "specification"
+            } else {
+                &s.name
+            };
+            format!("{what} ({}–{}, default {})", s.min, s.max, s.default)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// How an algorithm's specification list is validated against its library entry.
@@ -352,6 +511,7 @@ pub(crate) fn resolve_specifications(
     policy: SpecPolicy,
 ) -> Result<Vec<i32>, ToolError> {
     let n = entry.specifications.len();
+    let current = || json!({ "specifications": specs_json(entry) });
     let resolved = match policy {
         SpecPolicy::Exact => {
             let full = match specs {
@@ -359,24 +519,41 @@ pub(crate) fn resolve_specifications(
                 None => entry.specifications.iter().map(|s| s.default).collect(),
             };
             if full.len() != n {
-                return Err(ToolError::new(
-                    code::INVALID,
-                    format!("{} takes {n} specifications", entry.name),
-                ));
+                let msg = if n == 0 {
+                    format!(
+                        "{} takes no specifications; omit `specifications` or pass []",
+                        entry.name
+                    )
+                } else {
+                    format!(
+                        "{} takes {n} specification(s): {} (or omit `specifications` for defaults)",
+                        entry.name,
+                        specs_summary(entry)
+                    )
+                };
+                return Err(ToolError::new(code::INVALID, msg).with_current(current()));
             }
             full
         }
         SpecPolicy::PrefixWithDefaults { max } => {
             let given = specs.unwrap_or(&[]);
             if given.len() > n.min(max) {
-                return Err(ToolError::new(
-                    code::INVALID,
-                    match n {
-                        0 => format!("{} takes no specifications", entry.name),
-                        _ if n > max => format!("the NT takes at most {max} specifications here"),
-                        _ => format!("{} takes {n} specifications", entry.name),
-                    },
-                ));
+                let msg = match n {
+                    0 => format!(
+                        "{} takes no specifications; omit `specifications`",
+                        entry.name
+                    ),
+                    _ if n > max => format!(
+                        "the NT takes at most {max} specifications here: {}",
+                        specs_summary(entry)
+                    ),
+                    _ => format!(
+                        "{} takes {n} specification(s): {}",
+                        entry.name,
+                        specs_summary(entry)
+                    ),
+                };
+                return Err(ToolError::new(code::INVALID, msg).with_current(current()));
             }
             entry
                 .specifications
@@ -397,7 +574,8 @@ pub(crate) fn resolve_specifications(
             return Err(ToolError::new(
                 code::INVALID,
                 format!("{what} must be {}–{}", s.min, s.max),
-            ));
+            )
+            .with_current(current()));
         }
     }
     Ok(resolved)

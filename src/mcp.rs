@@ -36,9 +36,12 @@ fn decode_base64(input: &str, what: &str, max: usize) -> Result<Vec<u8>, ToolErr
         let est = (trimmed.len() / 4).saturating_mul(3).saturating_sub(pad);
         return Err(ToolError::too_large(what, est.max(max + 1) as u64, max));
     }
-    let bytes = b64()
-        .decode(trimmed)
-        .map_err(|e| ToolError::new(code::INVALID, format!("bad base64: {e}")))?;
+    let bytes = b64().decode(trimmed).map_err(|e| {
+        ToolError::new(
+            code::INVALID,
+            format!("bad base64: {e}; pass standard base64 (or use `text` for UTF-8 files)"),
+        )
+    })?;
     if bytes.len() > max {
         return Err(ToolError::too_large(what, bytes.len() as u64, max));
     }
@@ -806,7 +809,7 @@ impl NtMcp {
             _ => {
                 return reply(Err(ToolError::new(
                     code::INVALID,
-                    "give `text` or `base64`",
+                    "give exactly one of `text` or `base64` (UTF-8 string vs binary bytes)",
                 )));
             }
         };
@@ -1153,7 +1156,7 @@ impl NtMcp {
             _ => {
                 return reply(Err(ToolError::new(
                     code::INVALID,
-                    "give exactly one of value or text",
+                    "give exactly one of `value` (number) or `text` (option label, name, or hex bitmask)",
                 )));
             }
         };
@@ -1215,7 +1218,10 @@ impl NtMcp {
         ctx: RequestContext<RoleServer>,
     ) -> CallToolResult {
         if a.scl.is_none() && a.kbm.is_none() {
-            return reply(Err(ToolError::new(code::INVALID, "give scl, kbm or both")));
+            return reply(Err(ToolError::new(
+                code::INVALID,
+                "give `scl`, `kbm`, or both",
+            )));
         }
         let edit = Edit::SendTuning {
             scl: a.scl,
@@ -1264,7 +1270,7 @@ pub(crate) fn value_spec(
         (None, None, Some(t)) => Ok(ValueSpec::Text(t)),
         _ => Err(ToolError::new(
             code::INVALID,
-            "give exactly one of value, scaled or text",
+            "give exactly one of `value` (raw integer), `scaled` (display number), or `text` (enum option or string)",
         )),
     }
 }
@@ -1279,7 +1285,7 @@ pub(crate) fn remote_action(a: &RemoteArgs) -> Result<Remote, ToolError> {
                 encoder: a.index,
                 delta,
             }),
-            None => bad("turning an encoder needs `amount` steps"),
+            None => bad("turning an encoder needs `amount` (-6400..=6400, non-zero)"),
         },
         (Control::Pot, Action::Set | Action::Turn) => {
             match a.amount.and_then(|v| u16::try_from(v).ok()) {
@@ -1287,10 +1293,12 @@ pub(crate) fn remote_action(a: &RemoteArgs) -> Result<Remote, ToolError> {
                     pot: a.index,
                     value,
                 }),
-                None => bad("setting a pot needs `amount` 0–4095"),
+                None => bad("setting a pot needs `amount` (0–4095)"),
             }
         }
-        _ => bad("buttons press/release, encoders turn, pots set"),
+        _ => bad(
+            "invalid control/action combination: buttons use `press`/`release` (index 0–8), encoders use `turn` (index 0–1, with `amount`), pots use `set` (index 0–2, with `amount` 0–4095)",
+        ),
     }
 }
 

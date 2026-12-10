@@ -99,7 +99,7 @@ fn screen_png(pixels: &[u8], scale: usize) -> Result<Vec<u8>, ToolError> {
 /// `show_screen`: a PNG of the NT's display (`scale` 1–4).
 pub async fn screen(session: &Session, scale: usize) -> Result<Vec<u8>, ToolError> {
     if !(1..=4).contains(&scale) {
-        return Err(invalid("scale is 1–4"));
+        return Err(invalid("`scale` must be 1–4"));
     }
     // 1 asks for the run-length form.
     let p = ask(session, 0x01, &[0x01]).await?;
@@ -196,15 +196,17 @@ pub async fn memory(
 /// trailing `/` but on the root itself.
 pub fn check_path(path: &str) -> Result<(), ToolError> {
     if !path.starts_with('/') {
-        return Err(invalid("SD paths start with /"));
+        return Err(invalid(
+            "SD paths must start with / (e.g. \"/presets/MyPreset.json\" or \"/\")",
+        ));
     }
     if path.len() > PATH_MAX || !path.bytes().all(|b| (0x20..0x7F).contains(&b)) {
         return Err(invalid(
-            "SD paths are printable ASCII, up to 1000 characters",
+            "SD paths must be printable ASCII, up to 1000 characters",
         ));
     }
     if path.contains('\\') {
-        return Err(invalid("SD paths use / only"));
+        return Err(invalid("SD paths must use / separators, not \\"));
     }
     if path != "/"
         && path[1..]
@@ -212,7 +214,7 @@ pub fn check_path(path: &str) -> Result<(), ToolError> {
             .any(|c| c.is_empty() || c == "." || c == "..")
     {
         return Err(invalid(
-            "SD paths may not contain //, a trailing /, . or ..",
+            "SD paths may not contain //, a trailing /, . or .. (use normalized paths like \"/presets\")",
         ));
     }
     Ok(())
@@ -222,7 +224,9 @@ pub fn check_path(path: &str) -> Result<(), ToolError> {
 fn split(path: &str) -> Result<(&str, &str), ToolError> {
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
     if name.is_empty() {
-        return Err(invalid("give a file path, not a directory"));
+        return Err(invalid(
+            "give a file path (e.g. \"/presets/MyPreset.json\"), not \"/\"",
+        ));
     }
     Ok((if dir.is_empty() { "/" } else { dir }, name))
 }
@@ -246,7 +250,12 @@ pub async fn stat(session: &Session, path: &str) -> Result<Option<Entry>, ToolEr
     let (dir, name) = split(path)?;
     let entries = list(session, dir).await.map_err(|e| {
         if e.message.contains("Unable to open directory") {
-            ToolError::new(code::NOT_FOUND, format!("no directory {dir}"))
+            ToolError::new(
+                code::NOT_FOUND,
+                format!(
+                    "no directory {dir}; use list_sd on a parent directory (or make_sd_directory to create it)"
+                ),
+            )
         } else {
             e
         }
@@ -266,11 +275,17 @@ async fn read(session: &Session, path: &str, max: usize) -> Result<Vec<u8>, Tool
 /// The listing of a file `read_sd_file` may read.
 async fn file_entry(session: &Session, path: &str, max: usize) -> Result<Entry, ToolError> {
     check_path(path)?;
-    let entry = stat(session, path)
-        .await?
-        .ok_or_else(|| ToolError::new(code::NOT_FOUND, format!("no file {path}")))?;
+    let (dir, _) = split(path)?;
+    let entry = stat(session, path).await?.ok_or_else(|| {
+        ToolError::new(
+            code::NOT_FOUND,
+            format!("no file {path}; use list_sd with path \"{dir}\" to see available files"),
+        )
+    })?;
     if entry.directory {
-        return Err(invalid(format!("{path} is a directory; use list_sd")));
+        return Err(invalid(format!(
+            "{path} is a directory; use list_sd with path \"{path}\" instead"
+        )));
     }
     if entry.size > max as u64 {
         return Err(ToolError::too_large(path, entry.size, max));
@@ -382,7 +397,9 @@ pub async fn read_range(
     } = piece;
     let length = length.unwrap_or(READ_DEFAULT);
     if !(1..=READ_MAX).contains(&length) {
-        return Err(invalid(format!("length is 1 to {READ_MAX}")));
+        return Err(invalid(format!(
+            "`length` must be 1–{READ_MAX} (default {READ_DEFAULT})"
+        )));
     }
     check_path(path)?;
     // The count before the listing: what this read downloads is kept only
@@ -392,7 +409,7 @@ pub async fn read_range(
     let size = entry.size as usize;
     if offset > size {
         return Err(invalid(format!(
-            "offset {offset} is past the end ({size} bytes)"
+            "`offset` {offset} is past the end (valid: 0–{size})"
         )));
     }
     let mut out = json!({ "path": path, "size": size, "offset": offset });
@@ -420,11 +437,12 @@ pub async fn read_range(
     };
     let mut end = offset.saturating_add(length).min(size);
     if as_text {
-        let full = std::str::from_utf8(&bytes)
-            .map_err(|_| invalid("the file is not UTF-8 text; read it without as_text"))?;
+        let full = std::str::from_utf8(&bytes).map_err(|_| {
+            invalid("the file is not UTF-8 text; call read_sd_file with as_text: false to receive base64")
+        })?;
         if !full.is_char_boundary(offset) {
             return Err(invalid(format!(
-                "offset {offset} is inside a character; use the next_offset a reply gave"
+                "offset {offset} is inside a character; pass the `next_offset` returned by the previous read_sd_file call (or offset 0)"
             )));
         }
         while !full.is_char_boundary(end) {
@@ -432,7 +450,7 @@ pub async fn read_range(
         }
         if end == offset && offset < size {
             return Err(invalid(format!(
-                "length {length} is too short for the character at offset {offset}"
+                "length {length} is too short for the UTF-8 character at offset {offset}; pass at least 4 bytes"
             )));
         }
         out["text"] = json!(&full[offset..end]);
@@ -481,10 +499,14 @@ pub async fn write(
         return Err(ToolError::too_large("the file", bytes.len() as u64, max));
     }
     let existed = match stat(session, path).await? {
-        Some(e) if e.directory => return Err(invalid(format!("{path} is a directory"))),
+        Some(e) if e.directory => {
+            return Err(invalid(format!(
+                "{path} is a directory; give a file path inside it"
+            )));
+        }
         Some(_) if !overwrite => {
             return Err(invalid(format!(
-                "{path} exists; pass overwrite to replace it"
+                "{path} exists; pass overwrite: true to replace it"
             )));
         }
         found => found.is_some(),
@@ -528,12 +550,14 @@ pub async fn delete(session: &Session, path: &str) -> Result<Value, ToolError> {
         None => {
             return Err(ToolError::new(
                 code::NOT_FOUND,
-                format!("no file or directory {path}"),
+                format!(
+                    "no file or directory {path}; use list_sd on its parent directory to check"
+                ),
             ));
         }
         Some(e) if e.directory && !list(session, path).await?.is_empty() => {
             return Err(invalid(format!(
-                "{path} is a directory and not empty; delete what is in it first"
+                "{path} is a directory and not empty; list it with list_sd and delete its contents first"
             )));
         }
         Some(_) => {}
@@ -557,7 +581,11 @@ pub async fn make_directory(session: &Session, path: &str) -> Result<Value, Tool
     }
     match stat(session, path).await? {
         Some(e) if e.directory => return Ok(json!({ "path": path, "created": false })),
-        Some(_) => return Err(invalid(format!("{path} is a file"))),
+        Some(_) => {
+            return Err(invalid(format!(
+                "{path} already exists as a file; choose another directory path"
+            )));
+        }
         None => {}
     }
     sd(session, sd::mkdir(path)).await?;
@@ -594,9 +622,12 @@ pub async fn rename(session: &Session, from: &str, to: &str) -> Result<Value, To
     // The same entry, ignoring case: only the case of its own name can
     // change here, not that of the directories above it.
     let case_only = from_l == to_l;
-    let entry = stat(session, from)
-        .await?
-        .ok_or_else(|| ToolError::new(code::NOT_FOUND, format!("no file or directory {from}")))?;
+    let entry = stat(session, from).await?.ok_or_else(|| {
+        ToolError::new(
+            code::NOT_FOUND,
+            format!("no file or directory {from}; use list_sd to check the path"),
+        )
+    })?;
     let (_, to_name) = split(to)?;
     if case_only && entry.name == to_name {
         return Err(invalid(format!(
@@ -604,7 +635,9 @@ pub async fn rename(session: &Session, from: &str, to: &str) -> Result<Value, To
         )));
     }
     if !case_only && stat(session, to).await?.is_some() {
-        return Err(invalid(format!("{to} exists")));
+        return Err(invalid(format!(
+            "{to} already exists; choose another destination or delete it first with delete_sd_file"
+        )));
     }
     sd(session, sd::rename(from, to)).await?;
     let landed = stat(session, to)

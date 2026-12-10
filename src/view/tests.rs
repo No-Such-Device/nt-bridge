@@ -369,3 +369,63 @@ fn settings_show_group_options_range_and_flags() {
         "by the path shown"
     );
 }
+
+#[test]
+fn lookup_errors_guide_the_caller_to_valid_options() {
+    let m = model();
+
+    // Missing slot includes current slots list.
+    let e = slot(&m, 5, None).unwrap_err();
+    assert_eq!(e.code, code::NOT_FOUND);
+    assert!(e.message.contains("0–0"), "{}", e.message);
+    assert_eq!(
+        e.current.unwrap()["slots"][0]["guid"],
+        json!("clck"),
+        "missing slot includes current slots"
+    );
+
+    // Passing an algorithm name (wrong length -> INVALID) or wrong-case GUID (NOT_FOUND)
+    // suggests the real GUID(s).
+    let e = algorithm(&m.library, "Clock").unwrap_err();
+    assert_eq!(e.code, code::INVALID);
+    assert!(e.message.contains("\"clck\""), "{}", e.message);
+    assert_eq!(
+        e.current.unwrap()["matches"],
+        json!([{ "guid": "clck", "name": "Clock" }])
+    );
+
+    let e = algorithm(&m.library, "CLCK").unwrap_err();
+    assert_eq!(e.code, code::NOT_FOUND);
+    assert!(e.message.contains("\"clck\""), "{}", e.message);
+
+    // Wrong specification count or value attaches specification schema.
+    let mut entry = m.library[0].clone();
+    entry.specifications = vec![crate::protocol::SpecificationInfo {
+        name: "Channels".into(),
+        min: 1,
+        max: 4,
+        default: 2,
+        kind: 0,
+    }];
+    let e = resolve_specifications(&entry, Some(&[1, 2]), SpecPolicy::Exact).unwrap_err();
+    assert_eq!(e.code, code::INVALID);
+    assert!(
+        e.message.contains("Channels (1–4, default 2)"),
+        "{}",
+        e.message
+    );
+    assert_eq!(e.current.unwrap()["specifications"][0]["default"], json!(2));
+
+    // Parameter occurrence out of range lists valid occurrences.
+    let e = parameter(
+        &m.preset.slots[0],
+        &ParamRef {
+            parameter: None,
+            name: Some("Gain".into()),
+            occurrence: Some(5),
+        },
+    )
+    .unwrap_err();
+    assert!(e.message.contains("1–2"), "{}", e.message);
+    assert_eq!(e.current.unwrap()["occurrences"], json!([2, 3]));
+}

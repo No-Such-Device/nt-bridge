@@ -404,7 +404,7 @@ impl Tracker {
                     }
                 }
                 if msgs.is_empty() {
-                    return Err(invalid("give scl, kbm or both"));
+                    return Err(invalid("pass `scl`, `kbm`, or both"));
                 }
                 for m in msgs {
                     self.send(m).await?;

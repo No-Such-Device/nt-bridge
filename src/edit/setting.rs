@@ -64,19 +64,48 @@ fn path(s: &Setting) -> String {
         .join(" > ")
 }
 
+fn similar_settings<'a>(settings: &'a [Setting], want: &str) -> Vec<&'a Setting> {
+    let mut hits: Vec<&Setting> = settings
+        .iter()
+        .filter(|s| {
+            let full = path(s).to_lowercase();
+            full.contains(want) || want.contains(&s.info.name.to_lowercase())
+        })
+        .collect();
+    if hits.is_empty() {
+        let words: Vec<&str> = want
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 2)
+            .collect();
+        if !words.is_empty() {
+            hits = settings
+                .iter()
+                .filter(|s| {
+                    let full = path(s).to_lowercase();
+                    words.iter().any(|w| full.contains(w))
+                })
+                .collect();
+        }
+    }
+    hits.truncate(8);
+    hits
+}
+
 /// The setting `r` names.
 pub fn find<'a>(settings: &'a [Setting], r: &SettingRef) -> Result<&'a Setting, ToolError> {
     let by_id = match r.id {
         Some(id) => Some(settings.iter().find(|s| s.info.id == id).ok_or_else(|| {
             ToolError::new(
                 code::NOT_FOUND,
-                format!("the NT has no setting {id}; see show_settings"),
+                format!(
+                    "the NT has no setting {id}; call show_settings to list valid IDs and names"
+                ),
             )
         })?),
         None => None,
     };
     let Some(name) = r.name.as_deref() else {
-        return by_id.ok_or_else(|| invalid("give the setting's id or name"));
+        return by_id.ok_or_else(|| invalid("give either `id` or `name` (see show_settings)"));
     };
     let want = name
         .split('>')
@@ -92,28 +121,62 @@ pub fn find<'a>(settings: &'a [Setting], r: &SettingRef) -> Result<&'a Setting, 
         return if named(&s) {
             Ok(s)
         } else {
+            let full = path(s);
             Err(invalid(format!(
-                "setting {} is \"{}\", not \"{name}\"",
-                s.info.id,
-                path(s)
-            )))
+                "setting {} is \"{full}\", not \"{name}\"; omit `name` or pass its exact name",
+                s.info.id
+            ))
+            .with_current(json!({ "id": s.info.id, "name": full })))
         };
     }
     let found: Vec<&Setting> = settings.iter().filter(named).collect();
     match found[..] {
         [s] => Ok(s),
-        [] => Err(ToolError::new(
-            code::NOT_FOUND,
-            format!("the NT has no setting \"{name}\"; see show_settings"),
-        )),
-        _ => Err(invalid(format!(
-            "\"{name}\" names {}; give the id, or the group too",
-            found
+        [] => {
+            let similar = similar_settings(settings, &want);
+            if similar.is_empty() {
+                Err(ToolError::new(
+                    code::NOT_FOUND,
+                    format!(
+                        "the NT has no setting \"{name}\"; call show_settings to list valid settings"
+                    ),
+                ))
+            } else {
+                let hints = similar
+                    .iter()
+                    .take(5)
+                    .map(|s| format!("{} (id {})", path(s), s.info.id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let list: Vec<serde_json::Value> = similar
+                    .iter()
+                    .map(|s| json!({ "id": s.info.id, "name": path(s) }))
+                    .collect();
+                Err(ToolError::new(
+                    code::NOT_FOUND,
+                    format!(
+                        "the NT has no setting \"{name}\"; similar: {hints} (or call show_settings)"
+                    ),
+                )
+                .with_current(json!({ "similar": list })))
+            }
+        }
+        _ => {
+            let matches: Vec<serde_json::Value> = found
                 .iter()
-                .map(|s| format!("{} (id {})", path(s), s.info.id))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))),
+                .map(|s| json!({ "id": s.info.id, "name": path(s) }))
+                .collect();
+            Err(invalid(format!(
+                "\"{name}\" matches {}; pass `id` or include the group prefix (e.g. \"{}\")",
+                found
+                    .iter()
+                    .map(|s| format!("{} (id {})", path(s), s.info.id))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                path(found[0])
+            ))
+            .with_current(json!({ "matches": matches })))
+        }
     }
 }
 
@@ -122,7 +185,10 @@ pub fn find<'a>(settings: &'a [Setting], r: &SettingRef) -> Result<&'a Setting, 
 fn writable(info: &SettingInfo) -> Result<(), ToolError> {
     let known = setting_flag::RESTART | setting_flag::REBOOT | setting_flag::READ_ONLY;
     if info.flags & setting_flag::READ_ONLY != 0 || info.kind == setting_type::PATH {
-        return Err(invalid(format!("\"{}\" is read-only", info.name)));
+        return Err(invalid(format!(
+            "\"{}\" is read-only and cannot be changed with set_setting",
+            info.name
+        )));
     }
     if info.flags & !known != 0 || info.kind > setting_type::BITS {
         return Err(invalid(format!(
@@ -153,7 +219,11 @@ pub fn write(info: &SettingInfo, value: &SettingInput) -> Result<(Msg, Want), To
     let want = match info.kind {
         setting_type::NAME => {
             let SettingInput::Text(text) = value else {
-                return Err(invalid(format!("give \"{}\" as text", info.name)));
+                return Err(invalid(format!(
+                    "\"{}\" is a text setting; pass `text` (up to {} printable ASCII characters) instead of `value`",
+                    info.name,
+                    info.max_length.max(0)
+                )));
             };
             ascii(&info.name, text, info.max_length.max(0) as usize)?;
             p.extend(text.bytes());
@@ -167,7 +237,7 @@ pub fn write(info: &SettingInfo, value: &SettingInput) -> Result<(Msg, Want), To
             }
             .ok_or_else(|| {
                 invalid(format!(
-                    "give \"{}\" as a 64-bit number, e.g. \"0xff\"",
+                    "\"{}\" is a 64-bit bitmask; pass a non-negative `value` or hex `text` (e.g. \"0xff\")",
                     info.name
                 ))
             })?;
@@ -180,10 +250,19 @@ pub fn write(info: &SettingInfo, value: &SettingInput) -> Result<(Msg, Want), To
                 SettingInput::Text(t) => option(info, t)?,
             };
             if n < info.min as i64 || n > info.max as i64 {
+                let mut cur = json!({
+                    "min": info.min,
+                    "max": info.max,
+                    "default": info.default,
+                });
+                if !info.enums.is_empty() {
+                    cur["options"] = json!(info.enums);
+                }
                 return Err(invalid(format!(
-                    "\"{}\" takes {}–{}",
-                    info.name, info.min, info.max
-                )));
+                    "\"{}\" takes {}–{} (default {})",
+                    info.name, info.min, info.max, info.default
+                ))
+                .with_current(cur));
             }
             let n = i32::try_from(n).map_err(|_| {
                 invalid(format!("\"{}\" value {n} does not fit 16 bits", info.name))
@@ -207,10 +286,18 @@ fn option(info: &SettingInfo, text: &str) -> Result<i64, ToolError> {
     }
     t.parse().map_err(|_| {
         if info.enums.is_empty() {
-            invalid(format!("\"{}\" takes a number", info.name))
+            invalid(format!(
+                "\"{}\" takes a number ({}–{}); pass `value`",
+                info.name, info.min, info.max
+            ))
+            .with_current(json!({
+                "min": info.min,
+                "max": info.max,
+                "default": info.default,
+            }))
         } else {
             invalid(format!(
-                "\"{}\" has no option \"{t}\"; its options are {}",
+                "\"{}\" has no option \"{t}\"; valid options: {}",
                 info.name,
                 info.enums.join(", ")
             ))
@@ -424,5 +511,46 @@ mod tests {
         let reboot = info(4, "Mode", 0, setting_flag::REBOOT, &["A", "B"]);
         assert!(write(&reboot, &SettingInput::Text("B".into())).is_ok());
         assert_eq!(save(), (0x67, vec![0]));
+    }
+
+    #[test]
+    fn find_errors_suggest_similar_and_ambiguous_settings() {
+        let all = vec![
+            setting(
+                info(35, "CC changes view", 0, 0, &["Off", "On"]),
+                &["Settings", "MIDI"],
+            ),
+            setting(
+                info(54, "CC changes view", 0, 0, &["Off", "On"]),
+                &["Settings", "I2C"],
+            ),
+            setting(
+                info(41, "SysEx Device ID", 0, 0, &[]),
+                &["Settings", "MIDI"],
+            ),
+        ];
+        let r = |id: Option<u16>, name: Option<&str>| SettingRef {
+            id,
+            name: name.map(String::from),
+        };
+        let e = find(&all, &r(None, Some("sysex"))).unwrap_err();
+        assert_eq!(e.code, code::NOT_FOUND);
+        assert!(
+            e.message.contains("SysEx Device ID (id 41)"),
+            "{}",
+            e.message
+        );
+        assert_eq!(
+            e.current.unwrap()["similar"],
+            json!([{ "id": 41, "name": "Settings > MIDI > SysEx Device ID" }])
+        );
+
+        let e = find(&all, &r(None, Some("CC changes view"))).unwrap_err();
+        assert_eq!(e.code, code::INVALID);
+        assert_eq!(e.current.unwrap()["matches"].as_array().unwrap().len(), 2);
+
+        let e = find(&all, &r(Some(41), Some("Wrong"))).unwrap_err();
+        assert_eq!(e.code, code::INVALID);
+        assert_eq!(e.current.unwrap()["id"], json!(41));
     }
 }

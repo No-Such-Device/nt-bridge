@@ -76,9 +76,12 @@ impl Tracker {
         if let Some(want) = expect_value
             && old.map(|v| v.raw) != Some(want)
         {
+            let got = old
+                .map(|v| v.raw.to_string())
+                .unwrap_or_else(|| "unknown".into());
             return Err(ToolError::new(
                 code::STALE_EXPECTATION,
-                format!("{} is not {want}", p.info.name),
+                format!("{} is {got} (not {want})", p.info.name),
             )
             .with_current(json!({
                 "value": old.map(|v| v.raw),
@@ -92,7 +95,15 @@ impl Tracker {
             ValueSpec::Scaled(x) => {
                 let v = (x * 10f64.powi(p.info.power_of_ten as i32)).round();
                 if !(-32768.0..=32767.0).contains(&v) {
-                    return Err(invalid(format!("{x} is out of range")));
+                    return Err(invalid(format!(
+                        "`scaled` value {x} scales outside 16-bit range for {} (raw {}–{}, power_of_ten {})",
+                        p.info.name, p.info.min, p.info.max, p.info.power_of_ten
+                    ))
+                    .with_current(json!({
+                        "min": p.info.min,
+                        "max": p.info.max,
+                        "power_of_ten": p.info.power_of_ten,
+                    })));
                 }
                 (wire::set_value(slot8, n, v as i32)?, Ok(v as i32))
             }
@@ -100,11 +111,21 @@ impl Tracker {
                 let want = t.trim().to_lowercase();
                 let Some(i) = p.enums.iter().position(|e| e.trim().to_lowercase() == want) else {
                     let options: Vec<&str> = p.enums.iter().map(|e| e.trim()).collect();
-                    return Err(ToolError::new(
-                        code::NOT_FOUND,
-                        format!("\"{t}\" is not one of {}'s values", p.info.name),
-                    )
-                    .with_current(json!({ "options": options })));
+                    let msg = if options.len() <= 12 {
+                        format!(
+                            "\"{t}\" is not a valid option for {}; valid options: {}",
+                            p.info.name,
+                            options.join(", ")
+                        )
+                    } else {
+                        format!(
+                            "\"{t}\" is not one of {}'s {} options (see `current.options`)",
+                            p.info.name,
+                            options.len()
+                        )
+                    };
+                    return Err(ToolError::new(code::NOT_FOUND, msg)
+                        .with_current(json!({ "options": options })));
                 };
                 // An enum's raw value is the index of its string.
                 let v = i as i32;
@@ -115,7 +136,15 @@ impl Tracker {
                 (wire::set_string(slot8, n, &t), Err(t))
             }
             ValueSpec::Text(_) => {
-                return Err(invalid(format!("{} takes a number, not text", p.info.name)));
+                return Err(invalid(format!(
+                    "{} takes a number (raw {}–{}), not text; pass `value` or `scaled`",
+                    p.info.name, p.info.min, p.info.max
+                ))
+                .with_current(json!({
+                    "min": p.info.min,
+                    "max": p.info.max,
+                    "power_of_ten": p.info.power_of_ten,
+                })));
             }
         };
         let dynamic = has_dynamic_shape(&s.guid);
@@ -319,7 +348,7 @@ impl Tracker {
     ) -> Result<Value, ToolError> {
         let Some(item) = f.item.filter(|i| *i < PERF_ITEMS) else {
             return Err(invalid(format!(
-                "give the perf page item, 0–{}",
+                "`item` must be 0–{} for a `perf_page` mapping",
                 PERF_ITEMS - 1
             )));
         };
@@ -397,7 +426,9 @@ impl Tracker {
                 .iter()
                 .find(|a| a.guid == *guid)
                 .map(|a| a.name.clone())
-                .ok_or_else(|| invalid("this algorithm's own name is not known; give a name"))?
+                .ok_or_else(|| {
+                    invalid("this algorithm's default name is not in the library; pass a non-empty `name`")
+                })?
         } else {
             name.trim().to_string()
         };

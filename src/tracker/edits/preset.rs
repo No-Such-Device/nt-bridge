@@ -79,7 +79,9 @@ impl Tracker {
         if let Some(p) = position
             && p > before
         {
-            return Err(invalid(format!("position {p} is past the end ({before})")));
+            return Err(invalid(format!(
+                "`position` {p} is past the end (valid: 0–{before}, or omit `position` to append at {before})"
+            )));
         }
         let mut steps = Vec::new();
         if entry.is_plugin && !entry.is_loaded {
@@ -192,8 +194,9 @@ impl Tracker {
         let before = self.ids();
         if to >= before.len() {
             return Err(invalid(format!(
-                "to must be 0–{}",
-                before.len().saturating_sub(1)
+                "`to` must be 0–{} (preset has {} slots)",
+                before.len().saturating_sub(1),
+                before.len()
             )));
         }
         if to == slot {
@@ -265,10 +268,12 @@ impl Tracker {
     ) -> Result<Value, ToolError> {
         edit::ascii("preset name", name, PRESET_NAME_MAX)?;
         if name.trim().is_empty() {
-            return Err(invalid("preset name may not be empty"));
+            return Err(invalid("preset name may not be empty or whitespace"));
         }
         if name.contains('/') || name.contains('\\') {
-            return Err(invalid("preset name may not contain / or \\"));
+            return Err(invalid(
+                "preset name may not contain / or \\ (it is used as the filename by save_preset)",
+            ));
         }
         self.send(wire::preset_name(name)).await?;
         let held = Reader::new(&self.session, Priority::Client)
@@ -295,7 +300,9 @@ impl Tracker {
     ) -> Result<Value, ToolError> {
         crate::ops::check_path(path)?;
         if path == "/" {
-            return Err(invalid("give a preset file path, not /"));
+            return Err(invalid(
+                "give a preset file path such as \"/presets/MyPreset.json\" (use list_sd with path \"/presets\" to browse)",
+            ));
         }
         edit::ascii("path", path, 255)?;
         // Read live count and name so settle_load compares against hardware
@@ -339,7 +346,7 @@ impl Tracker {
         let stem = live_name.trim_end();
         if stem.trim().is_empty() || stem.contains('/') || stem.contains('\\') {
             return Err(invalid(format!(
-                "cannot save preset \"{live_name}\": rename it first"
+                "cannot save preset \"{live_name}\": call rename_preset with a valid filename first"
             )));
         }
         let live_folder = match folder_setting {
@@ -371,7 +378,9 @@ impl Tracker {
         {
             return Err(ToolError::new(
                 code::INVALID,
-                format!("{path} exists; pass overwrite to replace it"),
+                format!(
+                    "{path} exists; pass overwrite: true to replace it (or call rename_preset first)"
+                ),
             )
             .with_current(json!({ "path": path, "file": file(e) })));
         }
@@ -437,7 +446,9 @@ impl Tracker {
     ) -> Result<Value, ToolError> {
         let count = self.model_ref()?.preset.bus_names.len();
         if bus == 0 || bus > count {
-            return Err(invalid(format!("bus must be 1–{count}")));
+            return Err(invalid(format!(
+                "`bus` must be 1–{count} (1-based bus number; pass an empty name to restore the default)"
+            )));
         }
         let bus_b = u8::try_from(bus)
             .ok()

@@ -364,7 +364,9 @@ pub async fn read_range(
         return Err(invalid(format!("length is 1 to {READ_MAX}")));
     }
     check_path(path)?;
-    let card = session.card_changes();
+    // The count before the listing: what this read downloads is kept only
+    // if the listing and the download both came after the same count.
+    let before = session.card_changes();
     let entry = file_entry(session, path, max).await?;
     let size = entry.size as usize;
     if offset > size {
@@ -383,12 +385,14 @@ pub async fn read_range(
         out["length"] = json!(0);
         return Ok(out);
     }
-    let bytes = match cache.get(nt, path, &entry, card) {
+    // A copy counts only if nothing changed the card since it was made,
+    // up to now, after the listing.
+    let bytes = match cache.get(nt, path, &entry, session.card_changes()) {
         Some(b) => b,
         None => {
             let b = std::sync::Arc::new(download(session, path, &entry).await?);
-            if session.card_changes() == card {
-                cache.put(nt, path, &entry, card, b.clone());
+            if session.card_changes() == before {
+                cache.put(nt, path, &entry, before, b.clone());
             }
             b
         }

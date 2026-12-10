@@ -306,18 +306,15 @@ impl Tracker {
                 .await?;
             return Ok(());
         }
-        let mut headers = Vec::with_capacity(count.slots as usize);
-        for s in 0..count.slots {
-            match reader.slot_header(s).await {
-                Ok(h) => headers.push(h),
-                Err(ReadError::Session(SessionError::NoReply)) => {
-                    self.sync_preset(true, Source::Outside, Priority::Client, false)
-                        .await?;
-                    return Ok(());
-                }
-                Err(e) => return Err(e),
+        let headers = match reader.slot_headers(count.slots).await {
+            Ok(h) => h,
+            Err(ReadError::Session(SessionError::NoReply)) => {
+                self.sync_preset(true, Source::Outside, Priority::Client, false)
+                    .await?;
+                return Ok(());
             }
-        }
+            Err(e) => return Err(e),
+        };
         let changed_structure = headers.iter().zip(&old.slots).any(|(h, p)| {
             h.guid != p.guid
                 || h.specifications.as_deref().unwrap_or_default() != p.specifications

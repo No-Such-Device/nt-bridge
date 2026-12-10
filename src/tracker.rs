@@ -641,6 +641,7 @@ impl Tracker {
         prio: Priority,
     ) -> Result<(), ReadError> {
         let reader = Reader::new(&self.session, prio);
+        let mut need = Vec::new();
         for (i, s) in new.slots.iter_mut().enumerate() {
             let same = old.and_then(|o| {
                 o.slots.iter().find(|p| {
@@ -651,10 +652,15 @@ impl Tracker {
                         && Arc::ptr_eq(&p.shape, &s.shape)
                 })
             });
-            s.buses = match same {
-                Some(p) => p.buses,
-                None => reader.bus_use(i as u8).await?,
-            };
+            match same {
+                Some(p) => s.buses = p.buses,
+                None => need.push(i as u8),
+            }
+        }
+        if !need.is_empty() {
+            for (slot, buses) in need.iter().copied().zip(reader.bus_uses(&need).await?) {
+                new.slots[slot as usize].buses = buses;
+            }
         }
         Ok(())
     }
@@ -693,10 +699,7 @@ impl Tracker {
         }
         let count = reader.slot_count().await?;
         let name = reader.preset_name().await?;
-        let mut headers = Vec::with_capacity(count.slots as usize);
-        for s in 0..count.slots {
-            headers.push(reader.slot_header(s).await?);
-        }
+        let headers = reader.slot_headers(count.slots).await?;
         // Moving, adding or removing an algorithm moves mappings and perf
         // items with it, and loading a preset replaces them.
         let rearranged = headers.len() != old.slots.len()
@@ -787,11 +790,15 @@ impl Tracker {
         let reader = Reader::new(&session, prio);
         let t = Instant::now();
         let mut new = old.clone();
-        for s in &mut new {
+        let chunk_size = session.pipeline_window();
+        for chunk in new.chunks_mut(chunk_size) {
             if give_way && self.edits_waiting.load(Ordering::SeqCst) > 0 {
                 return Ok(SyncOutcome::GaveWay);
             }
-            s.value = reader.setting_value(s.info.id, s.info.kind).await?;
+            let items: Vec<(u16, u8)> = chunk.iter().map(|s| (s.info.id, s.info.kind)).collect();
+            for (s, value) in chunk.iter_mut().zip(reader.setting_values(&items).await?) {
+                s.value = value;
+            }
         }
         let changes = diff_settings(&old, &new);
         debug!(

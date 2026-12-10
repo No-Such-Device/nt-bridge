@@ -1497,13 +1497,15 @@ async fn a_background_sweep_gives_way_to_an_edit() {
     big.params = vec![big.params[0].clone(); 120];
     big.values = vec![50; 120];
     let sim = sim_with(vec![big, clock_slot()]);
-    sim.lock().unwrap().reply_delay = Duration::from_millis(1);
+    // With pipelined chunks of 12, headers+values take ~20 ms and 120 mappings
+    // take 10 chunks (~50 ms at 5 ms/chunk), so an edit at 30 ms interrupts mid-sweep.
+    sim.lock().unwrap().reply_delay = Duration::from_millis(5);
     let (h, nt) = start(sim.clone(), TrackerConfig::default());
     h.ready().await.unwrap();
     let read_so_far = nt.cmds().len();
     // A quick replug starts a background full read of all 120 mappings.
     nt.replug();
-    sleep(Duration::from_millis(40)).await;
+    sleep(Duration::from_millis(30)).await;
     edit(&h, None, set(1, 0, ValueSpec::Raw(1000)))
         .await
         .unwrap();
@@ -2361,12 +2363,12 @@ async fn a_structure_check_gives_way_to_a_tunnel_write() {
     big.params = vec![big.params[0].clone(); 120];
     big.values = vec![50; 120];
     let sim = sim_with(vec![big, clock_slot()]);
-    sim.lock().unwrap().reply_delay = Duration::from_millis(1);
+    sim.lock().unwrap().reply_delay = Duration::from_millis(10);
     let (h, nt) = start(sim.clone(), TrackerConfig::default());
     h.ready().await.unwrap();
     // A replug starts a background full read of all 120 mappings.
     nt.replug();
-    sleep(Duration::from_millis(40)).await;
+    sleep(Duration::from_millis(30)).await;
     sim.lock().unwrap().name = "Renamed".into();
     h.tunnel_wrote(0x47, b"Renamed\0");
     sleep(Duration::from_millis(80)).await;

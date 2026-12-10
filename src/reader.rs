@@ -70,6 +70,47 @@ impl<'a> Reader<'a> {
         f(&self.ask(cmd, payload).await?).ok_or(ReadError::Malformed(cmd))
     }
 
+    /// Execute a list of `Single` read requests pipelined in bounded chunks so
+    /// client requests can preempt between chunks.
+    async fn ask_batch(&self, reqs: Vec<(u8, Vec<u8>)>) -> Result<Vec<Vec<u8>>, ReadError> {
+        if reqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let chunk_size = self.session.pipeline_window();
+        let mut out = Vec::with_capacity(reqs.len());
+        for chunk in reqs.chunks(chunk_size) {
+            let replies = self.session.read_batch(chunk.to_vec(), self.prio).await?;
+            for ((cmd, _), reply) in chunk.iter().zip(replies) {
+                let p = reply
+                    .payload()
+                    .map(<[u8]>::to_vec)
+                    .ok_or(ReadError::Malformed(*cmd))?;
+                out.push(p);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Execute a list of `Maybe` read requests (`0x50`, `0x55`) pipelined in
+    /// sentinel-framed chunks so silent replies finish immediately.
+    async fn maybe_batch(
+        &self,
+        reqs: Vec<(u8, Vec<u8>)>,
+    ) -> Result<Vec<Option<Vec<u8>>>, ReadError> {
+        if reqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let chunk_size = self.session.pipeline_window().saturating_sub(1).max(1);
+        let mut out = Vec::with_capacity(reqs.len());
+        for chunk in reqs.chunks(chunk_size) {
+            let replies = self.session.read_batch(chunk.to_vec(), self.prio).await?;
+            for reply in replies {
+                out.push(reply.payload().map(<[u8]>::to_vec));
+            }
+        }
+        Ok(out)
+    }
+
     fn slot_param(slot: u8, p: u16) -> Vec<u8> {
         let mut v = vec![slot];
         v.extend(crate::codec::encode16(p as i32));
@@ -88,6 +129,23 @@ impl<'a> Reader<'a> {
         Ok(b)
     }
 
+    /// Bus use (`0x61`) for several slots, pipelined.
+    pub async fn bus_uses(&self, slots: &[u8]) -> Result<Vec<protocol::BusUse>, ReadError> {
+        let reqs: Vec<(u8, Vec<u8>)> = slots.iter().map(|&s| (0x61, vec![s])).collect();
+        let raw = self.ask_batch(reqs).await?;
+        slots
+            .iter()
+            .zip(raw)
+            .map(|(&slot, r)| {
+                let (s, b) = protocol::bus_use(&r).ok_or(ReadError::Malformed(0x61))?;
+                if s != slot {
+                    return Err(ReadError::Malformed(0x61));
+                }
+                Ok(b)
+            })
+            .collect()
+    }
+
     pub async fn slot_count(&self) -> Result<SlotCount, ReadError> {
         self.decode(0x60, &[], protocol::slot_count).await
     }
@@ -102,11 +160,14 @@ impl<'a> Reader<'a> {
 
     pub async fn library(&self) -> Result<Vec<LibraryEntry>, ReadError> {
         let n = self.decode(0x30, &[], protocol::algorithm_count).await?;
-        let mut out = Vec::with_capacity(n as usize);
-        for i in 0..n {
-            out.push(self.algorithm(i).await?);
-        }
-        Ok(out)
+        let reqs: Vec<(u8, Vec<u8>)> = (0..n)
+            .map(|i| (0x31, crate::codec::encode16(i as i32).to_vec()))
+            .collect();
+        self.ask_batch(reqs)
+            .await?
+            .into_iter()
+            .map(|r| protocol::algorithm_info(&r).ok_or(ReadError::Malformed(0x31)))
+            .collect()
     }
 
     /// One library entry (`0x31`).
@@ -144,9 +205,15 @@ impl<'a> Reader<'a> {
     }
 
     pub async fn perf_items(&self) -> Result<Vec<PerfItem>, ReadError> {
+        let reqs: Vec<(u8, Vec<u8>)> = (0..protocol::PERF_ITEMS).map(|i| (0x57, vec![i])).collect();
+        let raw = self.ask_batch(reqs).await?;
         let mut out = Vec::new();
-        for i in 0..protocol::PERF_ITEMS {
-            if let Some(item) = self.perf_item(i).await? {
+        for (i, r) in (0..protocol::PERF_ITEMS).zip(raw) {
+            let item = protocol::perf_item(&r).ok_or(ReadError::Malformed(0x57))?;
+            if item.index != i {
+                return Err(ReadError::Malformed(0x57));
+            }
+            if item.used {
                 out.push(item);
             }
         }
@@ -155,6 +222,16 @@ impl<'a> Reader<'a> {
 
     pub async fn slot_header(&self, slot: u8) -> Result<SlotHeader, ReadError> {
         self.decode(0x40, &[slot], protocol::slot_header).await
+    }
+
+    /// Slot headers `0..count`, pipelined.
+    pub async fn slot_headers(&self, count: u8) -> Result<Vec<SlotHeader>, ReadError> {
+        let reqs: Vec<(u8, Vec<u8>)> = (0..count).map(|s| (0x40, vec![s])).collect();
+        self.ask_batch(reqs)
+            .await?
+            .into_iter()
+            .map(|r| protocol::slot_header(&r).ok_or(ReadError::Malformed(0x40)))
+            .collect()
     }
 
     /// The NT's settings, by ID: the menu tree (`0x63`), then each one's
@@ -171,17 +248,26 @@ impl<'a> Reader<'a> {
         };
         let mut paths = HashMap::new();
         setting_paths(&groups, 0, &mut vec![], &mut vec![], &mut paths);
-        let mut out = Vec::with_capacity(count as usize);
-        for id in 0..count {
-            let p = crate::codec::encode16(id as i32);
-            let info = self.decode(0x64, &p, protocol::setting_info).await?;
-            let value = self.setting_value(id, info.kind).await?;
-            out.push(Setting {
-                group: paths.remove(&id).unwrap_or_default(),
+        let info_reqs: Vec<(u8, Vec<u8>)> = (0..count)
+            .map(|id| (0x64, crate::codec::encode16(id as i32).to_vec()))
+            .collect();
+        let infos: Vec<protocol::SettingInfo> = self
+            .ask_batch(info_reqs)
+            .await?
+            .into_iter()
+            .map(|r| protocol::setting_info(&r).ok_or(ReadError::Malformed(0x64)))
+            .collect::<Result<_, _>>()?;
+        let id_kinds: Vec<(u16, u8)> = infos.iter().map(|i| (i.id, i.kind)).collect();
+        let values = self.setting_values(&id_kinds).await?;
+        let out = infos
+            .into_iter()
+            .zip(values)
+            .map(|(info, value)| Setting {
+                group: paths.remove(&info.id).unwrap_or_default(),
                 info,
                 value,
-            });
-        }
+            })
+            .collect();
         Ok(out)
     }
 
@@ -195,6 +281,30 @@ impl<'a> Reader<'a> {
             return Err(ReadError::Malformed(0x65));
         }
         Ok(v)
+    }
+
+    /// Values (`0x65`) for a batch of `(id, kind)` settings, pipelined.
+    pub async fn setting_values(
+        &self,
+        items: &[(u16, u8)],
+    ) -> Result<Vec<SettingValue>, ReadError> {
+        let reqs: Vec<(u8, Vec<u8>)> = items
+            .iter()
+            .map(|&(id, _)| (0x65, crate::codec::encode16(id as i32).to_vec()))
+            .collect();
+        let raw = self.ask_batch(reqs).await?;
+        items
+            .iter()
+            .zip(raw)
+            .map(|(&(id, kind), r)| {
+                let (got, v) =
+                    protocol::setting_value(&r, kind).ok_or(ReadError::Malformed(0x65))?;
+                if got != id {
+                    return Err(ReadError::Malformed(0x65));
+                }
+                Ok(v)
+            })
+            .collect()
     }
 
     pub async fn values(&self, slot: u8) -> Result<Vec<Value>, ReadError> {
@@ -248,6 +358,7 @@ impl<'a> Reader<'a> {
         prev: Option<(&[Value], &BTreeMap<u16, String>)>,
     ) -> Result<BTreeMap<u16, String>, ReadError> {
         let mut out = BTreeMap::new();
+        let mut to_fetch = Vec::new();
         for p in shape
             .parameters
             .iter()
@@ -267,7 +378,14 @@ impl<'a> Reader<'a> {
                     continue;
                 }
             }
-            if let Some(r) = self.maybe(0x50, &Self::slot_param(slot, n)).await? {
+            to_fetch.push(n);
+        }
+        let reqs: Vec<(u8, Vec<u8>)> = to_fetch
+            .iter()
+            .map(|&n| (0x50, Self::slot_param(slot, n)))
+            .collect();
+        for (n, reply) in to_fetch.into_iter().zip(self.maybe_batch(reqs).await?) {
+            if let Some(r) = reply {
                 let (got, s) = protocol::value_string(&r).ok_or(ReadError::Malformed(0x50))?;
                 if got != n {
                     return Err(ReadError::Malformed(0x50));
@@ -298,14 +416,27 @@ impl<'a> Reader<'a> {
         stop: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<Option<BTreeMap<u16, protocol::Mapping>>, ReadError> {
         let mut out = BTreeMap::new();
-        for p in 0..params {
+        let chunk_size = self.session.pipeline_window();
+        let mut p = 0u16;
+        while p < params {
             if stop() {
                 return Ok(None);
             }
-            let m = self.mapping(slot, p).await?;
-            if m.is_active() {
-                out.insert(p, m);
+            let end = p.saturating_add(chunk_size as u16).min(params);
+            let reqs: Vec<(u8, Vec<u8>)> = (p..end)
+                .map(|idx| (0x4B, Self::slot_param(slot, idx)))
+                .collect();
+            let raw = self.ask_batch(reqs).await?;
+            for (idx, r) in (p..end).zip(raw) {
+                let (n, m) = protocol::mapping(&r).ok_or(ReadError::Malformed(0x4B))?;
+                if n != idx {
+                    return Err(ReadError::Malformed(0x4B));
+                }
+                if m.is_active() {
+                    out.insert(idx, m);
+                }
             }
+            p = end;
         }
         Ok(Some(out))
     }
@@ -329,37 +460,55 @@ impl<'a> Reader<'a> {
         let n = self
             .decode(0x42, &[slot], protocol::parameter_count)
             .await?;
+        let info_reqs: Vec<(u8, Vec<u8>)> =
+            (0..n).map(|p| (0x43, Self::slot_param(slot, p))).collect();
+        let raw_infos = self.ask_batch(info_reqs).await?;
         let mut parameters = Vec::with_capacity(n as usize);
-        for p in 0..n {
-            let info = self
-                .decode(0x43, &Self::slot_param(slot, p), protocol::param_info)
-                .await?;
+        let mut enum_indices = Vec::new();
+        for (p, r) in (0..n).zip(raw_infos) {
+            let info = protocol::param_info(&r).ok_or(ReadError::Malformed(0x43))?;
             if info.number != p {
                 // The model addresses parameters by position.
                 return Err(ReadError::Malformed(0x43));
             }
-            let enums = if info.unit == unit::ENUM {
-                self.decode(0x49, &Self::slot_param(slot, p), protocol::enum_strings)
-                    .await?
-                    .1
-            } else {
-                Vec::new()
-            };
-            parameters.push(Parameter { info, enums });
+            if info.unit == unit::ENUM {
+                enum_indices.push(p);
+            }
+            parameters.push(Parameter {
+                info,
+                enums: Vec::new(),
+            });
+        }
+        if !enum_indices.is_empty() {
+            let enum_reqs: Vec<(u8, Vec<u8>)> = enum_indices
+                .iter()
+                .map(|&p| (0x49, Self::slot_param(slot, p)))
+                .collect();
+            for (p, r) in enum_indices
+                .into_iter()
+                .zip(self.ask_batch(enum_reqs).await?)
+            {
+                parameters[p as usize].enums = protocol::enum_strings(&r)
+                    .ok_or(ReadError::Malformed(0x49))?
+                    .1;
+            }
         }
         let pages = self.decode(0x52, &[slot], protocol::pages).await?;
         let mut output_mode_links = BTreeMap::new();
-        for p in parameters
+        let mode_params: Vec<u16> = parameters
             .iter()
             .filter(|p| p.info.io_flags & io::OUTPUT_MODE != 0)
-        {
-            if let Some(r) = self
-                .maybe(0x55, &Self::slot_param(slot, p.info.number))
-                .await?
-            {
-                let (n, used) =
+            .map(|p| p.info.number)
+            .collect();
+        if !mode_params.is_empty() {
+            let mode_reqs: Vec<(u8, Vec<u8>)> = mode_params
+                .iter()
+                .map(|&p| (0x55, Self::slot_param(slot, p)))
+                .collect();
+            for r in self.maybe_batch(mode_reqs).await?.into_iter().flatten() {
+                let (num, used) =
                     protocol::output_mode_usage(&r).ok_or(ReadError::Malformed(0x55))?;
-                output_mode_links.insert(n, used);
+                output_mode_links.insert(num, used);
             }
         }
         let shape = Arc::new(AlgorithmShape {
@@ -384,15 +533,15 @@ impl<'a> Reader<'a> {
         if !names_follow_text(shape) {
             return Ok(shape.clone());
         }
+        let reqs: Vec<(u8, Vec<u8>)> = shape
+            .parameters
+            .iter()
+            .map(|p| (0x43, Self::slot_param(slot, p.info.number)))
+            .collect();
+        let raw = self.ask_batch(reqs).await?;
         let mut names = Vec::with_capacity(shape.parameters.len());
-        for p in &shape.parameters {
-            let info = self
-                .decode(
-                    0x43,
-                    &Self::slot_param(slot, p.info.number),
-                    protocol::param_info,
-                )
-                .await?;
+        for (p, r) in shape.parameters.iter().zip(raw) {
+            let info = protocol::param_info(&r).ok_or(ReadError::Malformed(0x43))?;
             if info.number != p.info.number {
                 return Err(ReadError::Malformed(0x43));
             }
@@ -420,18 +569,25 @@ impl<'a> Reader<'a> {
         shape: &AlgorithmShape,
     ) -> Result<Arc<AlgorithmShape>, ReadError> {
         let mut shape = shape.clone();
-        for p in shape
+        let enum_indices: Vec<usize> = shape
             .parameters
-            .iter_mut()
-            .filter(|p| p.info.unit == unit::ENUM)
-        {
-            p.enums = self
-                .decode(
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.info.unit == unit::ENUM)
+            .map(|(i, _)| i)
+            .collect();
+        let reqs: Vec<(u8, Vec<u8>)> = enum_indices
+            .iter()
+            .map(|&i| {
+                (
                     0x49,
-                    &Self::slot_param(slot, p.info.number),
-                    protocol::enum_strings,
+                    Self::slot_param(slot, shape.parameters[i].info.number),
                 )
-                .await?
+            })
+            .collect();
+        for (i, r) in enum_indices.into_iter().zip(self.ask_batch(reqs).await?) {
+            shape.parameters[i].enums = protocol::enum_strings(&r)
+                .ok_or(ReadError::Malformed(0x49))?
                 .1;
         }
         Ok(Arc::new(shape))
@@ -466,10 +622,10 @@ impl<'a> Reader<'a> {
     pub async fn preset(&self, cache: &mut ShapeCache) -> Result<(Preset, SlotCount), ReadError> {
         let count = self.slot_count().await?;
         let name = self.preset_name().await?;
-        let mut slots = Vec::with_capacity(count.slots as usize);
-        for s in 0..count.slots {
-            let header = self.slot_header(s).await?;
-            slots.push(self.slot_from_header(s, header, cache).await?);
+        let headers = self.slot_headers(count.slots).await?;
+        let mut slots = Vec::with_capacity(headers.len());
+        for (s, header) in headers.into_iter().enumerate() {
+            slots.push(self.slot_from_header(s as u8, header, cache).await?);
         }
         let bus_names = self.bus_names().await?;
         let perf_items = self.perf_items().await?;

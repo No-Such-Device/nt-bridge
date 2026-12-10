@@ -59,6 +59,9 @@ pub struct SessionConfig {
     /// within about 100 ms of the remount's reply stalls the card for 12 s,
     /// and one sent while it stalls may be lost (spec §4.3).
     pub remount_settle: Duration,
+    /// Maximum pipelined read requests kept in flight at once during bulk
+    /// reads (`Session::read_batch`). Set to 1 to disable pipelining.
+    pub pipeline_window: usize,
 }
 
 impl Default for SessionConfig {
@@ -76,6 +79,7 @@ impl Default for SessionConfig {
             download_idle: Duration::from_secs(10),
             download_total: Duration::from_secs(30 * 60),
             remount_settle: Duration::from_secs(1),
+            pipeline_window: 12,
         }
     }
 }
@@ -217,13 +221,51 @@ pub(crate) struct SessionState {
 }
 
 type Done = oneshot::Sender<Result<Reply, SessionError>>;
+type BatchDone = oneshot::Sender<Result<Vec<Reply>, SessionError>>;
 type OnSent = Box<dyn FnOnce() + Send>;
 
+enum JobKind {
+    Single {
+        req: Request,
+        done: Done,
+        on_sent: Option<OnSent>,
+    },
+    Batch {
+        reqs: Vec<(u8, Vec<u8>)>,
+        done: BatchDone,
+    },
+}
+
 struct Job {
-    req: Request,
     prio: Priority,
-    done: Done,
-    on_sent: Option<OnSent>,
+    kind: JobKind,
+}
+
+impl Job {
+    fn is_normal(&self) -> bool {
+        match &self.kind {
+            JobKind::Single { req, .. } => matches!(req.kind, Kind::Normal { .. } | Kind::Raw(_)),
+            JobKind::Batch { .. } => true,
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match &self.kind {
+            JobKind::Single { done, .. } => done.is_closed(),
+            JobKind::Batch { done, .. } => done.is_closed(),
+        }
+    }
+
+    fn fail(self, err: SessionError) {
+        match self.kind {
+            JobKind::Single { done, .. } => {
+                let _ = done.send(Err(err));
+            }
+            JobKind::Batch { done, .. } => {
+                let _ = done.send(Err(err));
+            }
+        }
+    }
 }
 
 /// A handle to one NT's session. Cheap to clone.
@@ -239,6 +281,7 @@ pub struct Session {
     other: broadcast::Sender<MidiMessage>,
     /// Counts requests that may change the SD card, whoever sent them.
     card: Arc<AtomicU64>,
+    pipeline_window: usize,
 }
 
 impl Session {
@@ -273,6 +316,7 @@ impl Session {
         let (busy_tx, busy) = watch::channel(None);
         let (other, _) = broadcast::channel(1024);
         let card = Arc::new(AtomicU64::new(0));
+        let pipeline_window = cfg.pipeline_window.max(1);
         let task = Task {
             card: card.clone(),
             out,
@@ -308,6 +352,7 @@ impl Session {
             id,
             other,
             card,
+            pipeline_window,
         }
     }
 
@@ -366,6 +411,35 @@ impl Session {
         self.submit_notifying(req, prio, None)
     }
 
+    /// Maximum pipelined reads kept in flight per batch.
+    pub(crate) fn pipeline_window(&self) -> usize {
+        self.pipeline_window
+    }
+
+    /// Execute a batch of idempotent read requests pipelined in flight (up to
+    /// `SessionConfig::pipeline_window`), returning one `Reply` per request in
+    /// the original order. For `ReplyClass::Maybe` reads (`0x50`, `0x55`),
+    /// appends a `0x22` sentinel so silent replies finish in one round-trip
+    /// instead of waiting out the `MAYBE_WINDOW` timeout. Falls back to
+    /// sequential `run_normal` (with retry and ping) if the pipeline stalls.
+    pub(crate) async fn read_batch(
+        &self,
+        reqs: Vec<(u8, Vec<u8>)>,
+        prio: Priority,
+    ) -> Result<Vec<Reply>, SessionError> {
+        if reqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (done, rx) = oneshot::channel();
+        if let Err(e) = self.jobs.send(Job {
+            prio,
+            kind: JobKind::Batch { reqs, done },
+        }) {
+            e.0.fail(SessionError::Closed);
+        }
+        rx.await.unwrap_or(Err(SessionError::Closed))
+    }
+
     /// Like `submit`, but runs `on_sent` once the request has been written on
     /// the MIDI output even if the caller drops the reply receiver afterwards.
     pub(crate) fn submit_notifying(
@@ -376,12 +450,10 @@ impl Session {
     ) -> oneshot::Receiver<Result<Reply, SessionError>> {
         let (done, rx) = oneshot::channel();
         if let Err(e) = self.jobs.send(Job {
-            req,
             prio,
-            done,
-            on_sent,
+            kind: JobKind::Single { req, done, on_sent },
         }) {
-            let _ = e.0.done.send(Err(SessionError::Closed));
+            e.0.fail(SessionError::Closed);
         }
         rx
     }
@@ -476,7 +548,7 @@ impl Task {
                 tokio::select! {
                     job = self.jobs_rx.recv() => match job {
                         Some(job) => {
-                            let _ = job.done.send(Err(SessionError::Closed));
+                            job.fail(SessionError::Closed);
                             continue;
                         }
                         None => return,
@@ -585,9 +657,8 @@ impl Task {
     fn enqueue(&mut self, job: Job) {
         // Raw messages too: a stream of them (clock from a tunnel client)
         // would keep the session from ever pinging.
-        let is_normal = matches!(job.req.kind, Kind::Normal { .. } | Kind::Raw(_));
-        if is_normal && self.health() == Health::Unresponsive {
-            let _ = job.done.send(Err(SessionError::Unresponsive));
+        if job.is_normal() && self.health() == Health::Unresponsive {
+            job.fail(SessionError::Unresponsive);
             return;
         }
         match job.prio {
@@ -613,8 +684,8 @@ impl Task {
         for q in [&mut self.client, &mut self.background] {
             let mut keep = VecDeque::new();
             for job in q.drain(..) {
-                if all || matches!(job.req.kind, Kind::Normal { .. } | Kind::Raw(_)) {
-                    let _ = job.done.send(Err(err.clone()));
+                if all || job.is_normal() {
+                    job.fail(err.clone());
                 } else {
                     keep.push_back(job);
                 }
@@ -828,56 +899,268 @@ impl Task {
         self.send_bytes(None, bytes, true).await
     }
 
-    async fn run_job(&mut self, mut job: Job) {
-        if job.done.is_closed() {
+    /// Write one framed SysEx directly to the MIDI output without flushing
+    /// incoming replies (used inside a pipelined read batch after the initial
+    /// hold + flush).
+    fn send_pipelined(&mut self, id: u8, cmd: u8, payload: &[u8]) -> Result<(), SessionError> {
+        if self.input_closed {
+            return Err(SessionError::Closed);
+        }
+        let m = codec::build(id, cmd, payload);
+        trace!(cmd = format_args!("{cmd:#04x}"), len = m.len(), "sent");
+        self.out.send(&m).map_err(SessionError::Send)
+    }
+
+    async fn run_job(&mut self, job: Job) {
+        if job.is_closed() {
             debug!("request dropped by its client before it was sent");
             return;
         }
-        let result = match job.req.kind {
-            Kind::SetId(id) => {
-                let id = id & 0x7F;
-                if self.health() == Health::Unresponsive {
-                    self.recovered(id);
-                } else {
-                    self.id = id;
-                    self.id_tx.send_replace(id);
-                }
-                Ok(Reply::default())
-            }
-            Kind::Probe { id, timeout } => {
-                let t = timeout.unwrap_or(self.cfg.probe_timeout);
-                match self.probe(id, t).await {
-                    Some(r) => Ok(r),
-                    None if self.input_closed => Err(SessionError::Closed),
-                    None => Err(SessionError::Timeout),
-                }
-            }
-            Kind::Normal {
-                cmd,
-                payload,
-                tunnel,
+        match job.kind {
+            JobKind::Single {
+                req,
+                done,
+                mut on_sent,
             } => {
+                let result = match req.kind {
+                    Kind::SetId(id) => {
+                        let id = id & 0x7F;
+                        if self.health() == Health::Unresponsive {
+                            self.recovered(id);
+                        } else {
+                            self.id = id;
+                            self.id_tx.send_replace(id);
+                        }
+                        Ok(Reply::default())
+                    }
+                    Kind::Probe { id, timeout } => {
+                        let t = timeout.unwrap_or(self.cfg.probe_timeout);
+                        match self.probe(id, t).await {
+                            Some(r) => Ok(r),
+                            None if self.input_closed => Err(SessionError::Closed),
+                            None => Err(SessionError::Timeout),
+                        }
+                    }
+                    Kind::Normal {
+                        cmd,
+                        payload,
+                        tunnel,
+                    } => {
+                        let mut sent = false;
+                        let r = self.run_normal(cmd, &payload, tunnel, &mut sent).await;
+                        if sent && let Some(f) = on_sent.take() {
+                            f();
+                        }
+                        if sd::is_remount_ok(
+                            cmd,
+                            &payload,
+                            r.as_ref().ok().and_then(Reply::payload),
+                        ) {
+                            self.hold_until = Some(Instant::now() + self.cfg.remount_settle);
+                        }
+                        r
+                    }
+                    Kind::Raw(bytes) => {
+                        let r = self.send_raw(&bytes).await.map(|_| Reply::default());
+                        if r.is_ok()
+                            && let Some(f) = on_sent.take()
+                        {
+                            f();
+                        }
+                        r
+                    }
+                };
+                let _ = done.send(result);
+            }
+            JobKind::Batch { reqs, done } => {
+                let result = self.run_batch(&reqs).await;
+                let _ = done.send(result);
+            }
+        }
+    }
+
+    /// Run a batch of read requests (`Single` or `Maybe`) using a bounded
+    /// in-flight sliding window. If any request is `Maybe`, frames chunks with
+    /// a trailing `0x22` sentinel so silent replies finish immediately instead
+    /// of waiting out `MAYBE_WINDOW`. On any timeout, settles and falls back
+    /// to sequential `run_normal` for unanswered requests so retry / `NoReply`
+    /// / `Unresponsive` semantics remain exact.
+    async fn run_batch(&mut self, reqs: &[(u8, Vec<u8>)]) -> Result<Vec<Reply>, SessionError> {
+        let window = self.cfg.pipeline_window.max(1);
+        let mut expects: Vec<(Expect, bool)> = Vec::with_capacity(reqs.len());
+        let mut has_maybe = false;
+        let mut all_pipelinable = true;
+        for (cmd, payload) in reqs {
+            if *cmd == 0x7A || *cmd == 0x22 || codec::is_forbidden(*cmd, payload) {
+                all_pipelinable = false;
+                break;
+            }
+            match codec::reply_class(*cmd, payload) {
+                ReplyClass::Single(e) => expects.push((e, false)),
+                ReplyClass::Maybe { expect, .. } => {
+                    has_maybe = true;
+                    expects.push((expect, true));
+                }
+                _ => {
+                    all_pipelinable = false;
+                    break;
+                }
+            }
+        }
+        if !all_pipelinable || (window <= 1 && !has_maybe) {
+            let mut out = Vec::with_capacity(reqs.len());
+            for (cmd, payload) in reqs {
                 let mut sent = false;
-                let r = self.run_normal(cmd, &payload, tunnel, &mut sent).await;
-                if sent && let Some(f) = job.on_sent.take() {
-                    f();
-                }
-                if sd::is_remount_ok(cmd, &payload, r.as_ref().ok().and_then(Reply::payload)) {
-                    self.hold_until = Some(Instant::now() + self.cfg.remount_settle);
-                }
-                r
+                out.push(self.run_normal(*cmd, payload, false, &mut sent).await?);
             }
-            Kind::Raw(bytes) => {
-                let r = self.send_raw(&bytes).await.map(|_| Reply::default());
-                if r.is_ok()
-                    && let Some(f) = job.on_sent.take()
-                {
-                    f();
+            return Ok(out);
+        }
+
+        self.hold().await;
+        self.flush();
+        if self.input_closed {
+            return Err(SessionError::Closed);
+        }
+
+        let id = self.id;
+        let mut results: Vec<Option<Reply>> = vec![None; reqs.len()];
+        let mut timed_out = false;
+
+        if has_maybe {
+            // Sentinel-framed chunks: every answering Maybe replies before
+            // the trailing 0x22 version reply (0x32), so silent items return
+            // empty in ~1-2 ms instead of waiting 200 ms each.
+            let chunk_size = window.saturating_sub(1).max(1);
+            let sentinel = Expect::new(0x32, &[]);
+            for chunk_start in (0..reqs.len()).step_by(chunk_size) {
+                let chunk_end = (chunk_start + chunk_size).min(reqs.len());
+                let mut in_flight: VecDeque<(usize, &Expect)> =
+                    VecDeque::with_capacity(chunk_end - chunk_start);
+                for i in chunk_start..chunk_end {
+                    let (cmd, payload) = &reqs[i];
+                    self.send_pipelined(id, *cmd, payload)?;
+                    in_flight.push_back((i, &expects[i].0));
                 }
-                r
+                self.send_pipelined(id, 0x22, &[])?;
+
+                let mut timeout = if self.long_next {
+                    self.cfg.structural_timeout
+                } else {
+                    self.cfg.reply_timeout
+                };
+                let mut last_progress = Instant::now();
+                let mut sentinel_seen = false;
+                while !sentinel_seen {
+                    match self.step(last_progress + timeout).await {
+                        Step::Msg(MidiMessage::Sysex(bytes)) => {
+                            if let Some(p) = codec::parse(&bytes)
+                                && p.id == id
+                            {
+                                if sentinel.matches(&p) {
+                                    sentinel_seen = true;
+                                    self.long_next = false;
+                                    continue;
+                                }
+                                if let Some(pos) = in_flight.iter().position(|(_, e)| e.matches(&p))
+                                {
+                                    let (idx, _) = in_flight.remove(pos).unwrap();
+                                    results[idx] = Some(Reply {
+                                        messages: vec![bytes],
+                                    });
+                                    self.long_next = false;
+                                    timeout = self.cfg.reply_timeout;
+                                    last_progress = Instant::now();
+                                    continue;
+                                }
+                            }
+                            self.unsolicited(MidiMessage::Sysex(bytes));
+                        }
+                        Step::Msg(m) => self.unsolicited(m),
+                        Step::Progress => {}
+                        Step::Closed => return Err(SessionError::Closed),
+                        Step::Timeout => {
+                            timed_out = true;
+                            break;
+                        }
+                    }
+                }
+                if timed_out {
+                    break;
+                }
+                // Any Maybe still in flight before the sentinel is confirmed silent.
+                for (idx, _) in in_flight {
+                    if expects[idx].1 {
+                        results[idx] = Some(Reply::default());
+                    }
+                }
             }
-        };
-        let _ = job.done.send(result);
+        } else {
+            let mut in_flight: VecDeque<(usize, &Expect)> = VecDeque::with_capacity(window);
+            let mut next_send = 0usize;
+            let mut received = 0usize;
+            let mut timeout = if self.long_next {
+                self.cfg.structural_timeout
+            } else {
+                self.cfg.reply_timeout
+            };
+            let mut last_progress = Instant::now();
+
+            while received < reqs.len() {
+                while in_flight.len() < window && next_send < reqs.len() {
+                    let (cmd, payload) = &reqs[next_send];
+                    self.send_pipelined(id, *cmd, payload)?;
+                    in_flight.push_back((next_send, &expects[next_send].0));
+                    next_send += 1;
+                }
+                match self.step(last_progress + timeout).await {
+                    Step::Msg(MidiMessage::Sysex(bytes)) => {
+                        if let Some(p) = codec::parse(&bytes)
+                            && p.id == id
+                            && let Some(pos) = in_flight.iter().position(|(_, e)| e.matches(&p))
+                        {
+                            let (idx, _) = in_flight.remove(pos).unwrap();
+                            results[idx] = Some(Reply {
+                                messages: vec![bytes],
+                            });
+                            received += 1;
+                            self.long_next = false;
+                            timeout = self.cfg.reply_timeout;
+                            last_progress = Instant::now();
+                            continue;
+                        }
+                        self.unsolicited(MidiMessage::Sysex(bytes));
+                    }
+                    Step::Msg(m) => self.unsolicited(m),
+                    Step::Progress => {}
+                    Step::Closed => return Err(SessionError::Closed),
+                    Step::Timeout => {
+                        timed_out = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Fall back to sequential run_normal for any remaining unanswered items
+        // so retry, NoReply, and Unresponsive health transitions are exact.
+        if timed_out || results.iter().any(Option::is_none) {
+            if timed_out {
+                warn!(
+                    got = results.iter().filter(|r| r.is_some()).count(),
+                    total = reqs.len(),
+                    "pipelined read batch timed out; falling back to sequential"
+                );
+                self.settle().await;
+            }
+            for (idx, (cmd, payload)) in reqs.iter().enumerate() {
+                if results[idx].is_none() {
+                    let mut sent = false;
+                    results[idx] = Some(self.run_normal(*cmd, payload, false, &mut sent).await?);
+                }
+            }
+        }
+
+        Ok(results.into_iter().map(Option::unwrap).collect())
     }
 
     async fn probe(&mut self, id: u8, timeout: Duration) -> Option<Reply> {
@@ -2097,5 +2380,120 @@ pub(crate) mod tests {
         drop(rx);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(fired.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn read_batch_pipelines_single_reads_in_flight() {
+        let (session, _nt) = fake(0, SessionConfig::default(), |id, cmd, p, _| {
+            if cmd == 0x31 {
+                vec![(Duration::from_millis(5), codec::build(id, 0x31, p))]
+            } else {
+                vec![]
+            }
+        });
+        let reqs: Vec<(u8, Vec<u8>)> = (0..24)
+            .map(|i| (0x31, codec::encode16(i).to_vec()))
+            .collect();
+        let t0 = Instant::now();
+        let replies = session
+            .read_batch(reqs, Priority::Background)
+            .await
+            .unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(replies.len(), 24);
+        for (i, r) in replies.iter().enumerate() {
+            assert_eq!(r.payload(), Some(&codec::encode16(i as i32)[..]));
+        }
+        // 24 reads × 5 ms = 120 ms sequential; pipelined with window 12 takes ~10-15 ms.
+        assert!(
+            elapsed < Duration::from_millis(40),
+            "expected pipelined batch, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn read_batch_sentinel_frames_maybe_reads_without_timeout_wait() {
+        let (session, _nt) = fake(0, SessionConfig::default(), |id, cmd, p, _| match cmd {
+            0x50 => {
+                // Only even parameters answer; odd parameters stay silent.
+                let param = p.get(1..4).and_then(codec::decode_u21).unwrap_or(0);
+                if param.is_multiple_of(2) {
+                    let mut reply = p.to_vec();
+                    reply.extend_from_slice(b"ok\0");
+                    vec![(Duration::from_millis(1), codec::build(id, 0x50, &reply))]
+                } else {
+                    vec![]
+                }
+            }
+            0x22 => vec![(
+                Duration::from_millis(1),
+                codec::build(id, 0x32, b"v1.21.0\0"),
+            )],
+            _ => vec![],
+        });
+        let reqs: Vec<(u8, Vec<u8>)> = (0..10)
+            .map(|p| {
+                let mut v = vec![0];
+                v.extend(codec::encode16(p));
+                (0x50, v)
+            })
+            .collect();
+        let t0 = Instant::now();
+        let replies = session
+            .read_batch(reqs, Priority::Background)
+            .await
+            .unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(replies.len(), 10);
+        for (p, r) in replies.iter().enumerate() {
+            assert_eq!(r.payload().is_some(), p.is_multiple_of(2), "param {p}");
+        }
+        // 5 silent params × 200 ms would be 1000 ms sequential; sentinel finishes in < 20 ms.
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "sentinel must avoid MAYBE_WINDOW wait; took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn read_batch_falls_back_to_sequential_for_dropped_or_missing_replies() {
+        // Drop the first request for index 2, then answer on sequential retry.
+        let dropped_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let d = dropped_once.clone();
+        let (session, _nt) = fake(0, SessionConfig::default(), move |id, cmd, p, _| {
+            if cmd == 0x31 {
+                let idx = codec::decode_u21(p).unwrap_or(0);
+                if idx == 2 && !d.swap(true, Ordering::SeqCst) {
+                    return vec![];
+                }
+                now(id, 0x31, p)
+            } else {
+                vec![]
+            }
+        });
+        let reqs: Vec<(u8, Vec<u8>)> = (0..5)
+            .map(|i| (0x31, codec::encode16(i).to_vec()))
+            .collect();
+        let replies = session
+            .read_batch(reqs, Priority::Background)
+            .await
+            .unwrap();
+        assert_eq!(replies.len(), 5);
+        for (i, r) in replies.iter().enumerate() {
+            assert_eq!(r.payload(), Some(&codec::encode16(i as i32)[..]));
+        }
+
+        // A slot that never answers while ping succeeds still returns NoReply.
+        let (session2, _nt2) = fake(0, SessionConfig::default(), |id, cmd, p, _| match cmd {
+            0x22 => now(id, 0x32, b"v1.21.0\0"),
+            0x40 if p == [0] => now(id, 0x40, &[0, b'c', b'l', b'c', b'k', b'C', 0]),
+            _ => vec![],
+        });
+        let err = session2
+            .read_batch(vec![(0x40, vec![0]), (0x40, vec![1])], Priority::Client)
+            .await
+            .unwrap_err();
+        assert_eq!(err, SessionError::NoReply);
+        assert_eq!(session2.health(), Health::Responsive);
     }
 }

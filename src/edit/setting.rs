@@ -2,7 +2,7 @@
 //! write that gives it a value. Pure: the tracker sends it and reads back.
 
 use super::{ascii, invalid, wire::Msg};
-use crate::codec::encode16;
+use crate::codec::{encode_u64_le, encode16};
 use crate::model::Setting;
 use crate::protocol::{SettingInfo, SettingValue, setting_flag, setting_type};
 use crate::view::ToolError;
@@ -163,7 +163,7 @@ pub fn write(info: &SettingInfo, value: &SettingInput) -> Result<(Msg, Want), To
                     info.name
                 ))
             })?;
-            p.extend((0..10).map(|i| ((bits >> (7 * i)) & 0x7F) as u8));
+            p.extend(encode_u64_le(bits));
             Want::Bits(bits)
         }
         _ => {

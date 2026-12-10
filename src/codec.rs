@@ -1,17 +1,13 @@
-//! Layer 1: disting NT SysEx codec. Bytes in, typed messages out; no state
-//! beyond the byte framer.
-//!
-//! Sources: the 1.20 manual's "MIDI SysEx reference" and nt_helper's
-//! `docs/SYSEX_REFERENCE.md`. Where they disagree, hardware wins.
+//! disting NT SysEx codec: framing, parsing, building, and reply classes.
 
 use std::time::Duration;
 
 /// Expert Sleepers manufacturer ID plus the disting NT product byte.
-pub const NT_PREFIX: [u8; 4] = [0x00, 0x21, 0x27, 0x6D];
+const NT_PREFIX: [u8; 4] = [0x00, 0x21, 0x27, 0x6D];
 
-/// The largest SysEx message the framer keeps: nt_helper's 100 MiB, plus
-/// room for the framing of the largest file download (50 MiB as nibbles).
-pub const MAX_SYSEX: usize = (100 << 20) + 1024;
+/// The largest SysEx message the framer keeps: 100 MiB plus framing overhead
+/// (room for a 50 MiB SD download encoded as nibbles).
+pub(crate) const MAX_SYSEX: usize = (100 << 20) + 1024;
 
 /// A disting NT SysEx message, borrowed from the framed bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,8 +29,23 @@ pub fn parse(m: &[u8]) -> Option<NtSysex<'_>> {
     })
 }
 
-/// Build a disting NT SysEx message.
+/// Whether `m` begins with the disting NT SysEx header (`F0 00 21 27 6D`).
+pub(crate) fn has_nt_header(m: &[u8]) -> bool {
+    m.len() >= 5 && m[0] == 0xF0 && m[1..5] == NT_PREFIX
+}
+
+/// Rewrite the SysEx ID byte in a complete disting NT SysEx message.
+pub(crate) fn set_id(m: &mut [u8], id: u8) {
+    if parse(m).is_some() {
+        m[5] = id & 0x7F;
+    }
+}
+
 pub fn build(id: u8, cmd: u8, payload: &[u8]) -> Vec<u8> {
+    debug_assert!(
+        payload.iter().all(|&b| b < 0x80),
+        "SysEx payload bytes must be 7-bit"
+    );
     let mut m = Vec::with_capacity(payload.len() + 8);
     m.push(0xF0);
     m.extend_from_slice(&NT_PREFIX);
@@ -69,6 +80,26 @@ pub fn decode_u21(b: &[u8]) -> Option<u32> {
     Some((((b0 & 0x7F) as u32) << 14) | (((b1 & 0x7F) as u32) << 7) | (b2 & 0x7F) as u32)
 }
 
+/// Encode a 64-bit unsigned value as ten little-endian 7-bit limbs.
+pub(crate) fn encode_u64_le(v: u64) -> [u8; 10] {
+    std::array::from_fn(|i| ((v >> (7 * i)) & 0x7F) as u8)
+}
+
+/// Decode ten little-endian 7-bit limbs as a 64-bit unsigned value.
+/// Rejects short slices or an overflowed top limb (bits 64–69 must be zero).
+pub(crate) fn decode_u64_le(b: &[u8]) -> Option<u64> {
+    let limbs = b.get(..10)?;
+    if limbs[9] > 1 {
+        return None;
+    }
+    Some(
+        limbs
+            .iter()
+            .enumerate()
+            .fold(0u64, |acc, (i, &x)| acc | (((x & 0x7F) as u64) << (7 * i))),
+    )
+}
+
 /// A null-terminated ASCII string at the start of `b`, and the bytes consumed
 /// (including the terminator, when present).
 pub fn cstr(b: &[u8]) -> (String, usize) {
@@ -79,10 +110,16 @@ pub fn cstr(b: &[u8]) -> (String, usize) {
     )
 }
 
+/// A null-terminated ASCII string that must end with NUL inside `b`; returns
+/// the string and bytes consumed including the terminator.
+pub(crate) fn cstr_strict(b: &[u8]) -> Option<(String, usize)> {
+    let end = b.iter().position(|&c| c == 0)?;
+    Some((String::from_utf8_lossy(&b[..end]).into_owned(), end + 1))
+}
+
 /// Firmware version as the NT reports it, e.g. `v1.21.0beta`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Firmware {
-    pub text: String,
     pub major: u32,
     pub minor: u32,
     pub patch: u32,
@@ -99,21 +136,20 @@ impl Firmware {
         let minor = nums.next()??;
         let patch = nums.next().flatten().unwrap_or(0);
         Some(Firmware {
-            text: text.trim().to_string(),
             major,
             minor,
             patch,
         })
     }
 
-    /// v1 supports firmware 1.21 and later (spec §1).
+    /// Supported firmware is 1.21 and later.
     pub fn supported(&self) -> bool {
         (self.major, self.minor) >= (1, 21)
     }
 }
 
 /// Decode a `0x32` version reply payload: version text, then build date.
-pub fn version_reply(payload: &[u8]) -> (String, String) {
+pub(crate) fn version_reply(payload: &[u8]) -> (String, String) {
     let (version, n) = cstr(payload);
     let (built, _) = cstr(&payload[n..]);
     (version, built)
@@ -140,11 +176,18 @@ pub enum Discard {
     Oversize { len: usize },
 }
 
+enum SysexBuf {
+    Idle,
+    Collecting(Vec<u8>),
+    /// Exceeded `max_sysex`; buffer already freed while waiting for `F7` or abort.
+    Oversize,
+}
+
 /// Turns raw MIDI bytes, in whatever chunks the driver delivers them, into
-/// complete messages (spec §3).
+/// complete messages.
 pub struct Framer {
     max_sysex: usize,
-    sysex: Option<Vec<u8>>,
+    sysex: SysexBuf,
     sysex_len: usize,
     sysex_bytes: u64,
     running: Option<u8>,
@@ -158,7 +201,7 @@ impl Default for Framer {
 }
 
 /// Bytes in a short message that starts with this status byte.
-pub fn short_len(status: u8) -> usize {
+pub(crate) fn short_len(status: u8) -> usize {
     match status {
         0x80..=0xBF | 0xE0..=0xEF | 0xF2 => 3,
         0xC0..=0xDF | 0xF1 | 0xF3 => 2,
@@ -170,7 +213,7 @@ impl Framer {
     pub fn new(max_sysex: usize) -> Framer {
         Framer {
             max_sysex,
-            sysex: None,
+            sysex: SysexBuf::Idle,
             sysex_len: 0,
             sysex_bytes: 0,
             running: None,
@@ -179,23 +222,26 @@ impl Framer {
     }
 
     /// Whether a SysEx is partly received.
-    pub fn in_sysex(&self) -> bool {
-        self.sysex.is_some()
+    pub(crate) fn in_sysex(&self) -> bool {
+        !matches!(self.sysex, SysexBuf::Idle)
     }
 
     /// Total SysEx bytes seen so far (`F0`, payload data, and closing `F7`).
     /// Real-time bytes (`F8`–`FF`) inside a SysEx do not advance this counter.
-    pub fn sysex_bytes(&self) -> u64 {
+    pub(crate) fn sysex_bytes(&self) -> u64 {
         self.sysex_bytes
     }
 
     /// Drop any partial message (e.g. the port went away).
-    pub fn reset(&mut self) -> Option<Discard> {
+    pub(crate) fn reset(&mut self) -> Option<Discard> {
         self.short.clear();
         self.running = None;
-        self.sysex.take().map(|_| Discard::Aborted {
-            len: self.sysex_len,
-        })
+        match std::mem::replace(&mut self.sysex, SysexBuf::Idle) {
+            SysexBuf::Idle => None,
+            SysexBuf::Collecting(_) | SysexBuf::Oversize => Some(Discard::Aborted {
+                len: self.sysex_len,
+            }),
+        }
     }
 
     pub fn push(&mut self, bytes: &[u8], out: &mut Vec<MidiMessage>, discards: &mut Vec<Discard>) {
@@ -205,35 +251,44 @@ impl Framer {
                 out.push(MidiMessage::Short(vec![b]));
                 continue;
             }
-            if let Some(buf) = self.sysex.as_mut() {
+            if !matches!(self.sysex, SysexBuf::Idle) {
                 if b == 0xF7 {
                     self.sysex_bytes += 1;
                     let len = self.sysex_len + 1;
-                    let mut buf = self.sysex.take().unwrap_or_default();
-                    if len > self.max_sysex {
-                        discards.push(Discard::Oversize { len });
-                    } else {
-                        buf.push(0xF7);
-                        out.push(MidiMessage::Sysex(buf));
+                    match std::mem::replace(&mut self.sysex, SysexBuf::Idle) {
+                        SysexBuf::Collecting(mut buf) if len <= self.max_sysex => {
+                            buf.push(0xF7);
+                            out.push(MidiMessage::Sysex(buf));
+                        }
+                        _ => discards.push(Discard::Oversize { len }),
                     }
                     continue;
                 }
                 if b < 0x80 {
                     self.sysex_len += 1;
                     self.sysex_bytes += 1;
-                    if self.sysex_len <= self.max_sysex {
-                        buf.push(b);
+                    if let SysexBuf::Collecting(buf) = &mut self.sysex {
+                        if self.sysex_len < self.max_sysex {
+                            buf.push(b);
+                        } else {
+                            // Even with closing F7, this frame cannot fit; drop memory now.
+                            self.sysex = SysexBuf::Oversize;
+                        }
                     }
                     continue;
                 }
                 // Any other status byte ends the SysEx unfinished.
-                self.sysex = None;
+                self.sysex = SysexBuf::Idle;
                 discards.push(Discard::Aborted {
                     len: self.sysex_len,
                 });
             }
             if b == 0xF0 {
-                self.sysex = Some(vec![0xF0]);
+                self.sysex = if self.max_sysex >= 2 {
+                    SysexBuf::Collecting(vec![0xF0])
+                } else {
+                    SysexBuf::Oversize
+                };
                 self.sysex_len = 1;
                 self.sysex_bytes += 1;
                 self.short.clear();
@@ -274,8 +329,8 @@ impl Framer {
 /// must start with one of `prefixes` (an empty prefix matches anything).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expect {
-    pub cmd: u8,
-    pub prefixes: Vec<Vec<u8>>,
+    cmd: u8,
+    prefixes: Vec<Vec<u8>>,
 }
 
 impl Expect {
@@ -299,8 +354,7 @@ pub enum ReplyClass {
     /// No reply; sent in order without waiting.
     None,
     /// At most one reply; silence is normal. `0x50` answers only for
-    /// string-valued parameters and `0x55` only for output-mode parameters
-    /// (checked on fw 1.21.0beta).
+    /// string-valued parameters and `0x55` only for output-mode parameters.
     Maybe { expect: Expect, window: Duration },
     /// Lua (`0x08`, `0x09`): any `0x09` output within `window`; never a timeout.
     Optional { cmd: u8, window: Duration },
@@ -314,9 +368,7 @@ const MAYBE_WINDOW: Duration = Duration::from_millis(200);
 const LUA_WINDOW: Duration = Duration::from_millis(300);
 
 /// The reply class of a request. `payload` is the request payload after the
-/// command byte. The read entries were checked on fw 1.21.0beta with
-/// `examples/reply_check.rs`, and the "no reply" writes drew none (spec §12,
-/// §15).
+/// command byte.
 pub fn reply_class(cmd: u8, payload: &[u8]) -> ReplyClass {
     use ReplyClass::*;
     let echo = |n: usize| Single(Expect::new(cmd, &payload[..n.min(payload.len())]));
@@ -372,7 +424,7 @@ const TUNNEL_SD_REMOUNT: Duration = Duration::from_secs(10);
 /// the replies nt_helper treats as optional. Those are waited for once, as
 /// long as nt_helper waits, with no retry and no ping: an NT that stays
 /// silent is not unresponsive, and the next request is not held up.
-pub fn tunnel_reply_class(cmd: u8, payload: &[u8]) -> ReplyClass {
+pub(crate) fn tunnel_reply_class(cmd: u8, payload: &[u8]) -> ReplyClass {
     let window = match (cmd, payload.first()) {
         (0x49, _) => TUNNEL_ENUM_STRINGS,
         (0x4B, _) => TUNNEL_MAPPING,
@@ -390,18 +442,18 @@ pub fn tunnel_reply_class(cmd: u8, payload: &[u8]) -> ReplyClass {
     }
 }
 
-/// Reads that can safely be sent twice (spec §4.3).
-pub fn is_idempotent_read(cmd: u8, payload: &[u8]) -> bool {
+/// Reads that can safely be sent twice.
+pub(crate) fn is_idempotent_read(cmd: u8, payload: &[u8]) -> bool {
     matches!(reply_class(cmd, payload), ReplyClass::Single(_)) && cmd != 0x7A
 }
 
 /// Writes after which the NT may take a while to answer the next request.
-pub fn is_structural_write(cmd: u8) -> bool {
-    matches!(cmd, 0x32 | 0x33 | 0x34 | 0x35 | 0x36 | 0x38 | 0x3A)
+pub(crate) fn is_structural_write(cmd: u8) -> bool {
+    matches!(cmd, 0x32..=0x38 | 0x3A)
 }
 
-/// Commands no client may send (spec §4.4): reboot to bootloader.
-pub fn is_forbidden(cmd: u8, payload: &[u8]) -> bool {
+/// Commands no client may send: reboot to bootloader.
+pub(crate) fn is_forbidden(cmd: u8, payload: &[u8]) -> bool {
     cmd == 0x7F && payload.first() == Some(&0x7F)
 }
 
@@ -482,6 +534,26 @@ mod tests {
         let (out, d) = frame(&[&big, &[0x90, 60, 100]]);
         assert_eq!(out, vec![MidiMessage::Short(vec![0x90, 60, 100])]);
         assert_eq!(d, vec![Discard::Oversize { len: 102 }]);
+
+        // Exact max_sysex fits; one byte over releases the buffer immediately.
+        let mut exact = vec![0xF0];
+        exact.extend(std::iter::repeat_n(1u8, 62));
+        exact.push(0xF7);
+        let (out, d) = frame(&[&exact]);
+        assert_eq!(out, vec![MidiMessage::Sysex(exact)]);
+        assert!(d.is_empty());
+
+        let mut f = Framer::new(64);
+        let (mut out, mut d) = (vec![], vec![]);
+        let mut over = vec![0xF0];
+        over.extend(std::iter::repeat_n(1u8, 63));
+        f.push(&over, &mut out, &mut d);
+        assert!(matches!(f.sysex, SysexBuf::Oversize));
+        assert!(f.in_sysex());
+        f.push(&[0xF7], &mut out, &mut d);
+        assert!(out.is_empty());
+        assert_eq!(d, vec![Discard::Oversize { len: 65 }]);
+        assert!(!f.in_sysex());
     }
 
     #[test]
@@ -527,6 +599,17 @@ mod tests {
         assert!(matches!(reply_class(0x6F, &[]), ReplyClass::Unknown { .. }));
         assert!(is_forbidden(0x7F, &[0x7F]));
         assert!(!is_forbidden(0x7F, &[]));
+        assert!(is_structural_write(0x37));
+        assert!(!is_structural_write(0x46));
+    }
+
+    #[test]
+    fn u64_le_round_trip_and_overflow() {
+        for v in [0, 1, 127, 128, u64::MAX >> 1, u64::MAX] {
+            assert_eq!(decode_u64_le(&encode_u64_le(v)), Some(v));
+        }
+        assert!(decode_u64_le(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 2]).is_none());
+        assert!(decode_u64_le(&[0; 9]).is_none());
     }
 
     #[test]

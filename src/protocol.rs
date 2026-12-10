@@ -1,23 +1,15 @@
 //! Typed decoders for NT reply payloads (the bytes after the command byte).
-//! Pure functions: `None` means the payload could not be read. Layouts follow
-//! nt_helper's parsers and the 1.20 manual, checked on fw 1.21.0beta.
+//! Pure functions: `None` means the payload could not be read.
 
-use crate::codec::{cstr, decode_i16, decode_u21};
+use crate::codec::{cstr, cstr_strict, decode_i16, decode_u21, decode_u64_le};
 use serde::Serialize;
 
 fn u16_at(p: &[u8], at: usize) -> Option<u16> {
-    decode_u21(p.get(at..)?).map(|v| v as u16)
+    u16::try_from(decode_u21(p.get(at..)?)?).ok()
 }
 
 fn i16_at(p: &[u8], at: usize) -> Option<i32> {
     decode_i16(p.get(at..)?)
-}
-
-/// A string that must end with a NUL inside `b`; returns it and the bytes
-/// used, terminator included. `None` for a truncated payload.
-fn cstr_strict(b: &[u8]) -> Option<(String, usize)> {
-    let end = b.iter().position(|&c| c == 0)?;
-    Some((String::from_utf8_lossy(&b[..end]).into_owned(), end + 1))
 }
 
 /// Read `n` null-terminated strings from `at`.
@@ -31,8 +23,7 @@ fn strings(p: &[u8], mut at: usize, n: usize) -> Option<(Vec<String>, usize)> {
     Some((v, at))
 }
 
-/// `0x60`: slot count, plus the I/O layout this firmware appends
-/// (seen on 1.21: 12 inputs, 8 outputs, 44 aux).
+/// `0x60`: slot count and I/O layout (typically 12 inputs, 8 outputs, 44 aux).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct SlotCount {
     pub slots: u8,
@@ -61,7 +52,7 @@ pub fn slot_count(p: &[u8]) -> Option<SlotCount> {
 
 /// `0x41`.
 pub fn preset_name(p: &[u8]) -> Option<String> {
-    Some(cstr(p).0.trim_end().to_string())
+    Some(cstr_strict(p)?.0.trim_end().to_string())
 }
 
 /// `0x30`.
@@ -325,11 +316,6 @@ pub fn all_values(p: &[u8]) -> Option<(u8, Vec<Value>)> {
     Some((slot, values))
 }
 
-/// `0x45`: one value.
-pub fn param_value(p: &[u8]) -> Option<(u8, u16, Value)> {
-    Some((*p.first()?, u16_at(p, 1)?, value_at(p, 4)?))
-}
-
 /// `0x49`.
 pub fn enum_strings(p: &[u8]) -> Option<(u16, Vec<String>)> {
     let n = *p.get(4)? as usize;
@@ -360,7 +346,7 @@ pub fn pages(p: &[u8]) -> Option<Vec<Page>> {
         let mut parameters = Vec::with_capacity(count);
         for _ in 0..count {
             let b = p.get(at..at + 2)?;
-            parameters.push(((b[0] as u16) << 7) | b[1] as u16);
+            parameters.push((((b[0] & 0x7F) as u16) << 7) | (b[1] & 0x7F) as u16);
             at += 2;
         }
         pages.push(Page { name, parameters });
@@ -377,8 +363,8 @@ pub fn output_mode_usage(p: &[u8]) -> Option<(u16, Vec<u16>)> {
     Some((u16_at(p, 1)?, used))
 }
 
-/// A parameter's CV, MIDI and I2C mappings (`0x4B`). Decoded for the mapping
-/// versions fw 1.21 sends (6+); the raw bytes are kept either way.
+/// A parameter's CV, MIDI and I2C mappings (`0x4B`). Decoded for mapping
+/// versions 6+; the raw bytes are kept either way.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Mapping {
     pub version: u8,
@@ -498,7 +484,6 @@ pub struct PerfItem {
 
 /// `0x57`: `<version> <index> <flags> [<slot> <param> <min> <max> <s> <s>]`.
 pub fn perf_item(p: &[u8]) -> Option<PerfItem> {
-    // Version 1 only (fw 1.21).
     if *p.first()? != 1 {
         return None;
     }
@@ -674,17 +659,8 @@ pub fn setting_value(p: &[u8], kind: u8) -> Option<(u16, SettingValue)> {
             display: cstr_strict(p.get(3..)?)?.0.trim_end().to_string(),
         },
         setting_type::BITS => {
-            // Ten little-endian 7-bit limbs; the last holds only bit 63.
-            let limbs = p.get(3..13)?;
-            if limbs[9] > 1 {
-                return None;
-            }
-            let bits = limbs
-                .iter()
-                .enumerate()
-                .fold(0u64, |acc, (i, &b)| acc | (((b & 0x7F) as u64) << (7 * i)));
-            // All 64 bits, in the text: a signed raw would turn bit 63
-            // negative.
+            let bits = decode_u64_le(p.get(3..)?)?;
+            // All 64 bits in text: a signed raw would turn bit 63 negative.
             SettingValue {
                 raw: None,
                 display: format!("{bits:#x}"),
@@ -692,7 +668,7 @@ pub fn setting_value(p: &[u8], kind: u8) -> Option<(u16, SettingValue)> {
         }
         _ => SettingValue {
             raw: Some(i16_at(p, 3)? as i64),
-            display: cstr(p.get(6..)?).0,
+            display: cstr_strict(p.get(6..)?)?.0,
         },
     };
     Some((id, v))
@@ -703,8 +679,7 @@ mod tests {
     use super::*;
     use crate::codec::encode16;
 
-    /// A reply as captured from the NT (fw 1.21.0beta), from its command
-    /// byte's payload on.
+    /// Decode hex-encoded reply payload bytes for fixtures.
     fn hex(s: &str) -> Vec<u8> {
         (0..s.len())
             .step_by(2)
@@ -1025,6 +1000,10 @@ mod tests {
         for len in 0..40 {
             let p = vec![1u8; len];
             let _ = (
+                slot_count(&p),
+                preset_name(&p),
+                algorithm_count(&p),
+                parameter_count(&p),
                 slot_header(&p),
                 param_info(&p),
                 all_values(&p),
@@ -1034,18 +1013,25 @@ mod tests {
                 mapping(&p),
                 perf_item(&p),
                 bus_names(&p),
+                bus_use(&p),
                 unit_strings(&p),
                 algorithm_info(&p),
                 value_string(&p),
-                param_value(&p),
+                setting_groups(&p),
+                setting_info(&p),
+                setting_value(&p, 0),
+                setting_value(&p, setting_type::NAME),
+                setting_value(&p, setting_type::BITS),
             );
         }
+        assert!(preset_name(&[]).is_none());
+        assert!(preset_name(b"NoNul").is_none());
+        assert!(u16_at(&[0x04, 0x00, 0x00], 0).is_none()); // 65536 overflows u16
     }
 
     #[test]
     fn bus_use_long_and_short() {
-        // LexiVerb reading Inputs 1–2 and adding to Outputs 7–8 (buses
-        // 19–20), as the NT answered on fw 1.21.0beta (2026-12-09).
+        // LexiVerb reading Inputs 1–2 and adding to Outputs 7–8 (buses 19–20).
         let long = hex(concat!(
             "00",
             "03000000000000000000",

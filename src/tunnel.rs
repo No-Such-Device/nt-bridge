@@ -169,8 +169,7 @@ fn frame(b: &[u8]) -> Frame<'_> {
                     cmd: p.cmd,
                     payload: p.payload,
                 },
-                // An NT header too short to hold an ID and a command.
-                None if b.starts_with(&[0xF0, 0x00, 0x21, 0x27, 0x6D]) => Frame::Invalid,
+                None if codec::has_nt_header(b) => Frame::Invalid,
                 None => Frame::Other,
             }
         }
@@ -225,10 +224,8 @@ async fn run(
                         m.tunnel_changed(s);
                     }
                     for mut m in reply.messages {
-                        if let Some(id) = p.id
-                            && codec::parse(&m).is_some()
-                        {
-                            m[5] = id;
+                        if let Some(id) = p.id {
+                            codec::set_id(&mut m, id);
                         }
                         outbox.push(m);
                     }
@@ -245,9 +242,7 @@ async fn run(
             loop {
                 match rx.recv().await {
                     Ok(MidiMessage::Sysex(mut m)) => {
-                        if codec::parse(&m).is_some() {
-                            m[5] = last_id.load(Ordering::SeqCst);
-                        }
+                        codec::set_id(&mut m, last_id.load(Ordering::SeqCst));
                         outbox.push(m);
                     }
                     Ok(MidiMessage::Short(m)) => outbox.push(m),

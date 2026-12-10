@@ -590,7 +590,7 @@ pub async fn make_directory(session: &Session, path: &str) -> Result<Value, Tool
         Some(_) => return Err(invalid(format!("{path} is a file"))),
         None => {}
     }
-    sd(session, sd::request(sd::op::MKDIR, path.as_bytes())).await?;
+    sd(session, sd::mkdir(path)).await?;
     match stat(session, path).await? {
         Some(e) if e.directory => Ok(json!({ "path": path, "created": true })),
         _ => Err(ToolError::new(
@@ -636,8 +636,7 @@ pub async fn rename(session: &Session, from: &str, to: &str) -> Result<Value, To
     if !case_only && stat(session, to).await?.is_some() {
         return Err(invalid(format!("{to} exists")));
     }
-    let data = [from.as_bytes(), &[0], to.as_bytes(), &[0]].concat();
-    sd(session, sd::request(sd::op::RENAME, &data)).await?;
+    sd(session, sd::rename(from, to)).await?;
     let landed = stat(session, to)
         .await?
         .is_some_and(|e| e.name == to_name && e.directory == entry.directory);
@@ -656,7 +655,7 @@ pub async fn rename(session: &Session, from: &str, to: &str) -> Result<Value, To
 /// its root again, which with a preset running can take over 30 s
 /// (spec §4.3).
 pub async fn remount(session: &Session) -> Result<Value, ToolError> {
-    sd(session, sd::request(sd::op::REMOUNT, &[0])).await?;
+    sd(session, sd::remount()).await?;
     let t = tokio::time::Instant::now();
     list(session, "/").await?;
     Ok(json!({
@@ -665,11 +664,9 @@ pub async fn remount(session: &Session) -> Result<Value, ToolError> {
     }))
 }
 
-/// Ask the NT to rescan its plug-ins (fw 1.13+).
+/// Ask the NT to rescan its plug-ins.
 pub async fn rescan(session: &Session) -> Result<(), ToolError> {
-    sd(session, sd::request(sd::op::RESCAN, &[]))
-        .await
-        .map(|_| ())
+    sd(session, sd::rescan()).await.map(|_| ())
 }
 
 #[cfg(test)]

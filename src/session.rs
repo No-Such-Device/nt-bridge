@@ -738,13 +738,7 @@ impl Task {
                     self.card.fetch_add(1, Ordering::SeqCst);
                 }
                 let r = self.run_normal(cmd, &payload, tunnel).await;
-                let remounted = cmd == 0x7A
-                    && payload.first() == Some(&sd::op::REMOUNT)
-                    && r.as_ref().is_ok_and(|r| {
-                        r.payload()
-                            .is_some_and(|p| p.starts_with(&[0, sd::op::REMOUNT]))
-                    });
-                if remounted {
+                if sd::is_remount_ok(cmd, &payload, r.as_ref().ok().and_then(Reply::payload)) {
                     self.hold_until = Some(Instant::now() + self.cfg.remount_settle);
                 }
                 r

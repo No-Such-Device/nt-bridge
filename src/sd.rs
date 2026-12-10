@@ -61,6 +61,35 @@ pub fn delete(path: &str) -> Vec<u8> {
     request(op::DELETE, path.as_bytes())
 }
 
+pub fn mkdir(path: &str) -> Vec<u8> {
+    request(op::MKDIR, path.as_bytes())
+}
+
+pub fn rename(from: &str, to: &str) -> Vec<u8> {
+    let mut d = Vec::with_capacity(from.len() + to.len() + 2);
+    d.extend_from_slice(from.as_bytes());
+    d.push(0);
+    d.extend_from_slice(to.as_bytes());
+    d.push(0);
+    request(op::RENAME, &d)
+}
+
+pub fn remount() -> Vec<u8> {
+    request(op::REMOUNT, &[0])
+}
+
+pub fn rescan() -> Vec<u8> {
+    request(op::RESCAN, &[])
+}
+
+/// Whether `cmd`/`req_payload` was a remount request and `reply_payload`
+/// confirms it (`00 06`, not a `01` error).
+pub(crate) fn is_remount_ok(cmd: u8, req_payload: &[u8], reply_payload: Option<&[u8]>) -> bool {
+    cmd == 0x7A
+        && req_payload.first() == Some(&op::REMOUNT)
+        && reply_payload.is_some_and(|p| p.starts_with(&[0x00, op::REMOUNT]))
+}
+
 /// One upload chunk: the first one (offset 0) creates the file.
 pub fn upload(path: &str, offset: usize, data: &[u8]) -> Vec<u8> {
     let mut d = path_bytes(path);
@@ -75,7 +104,7 @@ pub fn upload(path: &str, offset: usize, data: &[u8]) -> Vec<u8> {
 }
 
 /// A 64-bit value as ten 7-bit groups, most significant first.
-pub fn encode_u64(v: u64) -> [u8; 10] {
+pub(crate) fn encode_u64(v: u64) -> [u8; 10] {
     let mut o = [0u8; 10];
     for (i, b) in o.iter_mut().rev().enumerate() {
         *b = ((v >> (7 * i)) & 0x7F) as u8;
@@ -83,8 +112,11 @@ pub fn encode_u64(v: u64) -> [u8; 10] {
     o
 }
 
-pub fn decode_u64(b: &[u8]) -> Option<u64> {
+pub(crate) fn decode_u64(b: &[u8]) -> Option<u64> {
     let b = b.get(..10)?;
+    if b[0] > 1 {
+        return None;
+    }
     Some(b.iter().fold(0u64, |a, &x| (a << 7) | (x & 0x7F) as u64))
 }
 
@@ -99,12 +131,8 @@ pub struct Entry {
     pub modified: Option<String>,
 }
 
-fn u21(b: &[u8]) -> u32 {
-    b.iter().fold(0, |a, &x| (a << 7) | (x & 0x7F) as u32)
-}
-
 /// A FAT date and time as ISO 8601; `None` for a zero or impossible date.
-pub fn fat_stamp(date: u32, time: u32) -> Option<String> {
+fn fat_stamp(date: u32, time: u32) -> Option<String> {
     let (day, month, year) = (date & 0x1F, (date >> 5) & 0x0F, 1980 + ((date >> 9) & 0x7F));
     let (hour, minute, second) = ((time >> 11) & 0x1F, (time >> 5) & 0x3F, 2 * (time & 0x1F));
     if !(1..=12).contains(&month) || day == 0 || hour > 23 || minute > 59 || second > 59 {
@@ -126,9 +154,11 @@ pub fn parse_list(p: &[u8]) -> Option<Vec<Entry>> {
     let mut out = Vec::new();
     while rest.len() > 17 {
         let attr = rest[0] & 0x3F;
-        let modified = fat_stamp(u21(&rest[1..4]), u21(&rest[4..7]));
+        let date = crate::codec::decode_u21(&rest[1..4])?;
+        let time = crate::codec::decode_u21(&rest[4..7])?;
+        let modified = fat_stamp(date, time);
         let size = decode_u64(&rest[7..17])?;
-        let (name, used) = crate::codec::cstr(&rest[17..]);
+        let (name, used) = crate::codec::cstr_strict(&rest[17..])?;
         if name.is_empty() {
             break;
         }
@@ -225,5 +255,13 @@ mod tests {
             vec![0xAB, 0x01]
         );
         assert!(parse_list(&[0x01, b'x']).is_none());
+        // Truncated entry without NUL terminator is rejected.
+        let mut trunc = vec![0x00, op::LIST, 0x20];
+        trunc.extend([0; 6]);
+        trunc.extend(encode_u64(5));
+        trunc.extend(b"cut");
+        assert!(parse_list(&trunc).is_none());
+        // 70-bit overflow in decode_u64 is rejected.
+        assert!(decode_u64(&[2, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_none());
     }
 }

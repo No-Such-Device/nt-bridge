@@ -442,11 +442,6 @@ pub(crate) fn tunnel_reply_class(cmd: u8, payload: &[u8]) -> ReplyClass {
     }
 }
 
-/// Reads that can safely be sent twice.
-pub(crate) fn is_idempotent_read(cmd: u8, payload: &[u8]) -> bool {
-    matches!(reply_class(cmd, payload), ReplyClass::Single(_)) && cmd != 0x7A
-}
-
 /// Writes after which the NT may take a while to answer the next request.
 pub(crate) fn is_structural_write(cmd: u8) -> bool {
     matches!(cmd, 0x32..=0x38 | 0x3A)

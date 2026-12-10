@@ -1,6 +1,6 @@
-//! Layer 2: the NT session (spec §4). The only thing that talks to one NT:
-//! one queue, one request awaiting a reply at a time, reply matching by the
-//! reply table, timeouts, settling, write pacing, and silence handling.
+//! The NT session: one queue per NT, one request awaiting a reply at a time,
+//! reply matching by the reply table, timeouts, settling, write pacing, and
+//! silence handling.
 
 use crate::codec::{self, Discard, Expect, Framer, MidiMessage, ReplyClass};
 use crate::sd;
@@ -13,12 +13,22 @@ use tokio::time::{Instant, sleep_until, timeout_at};
 use tracing::{debug, info, trace, warn};
 
 /// Where the session writes bytes: a USB MIDI output, or a fake in tests.
-pub trait MidiOut: Send + 'static {
+pub(crate) trait MidiOut: Send + 'static {
     fn send(&mut self, bytes: &[u8]) -> Result<(), String>;
 }
 
-/// An NT's MIDI ports: where to send, and the raw bytes it sends.
-pub type Port = (Box<dyn MidiOut>, mpsc::UnboundedReceiver<Vec<u8>>);
+/// An NT's MIDI ports: where to send, the raw bytes it sends, and an
+/// optional platform handle keeping the input port open.
+struct Port {
+    out: Box<dyn MidiOut>,
+    input: mpsc::UnboundedReceiver<Vec<u8>>,
+    guard: Option<Box<dyn Send + 'static>>,
+}
+
+enum PortAction {
+    Attach(Port),
+    Detach,
+}
 
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -114,11 +124,11 @@ impl Request {
         }
     }
 
-    /// A tunnel client's request (spec §10). Its reply comes back as the NT
-    /// sent it: an SD-card error (`7A 01 <message>`) is a reply, not an
-    /// error. Replies that may not come are waited for as nt_helper waits
-    /// for them (`codec::tunnel_reply_class`), so silence does not hold the
-    /// queue longer than it would hold nt_helper on USB.
+    /// A tunnel client's request. Its reply comes back as the NT sent it:
+    /// an SD-card error (`7A 01 <message>`) is a reply, not an error.
+    /// Replies that may not come are waited for as nt_helper waits for them
+    /// (`codec::tunnel_reply_class`), so silence does not hold the queue
+    /// longer than it would hold nt_helper on USB.
     pub fn tunnel(cmd: u8, payload: &[u8]) -> Request {
         Request {
             kind: Kind::Normal {
@@ -129,16 +139,16 @@ impl Request {
         }
     }
 
-    /// Ask whether an NT answers at SysEx ID `id` (spec §4.1). With no
-    /// `timeout`, waits only the short discovery probe time.
-    pub fn probe(id: u8, timeout: Option<Duration>) -> Request {
+    /// Ask whether an NT answers at SysEx ID `id`. With no `timeout`,
+    /// waits only the short discovery probe time.
+    pub(crate) fn probe(id: u8, timeout: Option<Duration>) -> Request {
         Request {
             kind: Kind::Probe { id, timeout },
         }
     }
 
-    /// Send `bytes` as they are (spec §10): paced like a write, no reply.
-    pub fn raw(bytes: &[u8]) -> Request {
+    /// Send `bytes` as they are: paced like a write, no reply.
+    pub(crate) fn raw(bytes: &[u8]) -> Request {
         Request {
             kind: Kind::Raw(bytes.to_vec()),
         }
@@ -207,8 +217,8 @@ struct Job {
 pub struct Session {
     jobs: mpsc::UnboundedSender<Job>,
     ports: watch::Receiver<u64>,
-    /// New ports for an NT that came back (hotplug).
-    attach: mpsc::UnboundedSender<Port>,
+    /// Hotplug port attach/detach notifications.
+    attach: mpsc::UnboundedSender<PortAction>,
     health: watch::Receiver<Health>,
     /// Since when a long operation (an SD download) has held the queue.
     busy: watch::Receiver<Option<std::time::SystemTime>>,
@@ -219,13 +229,26 @@ pub struct Session {
 }
 
 impl Session {
-    /// Start a session. `input` carries raw bytes from the NT, in any chunks.
-    pub fn spawn(
+    /// Start a session without an external port guard (for tests).
+    #[cfg(test)]
+    pub(crate) fn spawn(
         out: Box<dyn MidiOut>,
         input: mpsc::UnboundedReceiver<Vec<u8>>,
         sysex_id: u8,
         cfg: SessionConfig,
     ) -> Session {
+        Session::spawn_guarded(out, input, None, sysex_id, cfg)
+    }
+
+    /// Start a session owning an optional platform input guard.
+    pub(crate) fn spawn_guarded(
+        out: Box<dyn MidiOut>,
+        input: mpsc::UnboundedReceiver<Vec<u8>>,
+        guard: Option<Box<dyn Send + 'static>>,
+        sysex_id: u8,
+        cfg: SessionConfig,
+    ) -> Session {
+        let sysex_id = sysex_id & 0x7F;
         let (jobs, jobs_rx) = mpsc::unbounded_channel();
         let (attach, attach_rx) = mpsc::unbounded_channel();
         let (health_tx, health) = watch::channel(Health::Responsive);
@@ -238,7 +261,9 @@ impl Session {
             card: card.clone(),
             out,
             input,
+            _guard: guard,
             input_closed: false,
+            pending_attach: None,
             framer: Framer::default(),
             pending: VecDeque::new(),
             last_sysex_rx: Instant::now(),
@@ -276,25 +301,43 @@ impl Session {
     /// uploads, deletes, renames, remounts, reboots) from any client, and
     /// the NT's returns. A file read with no change since is current: the
     /// queue runs one request at a time.
-    pub fn card_changes(&self) -> u64 {
+    pub(crate) fn card_changes(&self) -> u64 {
         self.card.load(Ordering::SeqCst)
     }
 
     /// Counts the times new ports were attached: a change means the NT went
     /// away and came back, even if its health never showed it.
-    pub fn watch_ports(&self) -> watch::Receiver<u64> {
+    pub(crate) fn watch_ports(&self) -> watch::Receiver<u64> {
         self.ports.clone()
     }
 
     /// Give a session whose NT went away the ports of its return. Requests
     /// sent while it was gone have failed; new ones go to the new ports.
-    pub fn attach(&self, out: Box<dyn MidiOut>, input: mpsc::UnboundedReceiver<Vec<u8>>) {
-        let _ = self.attach.send((out, input));
+    #[cfg(test)]
+    pub(crate) fn attach(&self, out: Box<dyn MidiOut>, input: mpsc::UnboundedReceiver<Vec<u8>>) {
+        self.attach_guarded(out, input, None);
+    }
+
+    pub(crate) fn attach_guarded(
+        &self,
+        out: Box<dyn MidiOut>,
+        input: mpsc::UnboundedReceiver<Vec<u8>>,
+        guard: Option<Box<dyn Send + 'static>>,
+    ) {
+        let _ = self
+            .attach
+            .send(PortAction::Attach(Port { out, input, guard }));
+    }
+
+    /// Close this session's current MIDI ports and mark the NT absent until
+    /// `platform::reopen` attaches new ones.
+    pub fn detach(&self) {
+        let _ = self.attach.send(PortAction::Detach);
     }
 
     /// Since when a long operation has held the NT's queue: until it ends,
     /// nothing else reaches the NT and the model is not kept fresh.
-    pub fn busy_since(&self) -> Option<std::time::SystemTime> {
+    pub(crate) fn busy_since(&self) -> Option<std::time::SystemTime> {
         *self.busy.borrow()
     }
 
@@ -307,7 +350,7 @@ impl Session {
     /// Queue a request now and wait for its reply later: requests submitted
     /// one after another are sent in that order. Dropping the receiver
     /// before the request is sent cancels it.
-    pub fn submit(
+    pub(crate) fn submit(
         &self,
         req: Request,
         prio: Priority,
@@ -321,7 +364,7 @@ impl Session {
 
     /// Change the SysEx ID the session addresses (after discovery).
     pub async fn set_sysex_id(&self, id: u8) -> Result<(), SessionError> {
-        self.request(Request::set_id(id), Priority::Client)
+        self.request(Request::set_id(id & 0x7F), Priority::Client)
             .await
             .map(|_| ())
     }
@@ -334,13 +377,13 @@ impl Session {
         *self.health.borrow()
     }
 
-    pub fn watch_health(&self) -> watch::Receiver<Health> {
+    pub(crate) fn watch_health(&self) -> watch::Receiver<Health> {
         self.health.clone()
     }
 
     /// Messages from the NT that answered no request: CCs, notes, clock, and
     /// Lua output that arrived late.
-    pub fn subscribe(&self) -> broadcast::Receiver<MidiMessage> {
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<MidiMessage> {
         self.other.subscribe()
     }
 }
@@ -367,12 +410,15 @@ struct Task {
     card: Arc<AtomicU64>,
     out: Box<dyn MidiOut>,
     input: mpsc::UnboundedReceiver<Vec<u8>>,
+    _guard: Option<Box<dyn Send + 'static>>,
     input_closed: bool,
+    /// New ports received while an in-flight request was still cancelling.
+    pending_attach: Option<Port>,
     framer: Framer,
     pending: VecDeque<MidiMessage>,
     last_sysex_rx: Instant,
     jobs_rx: mpsc::UnboundedReceiver<Job>,
-    attach_rx: mpsc::UnboundedReceiver<Port>,
+    attach_rx: mpsc::UnboundedReceiver<PortAction>,
     client: VecDeque<Job>,
     background: VecDeque<Job>,
     cfg: SessionConfig,
@@ -394,8 +440,13 @@ struct Task {
 impl Task {
     async fn run(mut self) {
         loop {
-            while let Ok(job) = self.jobs_rx.try_recv() {
-                self.enqueue(job);
+            if let Some(port) = self.pending_attach.take() {
+                self.reattach(port);
+                continue;
+            }
+            if let Ok(action) = self.attach_rx.try_recv() {
+                self.apply_port_action(action);
+                continue;
             }
             if self.input_closed {
                 self.set_health(Health::Closed);
@@ -408,14 +459,12 @@ impl Task {
                         }
                         None => return,
                     },
-                    Some((out, input)) = self.attach_rx.recv() => self.reattach(out, input),
+                    Some(action) = self.attach_rx.recv() => self.apply_port_action(action),
                 }
                 continue;
             }
-            // The NT was replugged before its old port was seen to close.
-            if let Ok((out, input)) = self.attach_rx.try_recv() {
-                self.reattach(out, input);
-                continue;
+            while let Ok(job) = self.jobs_rx.try_recv() {
+                self.enqueue(job);
             }
             if let Some(job) = self.next_job() {
                 self.run_job(job).await;
@@ -437,10 +486,22 @@ impl Task {
                     }
                     None => self.close_input(),
                 },
-                Some((out, input)) = self.attach_rx.recv() => self.reattach(out, input),
+                Some(action) = self.attach_rx.recv() => self.apply_port_action(action),
                 _ = sleep_until(ping_at), if unresponsive => self.ping().await,
             }
         }
+    }
+
+    fn apply_port_action(&mut self, action: PortAction) {
+        match action {
+            PortAction::Attach(port) => self.reattach(port),
+            PortAction::Detach => self.detach_port(),
+        }
+    }
+
+    fn detach_port(&mut self) {
+        self._guard = None;
+        self.close_input();
     }
 
     fn health(&self) -> Health {
@@ -450,13 +511,13 @@ impl Task {
     /// New ports: whatever was waiting on the old ones fails as absent, and
     /// watchers of `ports` learn of the new connection even if they never
     /// saw the session closed (a reboot takes the NT away for ~250 ms).
-    fn reattach(&mut self, out: Box<dyn MidiOut>, input: mpsc::UnboundedReceiver<Vec<u8>>) {
-        self.set_health(Health::Closed);
+    fn reattach(&mut self, port: Port) {
         self.fail_queued(SessionError::Closed, true);
         // Away, the card may have changed (USB storage, another host).
         self.card.fetch_add(1, Ordering::SeqCst);
-        self.out = out;
-        self.input = input;
+        self.out = port.out;
+        self.input = port.input;
+        self._guard = port.guard;
         self.input_closed = false;
         self.framer = Framer::default();
         self.pending.clear();
@@ -505,7 +566,10 @@ impl Task {
     /// Fail queued jobs; with `all`, probes and ID changes too.
     fn fail_queued(&mut self, err: SessionError, all: bool) {
         while let Ok(job) = self.jobs_rx.try_recv() {
-            self.client.push_back(job);
+            match job.prio {
+                Priority::Client => self.client.push_back(job),
+                Priority::Background => self.background.push_back(job),
+            }
         }
         for q in [&mut self.client, &mut self.background] {
             let mut keep = VecDeque::new();
@@ -574,15 +638,28 @@ impl Task {
         if self.input_closed {
             return Step::Closed;
         }
-        match timeout_at(deadline, self.input.recv()).await {
-            Err(_) => Step::Timeout,
-            Ok(None) => {
-                self.close_input();
+        tokio::select! {
+            biased;
+            Some(action) = self.attach_rx.recv() => {
+                match action {
+                    PortAction::Detach => self.detach_port(),
+                    PortAction::Attach(port) => {
+                        self.pending_attach = Some(port);
+                        self.detach_port();
+                    }
+                }
                 Step::Closed
             }
-            Ok(Some(bytes)) => {
-                self.frame(&bytes);
-                Step::Progress
+            r = timeout_at(deadline, self.input.recv()) => match r {
+                Err(_) => Step::Timeout,
+                Ok(None) => {
+                    self.close_input();
+                    Step::Closed
+                }
+                Ok(Some(bytes)) => {
+                    self.frame(&bytes);
+                    Step::Progress
+                }
             }
         }
     }
@@ -590,14 +667,16 @@ impl Task {
     /// Wait for a reply from SysEx ID `id` matching `expect`.
     async fn await_match(&mut self, id: u8, expect: &Expect, wait: Wait) -> Option<Vec<u8>> {
         let start = Instant::now();
+        let sysex_at_start = self.framer.sysex_bytes();
         loop {
             let deadline = match wait {
                 Wait::Fixed(d) => start + d,
-                // The download is one SysEx: while it is being framed, the
-                // gap limit applies; until it starts, the first-bytes one.
-                // Other SysEx that comes and goes changes neither.
+                // The download is one SysEx: while bytes of a new frame are
+                // arriving, the gap limit applies; until then, the first-bytes
+                // limit applies (even if a stale partial SysEx predates `start`).
                 Wait::Idle { first, idle, total } => {
-                    let by = if self.framer.in_sysex() {
+                    let by = if self.framer.in_sysex() && self.framer.sysex_bytes() > sysex_at_start
+                    {
                         self.last_sysex_rx.max(start) + idle
                     } else {
                         start + first
@@ -655,6 +734,32 @@ impl Task {
         }
     }
 
+    async fn send_bytes(
+        &mut self,
+        cmd: Option<u8>,
+        bytes: &[u8],
+        paced: bool,
+    ) -> Result<(), SessionError> {
+        self.hold().await;
+        if paced && let Some(t) = self.last_write {
+            sleep_until(t + self.cfg.write_gap).await;
+        }
+        self.flush();
+        if self.input_closed {
+            return Err(SessionError::Closed);
+        }
+        // Every message on the wire (RUST_LOG=nt_bridge::session=trace).
+        match cmd {
+            Some(c) => trace!(cmd = format_args!("{c:#04x}"), len = bytes.len(), "sent"),
+            None => trace!(len = bytes.len(), "sent raw"),
+        }
+        self.out.send(bytes).map_err(SessionError::Send)?;
+        if paced {
+            self.last_write = Some(Instant::now());
+        }
+        Ok(())
+    }
+
     async fn send(
         &mut self,
         id: u8,
@@ -662,22 +767,8 @@ impl Task {
         payload: &[u8],
         is_write: bool,
     ) -> Result<(), SessionError> {
-        self.hold().await;
-        if is_write && let Some(t) = self.last_write {
-            sleep_until(t + self.cfg.write_gap).await;
-        }
-        self.flush();
-        if self.input_closed {
-            return Err(SessionError::Closed);
-        }
         let m = codec::build(id, cmd, payload);
-        // Every message on the wire (RUST_LOG=nt_bridge::session=trace).
-        trace!(cmd = format_args!("{cmd:#04x}"), len = m.len(), "sent");
-        self.out.send(&m).map_err(SessionError::Send)?;
-        if is_write {
-            self.last_write = Some(Instant::now());
-        }
-        Ok(())
+        self.send_bytes(Some(cmd), &m, is_write).await
     }
 
     /// Wait out a hold (after an SD remount), passing on what arrives
@@ -696,18 +787,7 @@ impl Task {
     }
 
     async fn send_raw(&mut self, bytes: &[u8]) -> Result<(), SessionError> {
-        self.hold().await;
-        if let Some(t) = self.last_write {
-            sleep_until(t + self.cfg.write_gap).await;
-        }
-        self.flush();
-        if self.input_closed {
-            return Err(SessionError::Closed);
-        }
-        trace!(len = bytes.len(), "sent raw");
-        self.out.send(bytes).map_err(SessionError::Send)?;
-        self.last_write = Some(Instant::now());
-        Ok(())
+        self.send_bytes(None, bytes, true).await
     }
 
     async fn run_job(&mut self, job: Job) {
@@ -717,6 +797,7 @@ impl Task {
         }
         let result = match job.req.kind {
             Kind::SetId(id) => {
+                let id = id & 0x7F;
                 self.id = id;
                 self.id_tx.send_replace(id);
                 Ok(Reply::default())
@@ -734,9 +815,6 @@ impl Task {
                 payload,
                 tunnel,
             } => {
-                if sd::changes_card(cmd, &payload) {
-                    self.card.fetch_add(1, Ordering::SeqCst);
-                }
                 let r = self.run_normal(cmd, &payload, tunnel).await;
                 if sd::is_remount_ok(cmd, &payload, r.as_ref().ok().and_then(Reply::payload)) {
                     self.hold_until = Some(Instant::now() + self.cfg.remount_settle);
@@ -771,25 +849,32 @@ impl Task {
         } else {
             codec::reply_class(cmd, payload)
         };
-        // Only a request that waits for its reply uses up the longer timeout.
         let waits = matches!(class, ReplyClass::Single(_));
-        let timeout = if waits && std::mem::take(&mut self.long_next) {
+        let read = waits && cmd != 0x7A;
+        let timeout = if waits && self.long_next {
             self.cfg.structural_timeout
         } else {
             self.cfg.reply_timeout
         };
-        let read = codec::is_idempotent_read(cmd, payload);
+        let mut card_bumped = false;
         let attempts = if read { 2 } else { 1 };
         for attempt in 1..=attempts {
             self.send(id, cmd, payload, class == ReplyClass::None)
                 .await?;
+            if !card_bumped && sd::changes_card(cmd, payload) {
+                self.card.fetch_add(1, Ordering::SeqCst);
+                card_bumped = true;
+            }
+            if waits {
+                self.long_next = false;
+            }
             if codec::is_structural_write(cmd) {
                 self.long_next = true;
             }
             let got = match &class {
                 ReplyClass::None => return Ok(Reply::default()),
                 ReplyClass::Single(expect) => {
-                    let download = cmd == 0x7A && payload.first() == Some(&0x02);
+                    let download = cmd == 0x7A && payload.first() == Some(&sd::op::DOWNLOAD);
                     let wait = if download {
                         self.busy_tx
                             .send_replace(Some(std::time::SystemTime::now()));
@@ -895,19 +980,11 @@ impl Task {
         self.failed_pings = 0;
     }
 
-    /// While unresponsive: ping, and rescan SysEx IDs after repeated failures.
     async fn answers_ping(&mut self, id: u8) -> bool {
-        self.send(id, 0x22, &[], false).await.is_ok()
-            && self
-                .await_match(
-                    id,
-                    &Expect::new(0x32, &[]),
-                    Wait::Fixed(self.cfg.reply_timeout),
-                )
-                .await
-                .is_some()
+        self.probe(id, self.cfg.reply_timeout).await.is_some()
     }
 
+    /// While unresponsive: ping, and rescan SysEx IDs after repeated failures.
     async fn ping(&mut self) {
         self.last_ping = Instant::now();
         let id = self.id;
@@ -1825,5 +1902,56 @@ pub(crate) mod tests {
         assert_eq!(*ports.borrow(), 1);
         assert_eq!(session.health(), Health::Responsive);
         assert!(version().await.is_ok(), "requests go to the new ports");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn detach_interrupts_in_flight_request_and_forbidden_does_not_bump_card() {
+        let (session, _nt) = fake(0, SessionConfig::default(), |_, _, _, _| vec![]);
+        let before = session.card_changes();
+        assert!(matches!(
+            session
+                .request(Request::new(0x7F, &[0x7F]), Priority::Client)
+                .await,
+            Err(SessionError::Refused(_))
+        ));
+        assert_eq!(session.card_changes(), before);
+
+        let s = session.clone();
+        let req = tokio::spawn(async move {
+            s.request(Request::new(0x7A, &sd::download("/big")), Priority::Client)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        session.detach();
+        assert!(matches!(req.await.unwrap(), Err(SessionError::Closed)));
+        assert_eq!(session.health(), Health::Closed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_partial_sysex_does_not_shorten_download_first_byte_wait() {
+        let (session, nt) = fake(0, SessionConfig::default(), |id, cmd, p, _| {
+            if cmd == 0x7A && p.first() == Some(&sd::op::DOWNLOAD) {
+                let mut r = codec::build(id, 0x7A, &[0x00, sd::op::DOWNLOAD, 0x04, 0x01]);
+                let split = r.len() / 2;
+                let second = r.split_off(split);
+                vec![
+                    (Duration::from_secs(25), r),
+                    (Duration::from_secs(26), second),
+                ]
+            } else {
+                vec![]
+            }
+        });
+        // Leave an unfinished SysEx inside the framer before the download starts.
+        let _ = nt.inject.send(vec![0xF0, 0x7D, 0x01]);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let reply = session
+            .request(Request::new(0x7A, &sd::download("/a")), Priority::Client)
+            .await
+            .expect("25 s first-byte wait must not be cut to 10 s idle");
+        assert_eq!(
+            sd::parse_download(reply.payload().unwrap()),
+            Some(vec![0x41])
+        );
     }
 }

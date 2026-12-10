@@ -1,5 +1,5 @@
-//! macOS: NT identity from CoreMIDI. The probe found the USB serial number in
-//! the device property `SerialNumber` (e.g. `11112-0077`).
+//! macOS: NT identity and MIDI setup notifications from CoreMIDI.
+//! USB serial numbers live in the CoreMIDI device property `SerialNumber`.
 
 use super::{SetupEvent, UsbNt};
 use core_foundation_sys::base::{CFRelease, CFTypeRef};
@@ -79,12 +79,10 @@ pub fn list() -> Vec<UsbNt> {
             }
             let mut device: MIDIDeviceRef = 0;
             MIDIEntityGetDevice(entity, &mut device);
-            let Some(dst) = (0..MIDIEntityGetNumberOfDestinations(entity))
-                .map(|j| MIDIEntityGetDestination(entity, j))
-                .next()
-            else {
+            if MIDIEntityGetNumberOfDestinations(entity) == 0 {
                 continue;
-            };
+            }
+            let dst = MIDIEntityGetDestination(entity, 0);
             let (Some(src_id), Some(dst_id)) = (unique_id(src), unique_id(dst)) else {
                 continue;
             };
@@ -121,8 +119,8 @@ unsafe extern "C" fn notified(m: *const MIDINotification, tx: *mut std::ffi::c_v
     } else if id == kMIDIMsgObjectAdded || id == kMIDIMsgObjectRemoved {
         // SAFETY: these messages are add/remove notifications.
         let n = unsafe { &*(m as *const MIDIObjectAddRemoveNotification) };
-        // Checked on hardware: the removed source's ID can still be read
-        // here, while its `Offline` flag cannot be trusted yet.
+        // The removed source's ID can still be read here, while its `Offline`
+        // flag cannot be trusted yet inside the notification.
         if n.childType != kMIDIObjectType_Source {
             return;
         }
@@ -137,7 +135,15 @@ unsafe extern "C" fn notified(m: *const MIDINotification, tx: *mut std::ffi::c_v
     } else {
         return;
     };
-    let _ = tx.send(event);
+    if tx.send(event).is_err() {
+        // Receiver dropped: stop this thread's run loop so the client and sender clean up.
+        // SAFETY: called on the run-loop thread created by `watch`.
+        unsafe {
+            core_foundation_sys::runloop::CFRunLoopStop(
+                core_foundation_sys::runloop::CFRunLoopGetCurrent(),
+            );
+        }
+    }
 }
 
 /// A thread with a CoreMIDI client and a run loop serving it, for the

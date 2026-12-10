@@ -269,7 +269,7 @@ async fn main() -> anyhow::Result<()> {
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("no NT found"))?;
-    let (s, _guard) = platform::open(&nt, 0, cfg)?;
+    let s = platform::open(&nt, 0, cfg)?;
     let found = discovery::discover(&s, None, false).await;
     let f = found
         .first()

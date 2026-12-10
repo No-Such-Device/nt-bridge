@@ -22,11 +22,13 @@ pub struct UsbNt {
 }
 
 impl UsbNt {
-    /// The identity key: serial, or the device unique ID as 8 hex digits.
+    /// The identity key: serial, device unique ID as 8 hex digits, or
+    /// `input_id` when neither is available (non-CoreMIDI ports).
     pub fn identity(&self) -> String {
         match &self.serial {
             Some(s) => s.clone(),
-            None => format!("{:08x}", self.device_unique_id),
+            None if self.device_unique_id != 0 => format!("{:08x}", self.device_unique_id),
+            None => self.input_id.clone(),
         }
     }
 
@@ -131,7 +133,7 @@ pub fn watch() -> Option<mpsc::UnboundedReceiver<SetupEvent>> {
 pub fn by_port_name(name: &str) -> anyhow::Result<Vec<UsbNt>> {
     let mi = MidiInput::new("nt-bridge")?;
     let mo = MidiOutput::new("nt-bridge")?;
-    let outs: Vec<(String, String)> = mo
+    let mut outs: Vec<(String, String)> = mo
         .ports()
         .iter()
         .filter_map(|p| Some((mo.port_name(p).ok()?, p.id())))
@@ -144,16 +146,17 @@ pub fn by_port_name(name: &str) -> anyhow::Result<Vec<UsbNt>> {
         if !pname.contains(name) {
             continue;
         }
-        let Some((_, out_id)) = outs.iter().find(|(n, _)| *n == pname) else {
+        let Some(idx) = outs.iter().position(|(n, _)| *n == pname) else {
             continue;
         };
+        let (_, out_id) = outs.remove(idx);
         let input_id = p.id();
         nts.push(UsbNt {
             port_name: pname,
             serial: None,
             device_unique_id: input_id.parse().unwrap_or(0),
             input_id,
-            output_id: out_id.clone(),
+            output_id: out_id,
         });
     }
     Ok(nts)
@@ -167,22 +170,29 @@ impl MidiOut for Out {
     }
 }
 
-/// Keeps the MIDI input connection open; drop it to close the port.
-pub struct PortGuard {
+/// Keeps the MIDI input connection open inside its owning `Session`.
+struct PortGuard {
     _input: MidiInputConnection<()>,
 }
 
-/// Open an NT's ports and start its session.
-pub fn open(nt: &UsbNt, sysex_id: u8, cfg: SessionConfig) -> anyhow::Result<(Session, PortGuard)> {
+/// Open an NT's ports and start its session. The session owns the input
+/// connection until detached or dropped.
+pub fn open(nt: &UsbNt, sysex_id: u8, cfg: SessionConfig) -> anyhow::Result<Session> {
     let (out, input, guard) = ports(nt)?;
-    Ok((Session::spawn(out, input, sysex_id, cfg), guard))
+    Ok(Session::spawn_guarded(
+        out,
+        input,
+        Some(Box::new(guard)),
+        sysex_id,
+        cfg,
+    ))
 }
 
 /// Open an NT's ports again, for the session it had before it went away.
-pub fn reopen(nt: &UsbNt, session: &Session) -> anyhow::Result<PortGuard> {
+pub fn reopen(nt: &UsbNt, session: &Session) -> anyhow::Result<()> {
     let (out, input, guard) = ports(nt)?;
-    session.attach(out, input);
-    Ok(guard)
+    session.attach_guarded(out, input, Some(Box::new(guard)));
+    Ok(())
 }
 
 type Ports = (
@@ -270,5 +280,14 @@ mod tests {
         let n = nt(None, (-425102523i32) as u32);
         assert_eq!(n.identity(), "e6a97345");
         assert_eq!(n.default_name(), "nt-7345");
+        let non_numeric = UsbNt {
+            port_name: "MIDI".into(),
+            serial: None,
+            device_unique_id: 0,
+            input_id: "alsa-20:0".into(),
+            output_id: "alsa-20:1".into(),
+        };
+        assert_eq!(non_numeric.identity(), "alsa-20:0");
+        assert_eq!(non_numeric.default_name(), "nt-20:0");
     }
 }

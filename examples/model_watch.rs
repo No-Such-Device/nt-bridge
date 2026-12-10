@@ -30,7 +30,7 @@ async fn main() -> anyhow::Result<()> {
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("no NT found"))?;
-    let (session, _guard) = platform::open(&nt, 0, SessionConfig::default())?;
+    let session = platform::open(&nt, 0, SessionConfig::default())?;
     let found = discovery::discover(&session, None, false).await;
     let f = found
         .first()

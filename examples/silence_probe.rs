@@ -30,7 +30,7 @@ async fn main() -> anyhow::Result<()> {
         write_gap: Duration::ZERO,
         ..SessionConfig::default()
     };
-    let (session, _guard) = platform::open(&nt, 0, cfg)?;
+    let session = platform::open(&nt, 0, cfg)?;
     let found = discovery::discover(&session, None, false).await;
     let f = found
         .first()

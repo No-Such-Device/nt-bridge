@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use nt_bridge::config::{self, Config};
 use nt_bridge::discovery::{self, Found};
 use nt_bridge::model::NtInfo;
-use nt_bridge::platform::{self, PortGuard, SetupEvent, UsbNt};
+use nt_bridge::platform::{self, SetupEvent, UsbNt};
 use nt_bridge::registry::{NtEntry, Registry};
 use nt_bridge::server::{self, ServeConfig};
 use nt_bridge::session::{Session, SessionConfig};
@@ -84,15 +84,11 @@ fn base_name(nt: &UsbNt, cfg: &Config) -> String {
 }
 
 /// Open an NT's port and find the NTs answering on it.
-async fn connect(
-    cli: &Cli,
-    cfg: &Config,
-    nt: &UsbNt,
-) -> anyhow::Result<(Session, PortGuard, Vec<Found>)> {
+async fn connect(cli: &Cli, cfg: &Config, nt: &UsbNt) -> anyhow::Result<(Session, Vec<Found>)> {
     let preferred = cli
         .sysex_id
         .or_else(|| cfg.nt(&nt.identity()).and_then(|c| c.sysex_id));
-    let (session, guard) = platform::open(nt, preferred.unwrap_or(0), SessionConfig::default())?;
+    let session = platform::open(nt, preferred.unwrap_or(0), SessionConfig::default())?;
     let found = match cli.sysex_id {
         Some(id) => discovery::probe(&session, id, Some(SessionConfig::default().reply_timeout))
             .await
@@ -103,11 +99,7 @@ async fn connect(
             discovery::discover(&session, preferred, all).await
         }
     };
-    Ok((session, guard, found))
-}
-
-fn supported(f: &Found) -> bool {
-    f.firmware.as_ref().is_some_and(|fw| fw.supported())
+    Ok((session, found))
 }
 
 async fn list(cli: &Cli, cfg: &Config) -> anyhow::Result<()> {
@@ -121,7 +113,7 @@ async fn list(cli: &Cli, cfg: &Config) -> anyhow::Result<()> {
         "NAME", "SERIAL", "DEVICE ID", "PORT", "SYSEX", "FIRMWARE"
     );
     for nt in nts {
-        let (_session, _guard, found) = connect(cli, cfg, &nt).await?;
+        let (_session, found) = connect(cli, cfg, &nt).await?;
         let several = found.len() > 1;
         let rows: Vec<Option<&Found>> = if found.is_empty() {
             vec![None]
@@ -143,7 +135,7 @@ async fn list(cli: &Cli, cfg: &Config) -> anyhow::Result<()> {
                 f.map_or("-", |f| f.version.as_str()),
                 match f {
                     None => "no reply",
-                    Some(f) if supported(f) => "supported",
+                    Some(f) if f.supported() => "supported",
                     Some(_) => "unsupported",
                 },
             );
@@ -179,10 +171,10 @@ async fn serve(
     // only once a run loop serves its notifications.
     let setup_changes = platform::watch();
     let registry = Arc::new(Registry::default());
-    let mut guards = HashMap::new();
+    let mut open_ports = HashMap::new();
     for nt in ports(cli, cfg)? {
-        if let Some((entry, guard)) = admit(cli, cfg, &nt, &registry, &tracker_cfg).await {
-            guards.insert(nt.identity(), (nt.input_id.clone(), guard));
+        if let Some(entry) = admit(cli, cfg, &nt, &registry, &tracker_cfg).await {
+            open_ports.insert(nt.identity(), nt.input_id.clone());
             registry.add(entry);
         }
     }
@@ -199,14 +191,14 @@ async fn serve(
     let watching = async {
         match setup_changes {
             Some(changes) => {
-                hotplug(cli, cfg, &registry, &tracker_cfg, changes, guards).await;
+                hotplug(cli, cfg, &registry, &tracker_cfg, changes, open_ports).await;
                 warn!(
                     "the MIDI setup watcher stopped: NTs plugged in or out are no longer followed"
                 );
             }
             None => warn!("no MIDI setup watcher: NTs are found at start only"),
         }
-        // The server runs on regardless; ports stay open with it.
+        // The server runs on regardless; each session owns its MIDI port.
         std::future::pending::<()>().await
     };
     tokio::select! {
@@ -223,9 +215,9 @@ async fn admit(
     nt: &UsbNt,
     registry: &Registry,
     tracker_cfg: &TrackerConfig,
-) -> Option<(NtEntry, PortGuard)> {
+) -> Option<NtEntry> {
     // One NT that cannot be opened must not stop the others.
-    let (session, guard, found) = match connect(cli, cfg, nt).await {
+    let (session, found) = match connect(cli, cfg, nt).await {
         Ok(c) => c,
         Err(e) => {
             warn!(port = %nt.port_name, identity = %nt.identity(), error = %e, "cannot open NT; skipped");
@@ -255,7 +247,7 @@ async fn admit(
         warn!(%name, %unique, "NT name already taken; using the serial");
         name = unique;
     }
-    let model = supported(f).then(|| {
+    let model = f.supported().then(|| {
         let info = NtInfo {
             name: name.clone(),
             identity: nt.identity(),
@@ -269,27 +261,26 @@ async fn admit(
         warn!(%name, firmware = %f.version, "firmware older than 1.21: listed as unsupported");
     }
     info!(%name, identity = %nt.identity(), sysex_id = f.sysex_id, firmware = %f.version, "serving NT");
-    let entry = NtEntry {
+    Some(NtEntry {
         name,
         identity: nt.identity(),
         port: nt.port_name.clone(),
         firmware: f.version.clone(),
         session,
         model,
-    };
-    Some((entry, guard))
+    })
 }
 
 /// How often an NT that is on USB but not yet served is tried again, and for
 /// how long: an NT's USB is up ~250 ms after it starts, but it answers SysEx
-/// only ~7 s later (spec §12).
+/// only ~7 s later.
 const RETRY_EVERY: Duration = Duration::from_secs(2);
 const RETRY_FOR: Duration = Duration::from_secs(30);
 
-/// Follow NTs being plugged in and out (spec §11). One that goes has its
-/// ports closed, so its session and tunnels see it absent; one that comes
-/// back gets new ports for the same session, and its tracker reads it in
-/// full; a new one is served like those found at start. Returns only if the
+/// Follow NTs being plugged in and out. One that goes has its session
+/// detached, so its session and tunnels see it absent; one that comes back
+/// gets new ports for the same session, and its tracker reads it in full;
+/// a new one is served like those found at start. Returns only if the
 /// watcher stops.
 async fn hotplug(
     cli: &Cli,
@@ -297,7 +288,7 @@ async fn hotplug(
     registry: &Registry,
     tracker_cfg: &TrackerConfig,
     mut changes: tokio::sync::mpsc::UnboundedReceiver<SetupEvent>,
-    mut guards: HashMap<String, (String, PortGuard)>,
+    mut open_ports: HashMap<String, String>,
 ) {
     let mut presence = platform::Presence::default();
     // NTs on USB but not served (yet): since when.
@@ -323,12 +314,15 @@ async fn hotplug(
         first = false;
         // Gone and back already: the old ports are dead whatever the list
         // says, even if it cannot be read now.
-        guards.retain(|identity, (input, _)| {
-            let bounced = bounced.contains(input);
-            if bounced {
+        open_ports.retain(|identity, input| {
+            let is_bounced = bounced.contains(input);
+            if is_bounced {
                 info!(%identity, "NT went away");
+                if let Some(entry) = registry.by_identity(identity) {
+                    entry.session.detach();
+                }
             }
-            !bounced
+            !is_bounced
         });
         let nts = match ports(cli, cfg) {
             Ok(listed) => presence.present(listed),
@@ -339,17 +333,20 @@ async fn hotplug(
         };
         let present: HashMap<String, &UsbNt> = nts.iter().map(|n| (n.identity(), n)).collect();
         debug!(nts = ?present.keys().collect::<Vec<_>>(), "MIDI setup checked");
-        guards.retain(|identity, _| {
+        open_ports.retain(|identity, _| {
             let here = present.contains_key(identity);
             if !here {
                 info!(%identity, "NT unplugged");
+                if let Some(entry) = registry.by_identity(identity) {
+                    entry.session.detach();
+                }
             }
             here
         });
         waiting.retain(|identity, _| present.contains_key(identity));
         for nt in &nts {
             let identity = nt.identity();
-            if guards.contains_key(&identity) {
+            if open_ports.contains_key(&identity) {
                 continue;
             }
             if bounced.contains(&nt.input_id) {
@@ -363,28 +360,26 @@ async fn hotplug(
                 // Given up until it is plugged in again.
                 continue;
             }
-            let guard = if let Some(entry) = registry.by_identity(&identity) {
+            let opened = if let Some(entry) = registry.by_identity(&identity) {
                 match platform::reopen(nt, &entry.session) {
-                    Ok(guard) => {
+                    Ok(()) => {
                         info!(name = %entry.name, %identity, "NT plugged in again");
-                        Some(guard)
+                        true
                     }
                     Err(e) => {
                         warn!(name = %entry.name, error = %e, "cannot reopen NT; trying again");
-                        None
+                        false
                     }
                 }
+            } else if let Some(entry) = admit(cli, cfg, nt, registry, tracker_cfg).await {
+                registry.add(entry);
+                true
             } else {
-                admit(cli, cfg, nt, registry, tracker_cfg)
-                    .await
-                    .map(|(entry, guard)| {
-                        registry.add(entry);
-                        guard
-                    })
+                false
             };
-            if let Some(guard) = guard {
+            if opened {
                 waiting.remove(&identity);
-                guards.insert(identity, (nt.input_id.clone(), guard));
+                open_ports.insert(identity, nt.input_id.clone());
             }
         }
     }

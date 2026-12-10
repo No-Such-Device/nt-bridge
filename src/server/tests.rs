@@ -2,6 +2,7 @@ use super::*;
 use axum::body::{Body, to_bytes};
 use axum::http::Request as HttpRequest;
 use axum::response::Response;
+use serde_json::json;
 use tower::ServiceExt;
 
 fn cfg(listen: &str, token: Option<&str>) -> ServeConfig {
@@ -364,5 +365,132 @@ async fn duplicate_host_and_authorization_headers_are_refused() {
     assert_eq!(
         app.oneshot(req).await.unwrap().status(),
         StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn nt_detail_returns_summary_and_guides_on_missing() {
+    let reg = crate::mcp::tests::registry(true);
+    let app = router(reg, &cfg("127.0.0.1:3848", None), CancellationToken::new());
+
+    let req = HttpRequest::get("/nts/nt-0077")
+        .header(header::HOST, "127.0.0.1:3848")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    let body = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["name"], "nt-0077");
+    assert_eq!(v["identity"], "11112-0077");
+    assert_eq!(v["sysex_id"], 0);
+    assert_eq!(v["preset"], "Huron");
+    assert_eq!(v["status"], "connected");
+
+    // Also resolvable by hardware identity.
+    let (status, by_id) = get(&app, "/nts/11112-0077", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(by_id["name"], "nt-0077");
+
+    // Missing NT returns structured 404 with valid options.
+    let (status, err) = get(&app, "/nts/nt-9999", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(err["code"], "not_found");
+    assert!(err["message"].as_str().unwrap().contains("nt-0077"));
+    assert_eq!(err["current"]["nts"][0]["name"], "nt-0077");
+}
+
+#[tokio::test]
+async fn fallbacks_and_non_ws_tunnel_return_structured_json_errors() {
+    let reg = crate::mcp::tests::registry(true);
+    let app = router(reg, &cfg("127.0.0.1:3848", None), CancellationToken::new());
+
+    // Unknown route -> structured JSON 404 listing available routes.
+    let (status, v) = get(&app, "/does-not-exist", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(v["code"], "not_found");
+    assert!(v["message"].as_str().unwrap().contains("/openapi.yaml"));
+
+    // Wrong HTTP method -> structured JSON 405.
+    let req = HttpRequest::post("/nts")
+        .header(header::HOST, "127.0.0.1:3848")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let body = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["code"], "method_not_allowed");
+
+    // Plain HTTP GET on /nts/{name}/midi -> 426 Upgrade Required (valid NT) or 404 (unknown NT).
+    let req = HttpRequest::get("/nts/nt-0077/midi")
+        .header(header::HOST, "127.0.0.1:3848")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::UPGRADE_REQUIRED);
+    assert_eq!(res.headers().get(header::UPGRADE).unwrap(), "websocket");
+    let body = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["code"], "upgrade_required");
+    assert!(v["message"].as_str().unwrap().contains("/nts/nt-0077"));
+
+    let (status, v) = get(&app, "/nts/nt-9999/midi", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(v["code"], "not_found");
+}
+
+#[tokio::test]
+async fn openapi_endpoints_serve_yaml_and_json_and_respect_auth() {
+    let reg = crate::mcp::tests::registry(true);
+    let app = router(
+        reg.clone(),
+        &cfg("127.0.0.1:3848", None),
+        CancellationToken::new(),
+    );
+
+    let req = HttpRequest::get("/openapi.yaml")
+        .header(header::HOST, "127.0.0.1:3848")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(
+        res.headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("application/yaml")
+    );
+    let yaml =
+        String::from_utf8(to_bytes(res.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+    assert_eq!(yaml, crate::openapi::yaml());
+
+    let (status, doc) = get(&app, "/openapi.json", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(doc, crate::openapi::document());
+
+    // Bearer token protects /openapi.yaml and /openapi.json like every other route.
+    let guarded = router(
+        reg,
+        &cfg("0.0.0.0:3848", Some("s3cret")),
+        CancellationToken::new(),
+    );
+    assert_eq!(
+        get(&guarded, "/openapi.yaml", None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        get(&guarded, "/openapi.json", None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        get(&guarded, "/openapi.json", Some("s3cret")).await.0,
+        StatusCode::OK
     );
 }

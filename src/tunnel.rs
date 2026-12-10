@@ -5,14 +5,15 @@
 
 use crate::codec::{self, MidiFrame, MidiMessage};
 use crate::registry::Registry;
+use crate::server::ApiError;
 use crate::session::{Health, Priority, Reply, Request, Session, SessionError};
 use crate::tracker::{ModelHandle, tunnel_scope};
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use serde_json::json;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,23 +24,23 @@ use tracing::{debug, info, warn};
 /// The largest incoming message a tunnel client may send (1 MiB: covers tuning
 /// files and SD upload chunks with wide headroom; outgoing SD downloads are
 /// unrestricted by this receive limit).
-const MAX_CLIENT_MESSAGE: usize = 1 << 20;
+pub(crate) const MAX_CLIENT_MESSAGE: usize = 1 << 20;
 /// Maximum concurrent WebSocket tunnel clients served at once.
 pub(crate) const MAX_CLIENTS: usize = 16;
 /// What may wait to be sent to one client before it is closed as too slow.
 /// One oversized message (an SD download > QUEUE_BYTES) may wait alongside
 /// normal traffic up to these limits.
-const QUEUE_MESSAGES: usize = 1000;
-const QUEUE_BYTES: usize = 16 << 20;
+pub(crate) const QUEUE_MESSAGES: usize = 1000;
+pub(crate) const QUEUE_BYTES: usize = 16 << 20;
 /// Requests from one client sent on but not yet answered; at either limit
 /// the Bridge stops reading from the client until replies come.
-const IN_FLIGHT: usize = 1000;
-const IN_FLIGHT_BYTES: usize = 4 << 20;
+pub(crate) const IN_FLIGHT: usize = 1000;
+pub(crate) const IN_FLIGHT_BYTES: usize = 4 << 20;
 /// How long a close frame may take to go to a client that is not reading.
 const CLOSE_WAIT: Duration = Duration::from_secs(1);
 
 /// WebSocket close codes.
-mod close {
+pub(crate) mod close {
     /// The Bridge is shutting down.
     pub const GOING_AWAY: u16 = 1001;
     /// A client sent a non-binary (text) frame.
@@ -66,19 +67,41 @@ impl TunnelContext {
 
 /// `GET /nts/{name}/midi`.
 pub(crate) async fn handler(
-    ws: WebSocketUpgrade,
     Path(name): Path<String>,
     State(registry): State<Arc<Registry>>,
     Extension(ctx): Extension<TunnelContext>,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     let entry = match registry.find(Some(&name)) {
         Ok(e) => e,
-        Err(e) => return (StatusCode::NOT_FOUND, Json(e.to_json())).into_response(),
+        Err(e) => return (StatusCode::NOT_FOUND, Json(ApiError::from(e))).into_response(),
+    };
+    let ws = match ws {
+        Ok(ws) => ws,
+        Err(_) => {
+            return (
+                StatusCode::UPGRADE_REQUIRED,
+                [(header::UPGRADE, "websocket")],
+                Json(ApiError::new(
+                    "upgrade_required",
+                    format!(
+                        "this endpoint requires a WebSocket upgrade (ws://.../nts/{}/midi); for NT status over HTTP use GET /nts/{}",
+                        entry.name, entry.name
+                    ),
+                )),
+            )
+                .into_response();
+        }
     };
     let Ok(permit) = ctx.limit.try_acquire_owned() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "code": "busy", "message": "too many tunnel clients connected" })),
+            Json(ApiError::new(
+                "busy",
+                format!(
+                    "too many tunnel clients connected (limit {MAX_CLIENTS}); close an existing tunnel and retry"
+                ),
+            )),
         )
             .into_response();
     };

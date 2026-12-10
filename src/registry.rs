@@ -4,17 +4,59 @@ use crate::model::NtModel;
 use crate::session::{Health, Session};
 use crate::tracker::ModelHandle;
 use crate::view::{ToolError, code};
+use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// Connection and support status of a disting NT served by this Bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NtStatus {
+    /// Connected and answering MIDI requests.
     Connected,
+    /// Disconnected (unplugged or rebooting); its name and last model are retained.
     Absent,
+    /// Connected on USB but not answering SysEx requests.
     Unresponsive,
+    /// Firmware older than 1.21: no model or MCP tools, tunnel pass-through only.
     Unsupported,
+}
+
+/// Compact NT entry returned by `GET /nts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct NtListItem {
+    /// Bridge-assigned name (e.g. `"nt-0077"` or configured alias).
+    pub name: String,
+    /// Stable hardware identity: USB serial number, or 8-hex-digit CoreMIDI device ID.
+    pub identity: String,
+    /// Firmware version string reported by the module.
+    pub firmware: String,
+    /// Current connection/support status.
+    pub status: NtStatus,
+}
+
+/// Detailed NT summary returned by `GET /nts/{name}` and the `list_nts` MCP tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct NtDetail {
+    /// Bridge-assigned name (e.g. `"nt-0077"` or configured alias).
+    pub name: String,
+    /// Stable hardware identity: USB serial number, or 8-hex-digit CoreMIDI device ID.
+    pub identity: String,
+    /// Host MIDI port name.
+    pub port: String,
+    /// Current MIDI SysEx device ID (0–126).
+    pub sysex_id: u8,
+    /// Firmware version string reported by the module.
+    pub firmware: String,
+    /// Current connection/support status.
+    pub status: NtStatus,
+    /// Current model revision counter; omitted until the initial read completes or for unsupported firmware.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    /// Name of the active preset; omitted until the initial read completes or for unsupported firmware.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
 }
 
 pub struct NtEntry {
@@ -40,20 +82,31 @@ impl NtEntry {
         }
     }
 
-    pub fn summary(&self) -> Value {
-        let mut v = json!({
-            "name": self.name,
-            "identity": self.identity,
-            "port": self.port,
-            "sysex_id": self.session.sysex_id(),
-            "firmware": self.firmware,
-            "status": self.status(),
-        });
-        if let Some(m) = self.model.as_ref().and_then(ModelHandle::current) {
-            v["revision"] = json!(m.revision);
-            v["preset"] = json!(m.preset.name);
+    pub fn list_item(&self) -> NtListItem {
+        NtListItem {
+            name: self.name.clone(),
+            identity: self.identity.clone(),
+            firmware: self.firmware.clone(),
+            status: self.status(),
         }
-        v
+    }
+
+    pub fn detail(&self) -> NtDetail {
+        let model = self.model.as_ref().and_then(ModelHandle::current);
+        NtDetail {
+            name: self.name.clone(),
+            identity: self.identity.clone(),
+            port: self.port.clone(),
+            sysex_id: self.session.sysex_id(),
+            firmware: self.firmware.clone(),
+            status: self.status(),
+            revision: model.as_ref().map(|m| m.revision),
+            preset: model.as_ref().map(|m| m.preset.name.clone()),
+        }
+    }
+
+    pub fn summary(&self) -> Value {
+        serde_json::to_value(self.detail()).expect("NtDetail serializes")
     }
 
     /// The tracker handle for a supported NT (even while its initial read is

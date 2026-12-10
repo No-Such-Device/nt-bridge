@@ -51,7 +51,7 @@ impl Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Serve the NTs over MCP (/mcp) and HTTP (/nts), in the foreground.
+    /// Serve the NTs over MCP (/mcp), REST (/nts), and WebSocket (/nts/{name}/midi), in the foreground.
     Serve {
         /// Address to listen on. Default 127.0.0.1:3848.
         #[arg(long)]
@@ -63,6 +63,12 @@ enum Command {
     },
     /// List the NTs connected to this machine.
     List,
+    /// Emit the REST API's OpenAPI 3.1.0 specification from the code.
+    Openapi {
+        /// Emit JSON instead of YAML.
+        #[arg(long)]
+        json: bool,
+    },
     /// Print the Bridge's version.
     Version,
 }
@@ -205,15 +211,30 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| default_level.into()),
         )
         .init();
+    match &cli.command {
+        Command::Openapi { json } => {
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&nt_bridge::openapi::document())?
+                );
+            } else {
+                print!("{}", nt_bridge::openapi::yaml());
+            }
+            return Ok(());
+        }
+        Command::Version => {
+            println!("nt-bridge {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        _ => {}
+    }
     let cfg = Config::load(cli.config.as_deref())?;
     match &cli.command {
         Command::Serve { listen, token_file } => {
             serve(&cli, &cfg, *listen, token_file.clone()).await
         }
         Command::List => list(&cli, &cfg).await,
-        Command::Version => {
-            println!("nt-bridge {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
-        }
+        Command::Openapi { .. } | Command::Version => unreachable!(),
     }
 }

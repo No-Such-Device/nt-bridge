@@ -1,22 +1,65 @@
-//! HTTP server: `/mcp` (Streamable HTTP via rmcp), `/nts`, and the
-//! `/nts/{name}/midi` WebSocket tunnel, behind optional bearer-token auth.
+//! HTTP server: `/nts`, `/nts/{name}`, `/nts/{name}/midi` (WebSocket tunnel),
+//! `/mcp` (Streamable HTTP via rmcp), and `/openapi.yaml` / `/openapi.json`,
+//! behind optional bearer-token auth and loopback Host/Origin guards.
 
 use crate::mcp::NtMcp;
-use crate::registry::Registry;
-use axum::extract::{Request, State};
-use axum::http::{StatusCode, header};
+use crate::registry::{NtDetail, NtListItem, Registry};
+use crate::view::ToolError;
+use axum::extract::{Path, Request, State};
+use axum::http::{Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
-use serde_json::{Value, json};
+use schemars::JsonSchema;
+use serde::Serialize;
+use serde_json::Value;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:3848";
+
+pub(crate) const ROUTE_NTS: &str = "/nts";
+pub(crate) const ROUTE_NT: &str = "/nts/{name}";
+pub(crate) const ROUTE_NT_MIDI: &str = "/nts/{name}/midi";
+pub(crate) const ROUTE_MCP: &str = "/mcp";
+pub(crate) const ROUTE_OPENAPI_YAML: &str = "/openapi.yaml";
+pub(crate) const ROUTE_OPENAPI_JSON: &str = "/openapi.json";
+
+/// Structured error body returned by all REST endpoints and HTTP guards.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct ApiError {
+    /// Machine-readable error code (e.g. `unauthorized`, `forbidden`, `not_found`, `method_not_allowed`, `upgrade_required`, `busy`).
+    pub code: String,
+    /// Human- and agent-readable explanation with corrective guidance.
+    pub message: String,
+    /// Optional structured context showing current valid values or state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<Value>,
+}
+
+impl ApiError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        ApiError {
+            code: code.into(),
+            message: message.into(),
+            current: None,
+        }
+    }
+}
+
+impl From<ToolError> for ApiError {
+    fn from(e: ToolError) -> Self {
+        ApiError {
+            code: e.code.to_string(),
+            message: e.message,
+            current: e.current,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ServeConfig {
@@ -101,7 +144,10 @@ async fn auth(State(token): State<Arc<str>>, req: Request, next: Next) -> Respon
     (
         StatusCode::UNAUTHORIZED,
         [(header::WWW_AUTHENTICATE, "Bearer")],
-        Json(json!({ "code": "unauthorized", "message": "missing or wrong bearer token" })),
+        Json(ApiError::new(
+            "unauthorized",
+            "missing or wrong bearer token; send `Authorization: Bearer <token>`",
+        )),
     )
         .into_response()
 }
@@ -143,28 +189,66 @@ async fn loopback_only(req: Request, next: Next) -> Response {
     }
     (
         StatusCode::FORBIDDEN,
-        Json(json!({
-            "code": "forbidden",
-            "message": "on loopback the Bridge takes only loopback Host names and no browser Origin",
-        })),
+        Json(ApiError::new(
+            "forbidden",
+            "on loopback the Bridge takes only loopback Host names and no browser Origin",
+        )),
     )
         .into_response()
 }
 
-async fn nts(State(registry): State<Arc<Registry>>) -> Json<Value> {
-    let list: Vec<Value> = registry
-        .all()
-        .iter()
-        .map(|n| {
-            json!({
-                "name": n.name,
-                "identity": n.identity,
-                "firmware": n.firmware,
-                "status": n.status(),
-            })
-        })
-        .collect();
-    Json(json!(list))
+async fn nts(State(registry): State<Arc<Registry>>) -> impl IntoResponse {
+    let list: Vec<NtListItem> = registry.all().iter().map(|n| n.list_item()).collect();
+    ([(header::CACHE_CONTROL, "no-store")], Json(list))
+}
+
+async fn nt_detail(Path(name): Path<String>, State(registry): State<Arc<Registry>>) -> Response {
+    match registry.find(Some(&name)) {
+        Ok(entry) => {
+            let detail: NtDetail = entry.detail();
+            ([(header::CACHE_CONTROL, "no-store")], Json(detail)).into_response()
+        }
+        Err(e) => (StatusCode::NOT_FOUND, Json(ApiError::from(e))).into_response(),
+    }
+}
+
+async fn openapi_yaml() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "application/yaml; charset=utf-8")],
+        crate::openapi::yaml(),
+    )
+}
+
+async fn openapi_json() -> impl IntoResponse {
+    Json(crate::openapi::document())
+}
+
+async fn not_found(method: Method, uri: Uri) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(ApiError::new(
+            "not_found",
+            format!(
+                "no route for {method} {}; available routes: GET {ROUTE_NTS}, GET {ROUTE_NT}, GET {ROUTE_NT_MIDI} (WebSocket), {ROUTE_MCP}, GET {ROUTE_OPENAPI_YAML}, GET {ROUTE_OPENAPI_JSON}",
+                uri.path()
+            ),
+        )),
+    )
+        .into_response()
+}
+
+async fn method_not_allowed(method: Method, uri: Uri) -> Response {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        Json(ApiError::new(
+            "method_not_allowed",
+            format!(
+                "{method} is not allowed on {}; see GET {ROUTE_OPENAPI_YAML} for supported methods",
+                uri.path()
+            ),
+        )),
+    )
+        .into_response()
 }
 
 pub(crate) fn router(
@@ -194,13 +278,18 @@ pub(crate) fn router(
     );
     let tunnel_ctx = crate::tunnel::TunnelContext::new(cancel);
     let mut app = Router::new()
-        .route("/nts", get(nts))
+        .route(ROUTE_NTS, get(nts))
+        .route(ROUTE_NT, get(nt_detail))
         .route(
-            "/nts/{name}/midi",
+            ROUTE_NT_MIDI,
             get(crate::tunnel::handler).layer(axum::Extension(tunnel_ctx)),
         )
+        .route(ROUTE_OPENAPI_YAML, get(openapi_yaml))
+        .route(ROUTE_OPENAPI_JSON, get(openapi_json))
         .with_state(registry)
-        .route_service("/mcp", mcp);
+        .route_service(ROUTE_MCP, mcp)
+        .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed);
     if cfg.listen.ip().is_loopback() {
         app = app.layer(axum::middleware::from_fn(loopback_only));
     }
@@ -223,7 +312,11 @@ pub async fn serve(
     let listener = tokio::net::TcpListener::bind(cfg.listen)
         .await
         .map_err(|e| anyhow::anyhow!("cannot listen on {}: {e}", cfg.listen))?;
-    tracing::info!(listen = %cfg.listen, auth = cfg.token.is_some(), "serving /mcp and /nts");
+    tracing::info!(
+        listen = %cfg.listen,
+        auth = cfg.token.is_some(),
+        "serving {ROUTE_MCP}, {ROUTE_NTS}, and {ROUTE_OPENAPI_YAML}"
+    );
     axum::serve(listener, app)
         .with_graceful_shutdown(async move { cancel.cancelled().await })
         .await?;

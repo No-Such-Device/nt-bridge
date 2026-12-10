@@ -8,7 +8,9 @@ Expert Sleepers disting NT modules and makes them usable from elsewhere:
   them back; manage SD files, take screenshots, install plug-ins.
 - **nt_helper on another machine** over a SysEx tunnel: a WebSocket per NT at
   `/nts/{name}/midi`, carrying MIDI as if over USB.
-- **Discovery** at `/nts`: the NTs served and their status.
+- **Discovery & OpenAPI** at `/nts`, `/nts/{name}`, and `/openapi.yaml`
+  (`/openapi.json`): the NTs served, their status, and the machine-readable
+  OpenAPI 3.1 specification emitted directly from the code.
 
 Several clients can use one NT at once. The Bridge stays silent on USB when
 idle (so USB traffic does not bleed into the NT's analog outputs) and keeps
@@ -39,6 +41,7 @@ The binary is `target/release/nt-bridge`.
 ```sh
 nt-bridge list     # the NTs on USB: name, serial, SysEx ID, firmware
 nt-bridge serve    # serve them on 127.0.0.1:3848 until Ctrl-C or SIGTERM
+nt-bridge openapi  # emit openapi.yaml from the code (add --json for JSON)
 ```
 
 `serve` follows NTs that are unplugged, rebooted or plugged in while it runs.

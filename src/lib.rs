@@ -8,6 +8,7 @@ pub mod edit;
 pub mod hotplug;
 pub(crate) mod mcp;
 pub mod model;
+pub mod openapi;
 pub(crate) mod ops;
 pub mod platform;
 pub mod protocol;

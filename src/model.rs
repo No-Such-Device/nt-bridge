@@ -268,47 +268,74 @@ fn diff_slot(slot: usize, a: &Slot, b: &Slot, renamed: &[(&str, &str)], out: &mu
             name: b.name.clone(),
         });
     }
-    for (p, (va, vb)) in a.values.iter().zip(&b.values).enumerate() {
-        if va != vb {
+    // Values, strings and mappings are compared by number only while the
+    // numbers still mean the same parameters: the same names, or new ones
+    // appended. A re-specify may renumber and rename (Mixer Stereo puts new
+    // sends ahead of its channels), so otherwise the slot_changed above is
+    // the whole report and the client re-reads the slot.
+    let before = old_numbers(a, b);
+    let pairs = || {
+        before
+            .iter()
+            .enumerate()
+            .filter_map(|(n, o)| o.map(|o| (o, n as u16)))
+    };
+    for (o, n) in pairs() {
+        let (va, vb) = (a.values.get(o as usize), b.values.get(n as usize));
+        if let (Some(va), Some(vb)) = (va, vb)
+            && va != vb
+        {
             out.push(Change::ValueChanged {
                 slot,
-                parameter: p as u16,
+                parameter: n,
                 old: *va,
                 new: *vb,
             });
         }
     }
-    let keys: std::collections::BTreeSet<u16> = a
-        .value_strings
-        .keys()
-        .chain(b.value_strings.keys())
-        .copied()
-        .collect();
-    for parameter in keys {
-        let (x, y) = (
-            a.value_strings.get(&parameter),
-            b.value_strings.get(&parameter),
-        );
+    for (o, n) in pairs() {
+        let (x, y) = (a.value_strings.get(&o), b.value_strings.get(&n));
         if x != y {
             out.push(Change::ValueStringChanged {
                 slot,
-                parameter,
+                parameter: n,
                 old: x.cloned(),
                 new: y.cloned(),
             });
         }
     }
-    let keys: std::collections::BTreeSet<u16> = a
-        .mappings
-        .keys()
-        .chain(b.mappings.keys())
-        .copied()
-        .collect();
-    for parameter in keys {
-        if a.mappings.get(&parameter) != b.mappings.get(&parameter) {
-            out.push(Change::MappingChanged { slot, parameter });
+    for (o, n) in pairs() {
+        if a.mappings.get(&o) != b.mappings.get(&n) {
+            out.push(Change::MappingChanged { slot, parameter: n });
         }
     }
+}
+
+/// For each parameter of `b`, its number in `a`: the same number while it
+/// still means the same parameter, else none. Numbers hold when only names
+/// changed (a text parameter renames the parameters it heads), and when new
+/// parameters were appended. A re-specify can renumber (Mixer Stereo puts
+/// new sends ahead of its channels), and a new program in Lua Script or
+/// Three Pot brings another parameter list.
+fn old_numbers(a: &Slot, b: &Slot) -> Vec<Option<u16>> {
+    fn names(s: &Slot) -> Vec<&str> {
+        s.shape
+            .parameters
+            .iter()
+            .map(|p| p.info.name.as_str())
+            .collect()
+    }
+    let (na, nb) = (names(a), names(b));
+    let count = b.values.len().max(nb.len());
+    let had = a.values.len().max(na.len());
+    let common = na.len().min(nb.len());
+    let renamed_only = a.specifications == b.specifications
+        && na.len() == nb.len()
+        && !crate::reader::has_dynamic_shape(&b.guid);
+    if !renamed_only && na[..common] != nb[..common] {
+        return vec![None; count];
+    }
+    (0..count).map(|n| (n < had).then_some(n as u16)).collect()
 }
 
 /// Bounded event history (spec §5.4).
@@ -590,6 +617,97 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c, Change::SlotChanged { slot: 0, .. }))
         );
+    }
+
+    /// A slot with these parameter names and values.
+    fn named_slot(params: &[(&str, i32)]) -> Slot {
+        let mut s = slot("mix2", &params.iter().map(|p| p.1).collect::<Vec<_>>());
+        s.shape = Arc::new(AlgorithmShape {
+            parameters: params
+                .iter()
+                .enumerate()
+                .map(|(n, (name, _))| Parameter {
+                    info: ParamInfo {
+                        number: n as u16,
+                        name: name.to_string(),
+                        min: -1000,
+                        max: 1000,
+                        default: 0,
+                        unit: 0,
+                        power_of_ten: 0,
+                        io_flags: 0,
+                    },
+                    enums: vec![],
+                })
+                .collect(),
+            pages: vec![],
+            output_mode_links: BTreeMap::new(),
+        });
+        s
+    }
+
+    #[test]
+    fn a_renumbered_slot_is_reported_as_a_slot_change_only() {
+        // Mixer Stereo with no sends, then with one: the send comes first,
+        // so every number after it now means another parameter.
+        let a = preset(vec![named_slot(&[("Gain", -700), ("Pan", 5)])]);
+        let mut b = preset(vec![named_slot(&[
+            ("1:Destination", 13),
+            ("Gain", -700),
+            ("Pan", 6),
+        ])]);
+        b.slots[0].specifications = vec![1];
+        let d = diff(&a, &b);
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert!(matches!(d[0], Change::SlotChanged { slot: 0, .. }));
+        // New parameters appended keep the old numbers' meaning.
+        let mut c = preset(vec![named_slot(&[("Gain", -600), ("Pan", 5), ("Gain", 0)])]);
+        c.slots[0].specifications = vec![2];
+        let d = diff(&a, &c);
+        assert_eq!(d.len(), 2, "{d:?}");
+        assert_eq!(
+            d[1],
+            Change::ValueChanged {
+                slot: 0,
+                parameter: 0,
+                old: Value {
+                    raw: -700,
+                    disabled: false
+                },
+                new: Value {
+                    raw: -600,
+                    disabled: false
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn a_renamed_channel_keeps_its_parameter_numbers() {
+        // Naming a mixer channel renames its parameters, numbers unchanged.
+        let a = preset(vec![named_slot(&[("1:Gain", -700), ("1:Name", 0)])]);
+        let mut b = preset(vec![named_slot(&[("Kick:Gain", -600), ("Kick:Name", 0)])]);
+        b.slots[0].value_strings.insert(1, "Kick".into());
+        let d = diff(&a, &b);
+        assert!(matches!(d[0], Change::SlotChanged { slot: 0, .. }), "{d:?}");
+        assert!(d.contains(&Change::ValueChanged {
+            slot: 0,
+            parameter: 0,
+            old: Value {
+                raw: -700,
+                disabled: false
+            },
+            new: Value {
+                raw: -600,
+                disabled: false
+            },
+        }));
+        assert!(d.contains(&Change::ValueStringChanged {
+            slot: 0,
+            parameter: 1,
+            old: None,
+            new: Some("Kick".into()),
+        }));
     }
 
     #[test]

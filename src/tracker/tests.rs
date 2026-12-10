@@ -531,13 +531,26 @@ fn reply(sim: &Sim, cmd: u8, p: &[u8]) -> Option<Vec<u8>> {
             out.extend(encode16(slot(p[0] as usize)?.params.len() as i32));
         }
         0x43 => {
-            let sp = slot(p[0] as usize)?.params.get(param(p))?;
+            let s = slot(p[0] as usize)?;
+            let sp = s.params.get(param(p))?;
             out.extend(&p[..4]);
             out.extend(encode16(0));
             out.extend(encode16(sp.max));
             out.extend(encode16(0));
             out.push(sp.unit);
-            out.extend(sp.name.as_bytes());
+            // As Mixer Stereo: a channel's name replaces its "1:" prefix.
+            let label = s
+                .params
+                .iter()
+                .position(|q| q.unit == crate::protocol::unit::TEXT_INPUT)
+                .and_then(|n| s.strings.iter().find(|(i, _)| *i == n))
+                .map(|(_, t)| t.trim())
+                .filter(|t| !t.is_empty());
+            let name = match (label, sp.name.strip_prefix("1:")) {
+                (Some(l), Some(rest)) => format!("{l}:{rest}"),
+                _ => sp.name.to_string(),
+            };
+            out.extend(name.as_bytes());
             // Bus parameters say whether they read or write.
             let io = match (sp.enums == [BUSES], sp.name.contains("Output")) {
                 (false, _) => 0,
@@ -1641,6 +1654,93 @@ async fn scaled_values_and_text_parameters() {
         h.current().unwrap().preset.slots[0].value_strings[&2],
         "Kick bus"
     );
+}
+
+/// A mixer-like slot: a channel whose name renames its parameters.
+fn channel_slot(label: Option<&'static str>) -> SimSlot {
+    let p = |name, unit| SimParam {
+        name,
+        max: 1000,
+        unit,
+        enums: vec![],
+    };
+    SimSlot {
+        guid: "mix2",
+        name: "Mixer Stereo",
+        params: vec![
+            p("1:Gain", 0),
+            p("1:Name", crate::protocol::unit::TEXT_INPUT),
+        ],
+        values: vec![0, 0],
+        mapped: vec![],
+        strings: label.map(|l| vec![(1, l)]).unwrap_or_default(),
+        extra: SlotExtra::default(),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_channel_name_renames_its_parameters_in_that_slot_only() {
+    let sim = sim_with(vec![channel_slot(Some("Kick")), channel_slot(None)]);
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    let names = |slot: usize| -> Vec<String> {
+        h.current().unwrap().preset.slots[slot]
+            .shape
+            .parameters
+            .iter()
+            .map(|p| p.info.name.clone())
+            .collect()
+    };
+    // Same algorithm and specifications, each slot its own names.
+    assert_eq!(names(0), ["Kick:Gain", "Kick:Name"]);
+    assert_eq!(names(1), ["1:Gain", "1:Name"]);
+    // Naming a channel through the Bridge.
+    let r = edit(&h, None, set(1, 1, ValueSpec::Text("Snare".into())))
+        .await
+        .unwrap();
+    assert_eq!(r["name"], "Snare:Name");
+    assert_eq!(names(1), ["Snare:Gain", "Snare:Name"]);
+    let by_name = ParamRef {
+        name: Some("snare:gain".into()),
+        ..ParamRef::default()
+    };
+    let r = edit(
+        &h,
+        None,
+        Edit::SetParameter {
+            slot: 1,
+            parameter: by_name,
+            value: ValueSpec::Raw(5),
+            expect_value: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["parameter"], 0);
+    // And from the front panel, seen by a sweep.
+    let rev = h.current().unwrap().revision;
+    sim.lock().unwrap().slots[0].strings = vec![(1, "Hat")];
+    sleep(Duration::from_secs(70)).await;
+    assert_eq!(names(0), ["Hat:Gain", "Hat:Name"]);
+    let events = h.changes_since(rev).events;
+    assert!(
+        events.iter().any(|e| matches!(
+            &e.change,
+            Change::ValueStringChanged { slot: 0, parameter: 1, new: Some(t), .. } if t == "Hat"
+        )),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.change, Change::SlotChanged { slot: 0, .. })),
+        "{events:?}"
+    );
+    // And through the tunnel (nt_helper), read back at once.
+    sim.lock().unwrap().slots[1].strings = vec![(1, "Tom")];
+    h.tunnel_wrote(0x53, b"\x01\x00\x00\x01Tom\0");
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(names(1), ["Tom:Gain", "Tom:Name"]);
 }
 
 #[tokio::test(start_paused = true)]

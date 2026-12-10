@@ -147,7 +147,11 @@ impl Tracker {
                         reshaped = true;
                         continue;
                     }
-                    sl.value_strings = reader.value_strings(slot, &sl.shape).await?;
+                    let strings = reader.value_strings(slot, &sl.shape).await?;
+                    sl.shape = reader
+                        .shape_after_strings(slot, &sl.shape, &sl.value_strings, &strings)
+                        .await?;
+                    sl.value_strings = strings;
                     sl.values = values;
                 }
                 Scope::Header(slot) if !swept => {

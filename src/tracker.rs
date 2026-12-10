@@ -703,8 +703,8 @@ impl Tracker {
         self.cache.clear();
         for (s, slot) in slots.iter_mut().enumerate() {
             let key = (slot.guid.clone(), slot.specifications.clone());
-            if let Some(shape) = self.cache.get(&key) {
-                slot.shape = shape.clone();
+            if let Some(shape) = self.cache.get(&key).cloned() {
+                slot.shape = reader.own_names(s as u8, &shape).await?;
                 continue;
             }
             slot.shape = reader.refresh_enums(s as u8, &slot.shape).await?;
@@ -755,6 +755,9 @@ impl Tracker {
             self.cache.remove(&(header.guid.clone(), specs));
             return self.read_slot(reader, s, header).await.map(Some);
         }
+        let shape = reader
+            .shape_after_strings(s, &prev.shape, &prev.value_strings, &value_strings)
+            .await?;
         let mappings = if structure {
             // Nearly all of a structure check is these reads.
             match reader
@@ -772,7 +775,7 @@ impl Tracker {
             name: header.name,
             specifications: specs,
             style: header.style,
-            shape: prev.shape.clone(),
+            shape,
             values,
             value_strings,
             mappings,

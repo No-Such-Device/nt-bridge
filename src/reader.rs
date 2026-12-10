@@ -27,6 +27,18 @@ pub fn has_dynamic_shape(guid: &str) -> bool {
     matches!(guid, "lua " | "spin")
 }
 
+/// Whether a shape's parameter names can differ between slots of one
+/// algorithm, and change while it runs: a text parameter renames the
+/// parameters it heads. Naming a Mixer Stereo channel "Kick" turns "1:Gain"
+/// into "Kick:Gain" (checked 2026-12-09, fw 1.21.0beta; its page stays
+/// "Channel 1").
+pub fn names_follow_text(shape: &AlgorithmShape) -> bool {
+    shape
+        .parameters
+        .iter()
+        .any(|p| p.info.unit == unit::TEXT_INPUT)
+}
+
 /// The parameter that loads a program into a dynamic-shape algorithm.
 pub const PROGRAM_PARAMETER: &str = "Program";
 
@@ -263,8 +275,8 @@ impl<'a> Reader<'a> {
             header.specifications.clone().unwrap_or_default(),
         );
         let cacheable = !has_dynamic_shape(&header.guid);
-        if cacheable && let Some(s) = cache.get(&key) {
-            return Ok(s.clone());
+        if cacheable && let Some(s) = cache.get(&key).cloned() {
+            return self.own_names(slot, &s).await;
         }
         let n = self
             .decode(0x42, &[slot], protocol::parameter_count)
@@ -310,6 +322,66 @@ impl<'a> Reader<'a> {
             cache.insert(key, shape.clone());
         }
         Ok(shape)
+    }
+
+    /// `shape` with this slot's own parameter names, read again (`0x43`)
+    /// where text parameters can rename them (`names_follow_text`). The same
+    /// shape if they are unchanged.
+    pub async fn own_names(
+        &self,
+        slot: u8,
+        shape: &Arc<AlgorithmShape>,
+    ) -> Result<Arc<AlgorithmShape>, ReadError> {
+        if !names_follow_text(shape) {
+            return Ok(shape.clone());
+        }
+        let mut names = Vec::with_capacity(shape.parameters.len());
+        for p in &shape.parameters {
+            let info = self
+                .decode(
+                    0x43,
+                    &Self::slot_param(slot, p.info.number),
+                    protocol::param_info,
+                )
+                .await?;
+            if info.number != p.info.number {
+                return Err(ReadError::Malformed(0x43));
+            }
+            names.push(info.name);
+        }
+        if names
+            .iter()
+            .zip(&shape.parameters)
+            .all(|(n, p)| *n == p.info.name)
+        {
+            return Ok(shape.clone());
+        }
+        let mut new = (**shape).clone();
+        for (p, n) in new.parameters.iter_mut().zip(names) {
+            p.info.name = n;
+        }
+        Ok(Arc::new(new))
+    }
+
+    /// `shape` once the slot's value strings went from `old` to `new`: with
+    /// its names read again if a text parameter changed, as that renames
+    /// the parameters it heads. Every path that reads value strings (a sweep,
+    /// an edit, a tunnel write's read-back) goes through here.
+    pub async fn shape_after_strings(
+        &self,
+        slot: u8,
+        shape: &Arc<AlgorithmShape>,
+        old: &BTreeMap<u16, String>,
+        new: &BTreeMap<u16, String>,
+    ) -> Result<Arc<AlgorithmShape>, ReadError> {
+        let renamed = shape.parameters.iter().any(|p| {
+            p.info.unit == unit::TEXT_INPUT && old.get(&p.info.number) != new.get(&p.info.number)
+        });
+        if renamed {
+            self.own_names(slot, shape).await
+        } else {
+            Ok(shape.clone())
+        }
     }
 
     /// `shape` with its enum strings read again (a bus rename changes the

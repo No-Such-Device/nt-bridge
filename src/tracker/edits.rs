@@ -643,10 +643,20 @@ impl Tracker {
                     .value_strings(slot8, &shape)
                     .await
                     .map_err(read_err)?;
+                let named = reader
+                    .shape_after_strings(
+                        slot8,
+                        &shape,
+                        &self.model_ref()?.preset.slots[slot].value_strings,
+                        &strings,
+                    )
+                    .await
+                    .map_err(read_err)?;
                 let model = self.model_ref()?;
                 let mut new = model.preset.clone();
                 new.slots[slot].values = values;
                 new.slots[slot].value_strings = strings;
+                new.slots[slot].shape = named;
                 self.commit(new, source)
             }
         };
@@ -678,7 +688,8 @@ impl Tracker {
         let mut out = json!({
             "slot": slot,
             "parameter": n,
-            "name": p.info.name,
+            // As the NT now names it: text can rename it.
+            "name": s.shape.parameters[n as usize].info.name,
             "value": held.map(|v| v.raw),
             "display": display,
             "side_effects": changes_json(&side_effects),

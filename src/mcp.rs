@@ -1030,7 +1030,7 @@ impl NtMcp {
     }
 
     #[tool(
-        description = "Change a slot's specifications (e.g. channel count) in place. Existing parameters keep their numbers, values and mappings; new ones are appended."
+        description = "Change a slot's specifications (e.g. channel count) in place. Existing parameters keep their values and mappings, but the NT may renumber them (Mixer Stereo puts new sends ahead of its channels): read the slot again before addressing parameters by number."
     )]
     pub async fn respecify_algorithm(
         &self,

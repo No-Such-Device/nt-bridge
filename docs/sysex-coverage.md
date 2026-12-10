@@ -18,7 +18,7 @@ Revision-pinned coverage audit of Expert Sleepers disting NT SysEx operations us
 - **`b95f46c9`** (`b95f46c9-d3dd-4040-80e8-17d592fab074`, **resolved** in `2b5a267`): Forward SD errors (`0x7A 0x01`) through tunnel for all 8 SD ops and bound optional tunnel reply waits (`0x49`, `0x4B`, `0x50`, `0x59`, `0x61`, `0x7A 0x06`) to match `nt_helper`.
 - **`405b7ce1`** (`405b7ce1-f530-4d85-a034-b48ff8b70794`, **resolved** in `dbc519a` + `5e02f77`): Complete named SD file operations (`make_sd_directory` `7A 07`, `rename_sd` `7A 05`, `remount_sd` `7A 06`, plus empty-directory `delete_sd_file` `7A 03`), 60 s `sd_timeout`, `Wait::Idle` first-byte vs in-frame gap gating, and 1 s post-remount hold.
 - **`e23c4322`** (`e23c4322-a014-4f2d-a5f3-7dba0be62cb9`, **resolved** in `51678c9` + `83b17b1`): Cover `revert_settings` (`0x67` action `2`, with 300 ms settle + SysEx ID relocation), `focus_parameter` (`0x4A`), `wake` (`0x07`), `send_tuning` (`0x11`/`0x12`), tunnel read-back exclusions (`0x04`/`0x07`/`0x11`/`0x12`/`0x4A`), and owner-decided tunnel-only exception for Lua (`0x08`/`0x09`).
-- **`d17c2265`** (`d17c2265-03bb-4957-a547-acf8877b675f`, **resolved** in `b2c130d` + `dfa5e02`, owner 2026-12-09): Approved policy dispositions recorded in `docs/spec/v1.md §4.4` and `§10`: reboot (`0x7F`), USB mass storage (`0x7F 0x01`), prompted save (`0x36` opt `0`), and factory reset (`0x67` action `1`) are tunnel-only / excluded from MCP; bootloader (`0x7F 0x7F`) is blocked everywhere; PatchMap (`0x7D`, non-NT SysEx) is raw pass-through with replies broadcast to every tunnel client; and supported equivalents (`0x45`, `0x54` legacy, `0x59 0x00`, `0x61`) are accepted.
+- **`d17c2265`** (`d17c2265-03bb-4957-a547-acf8877b675f`, **resolved** in `b2c130d` + `dfa5e02`, owner 2026-12-09): Approved policy dispositions recorded in `docs/spec/v1.md §4.4` and `§10`: reboot (`0x7F`), USB mass storage (`0x7F 0x01`), prompted save (`0x36` opt `0`), and factory reset (`0x67` action `1`) are tunnel-only / excluded from MCP; bootloader (`0x7F 0x7F`) is blocked everywhere; and supported equivalents (`0x45`, `0x54` legacy, `0x59 0x00`, `0x61`) are accepted.
 
 ## Coverage Summary (`nt_helper 024c4dc0` vs `nt-bridge dfa5e02`)
 
@@ -31,7 +31,6 @@ Revision-pinned coverage audit of Expert Sleepers disting NT SysEx operations us
     - **4 / 67** **Accepted equivalent** (`0x45`, `0x54` legacy, `0x59 0x00`, `0x61`; tunnel verified)
     - **4 / 67** **Approved exception (tunnel-only)** (`0x08`, `0x09`, `0x7F` reboot, `0x7F 0x01` USB mass storage)
     - **1 / 67** **Approved exclusion (blocked)** (`0x7F 0x7F` bootloader)
-- **Non-NT plug-in SysEx (`0x7D`):** **1** protocol (`PatchMapClient`, 14 sub-commands) — **Approved exception (tunnel pass-through, broadcast replies)** (`docs/spec/v1.md §10`, `dfa5e02`, `d17c2265`).
 - **Extra known NT op outside `nt_helper 024c4dc0`:** `0x56` (Query Paths), retained intentionally in `src/codec.rs:331` (see section below).
 
 ---
@@ -109,14 +108,6 @@ All 67 operations are verified or hold an accepted owner disposition as of `dfa5
 | 65 | `0x7F` (empty) | `reboot` (`RebootMessage`) | Omitted — owner-approved tunnel-only (`docs/spec/v1.md §4.4`, 2026-12-09; power via Home Assistant switch) | Forwarded (`None`, readback `None`; announced, hotplug re-reads on return) | No reply; USB drops ~250 ms, SysEx answers ~7 s later | `docs/spec/v1.md §4.4, §12` (`hotplug_probe`), `d17c2265` | **Approved exception (tunnel-only)** |
 | 66 | `0x7F` (`0x01`) | `enterUsbMassStorage` (`EnterUsbMassStorageMessage`, fw 1.21+) | Omitted — owner-approved tunnel-only (`docs/spec/v1.md §4.4`, 2026-12-09) | Forwarded (`None`, readback `None`; announced, NT absent until exited on module) | No reply; MIDI port disappears until exited on module; not hw-checked | `src/codec.rs:354,405`, `docs/spec/v1.md §4.4`, `d17c2265` | **Approved exception (tunnel-only)** |
 | 67 | `0x7F` (`0x7F`) | `enterBootloader` (`EnterBootloaderMessage`, fw 1.15+) | Omitted / Excluded (`docs/spec/v1.md §4.4, §14`: flashing out of scope) | **Blocked** (`codec::is_forbidden` → `SessionError::Refused`, dropped silently by `tunnel.rs:222`) | Never sent to NT (refused at session layer from every client) | `src/codec.rs` tests, `src/session.rs` tests, `docs/spec/v1.md §4.4, §14`, `d17c2265` | **Approved exclusion (blocked)** |
-
----
-
-## Non-NT Plug-in SysEx (Outside the 67 NT Operations)
-
-| Protocol | `nt_helper` Source (`024c4dc0`) | Named API | Tunnel Forwarding (`dfa5e02`) | Observed Reply / Timing / Multi-Client Behavior | Evidence | Status / Disposition |
-| --- | --- | --- | --- | --- | --- | --- |
-| `0x7D` `PatchMapClient` (`F0 7D 54 68 50 68 01 <cmd> … F7`, cmds 1–14, replies `cmd \| 0x40`) | `lib/domain/patch_map/patch_map_client.dart` | Omitted — owner-approved pass-through only (`docs/spec/v1.md §10`, 2026-12-09) | Forwarded as non-NT SysEx: `Frame::Other` → `Request::raw` (`src/tunnel.rs:174,305`) with no reply awaited | Fire-and-forget request; every `0x7D` reply passes through `session::unsolicited` (`src/session.rs:534-543`) to `session.subscribe()`, so **all** PatchMap replies are broadcast to **every** tunnel client (`src/tunnel.rs:246-252`). `nt_helper`'s client picks out its own replies by request ID. | `src/tunnel/tests.rs` (non-NT `0x7E` SysEx pass-through), `docs/spec/v1.md §10` (`dfa5e02`), `d17c2265` | **Approved exception (tunnel pass-through, broadcast replies)** |
 
 ---
 

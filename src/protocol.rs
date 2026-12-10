@@ -37,6 +37,38 @@ pub struct IoLayout {
     pub aux: u8,
 }
 
+impl Default for IoLayout {
+    fn default() -> Self {
+        IoLayout {
+            inputs: 12,
+            outputs: 8,
+            aux: 44,
+        }
+    }
+}
+
+impl IoLayout {
+    /// The highest 1-based bus number; values above it name other things
+    /// (such as Multi-Switch macros).
+    pub fn max_bus(&self) -> u16 {
+        self.inputs as u16 + self.outputs as u16 + self.aux as u16
+    }
+
+    /// Default name for a 1-based bus number when the preset has not renamed it.
+    pub fn default_bus_name(&self, bus: u16) -> String {
+        let (i, o) = (self.inputs as u16, self.outputs as u16);
+        if bus == 0 {
+            "None".into()
+        } else if bus <= i {
+            format!("Input {bus}")
+        } else if bus <= i + o {
+            format!("Output {}", bus - i)
+        } else {
+            format!("Aux {}", bus - i - o)
+        }
+    }
+}
+
 pub fn slot_count(p: &[u8]) -> Option<SlotCount> {
     let slots = *p.first()?;
     let io = match p.get(1..4) {

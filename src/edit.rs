@@ -255,9 +255,34 @@ impl Edit {
             _ => None,
         }
     }
+    /// Where each of `len` slots ends up after this edit: the slot renumbering
+    /// a structural edit makes, for `routing::changed`.
+    pub fn renumbering(&self, len: usize) -> Vec<Option<usize>> {
+        let mut order: Vec<Option<usize>> = (0..len).map(Some).collect();
+        match *self {
+            Edit::AddAlgorithm { position, .. } => {
+                let at = position.unwrap_or(len).min(len);
+                order.insert(at, None);
+            }
+            Edit::RemoveAlgorithm { slot } if slot < len => {
+                order.remove(slot);
+            }
+            Edit::MoveAlgorithm { slot, to } if slot < len && to < len => {
+                let s = order.remove(slot);
+                order.insert(to, s);
+            }
+            _ => {}
+        }
+        // `order` lists, by new position, the old slot there; invert it.
+        let mut moved = vec![None; len];
+        for (new, old) in order.into_iter().enumerate() {
+            if let Some(old) = old {
+                moved[old] = Some(new);
+            }
+        }
+        moved
+    }
 }
-
-/// An edit on behalf of one MCP request.
 #[derive(Debug, Clone)]
 pub struct EditRequest {
     /// Names the request in change events (`source: client`).

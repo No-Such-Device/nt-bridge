@@ -4,8 +4,8 @@
 
 use super::Tracker;
 use crate::codec::{self, ReplyClass};
-use crate::model::Source;
-use crate::reader::{ReadError, Reader, has_dynamic_shape};
+use crate::model::{Source, has_dynamic_shape};
+use crate::reader::{ReadError, Reader};
 use crate::session::{Health, Priority};
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -160,17 +160,15 @@ impl Tracker {
                         reshaped = true;
                         continue;
                     }
-                    let strings = reader
-                        .value_strings_changed(
+                    let (strings, shape) = reader
+                        .read_value_strings(
                             slot,
                             &sl.shape,
                             &values,
                             Some((&sl.values, &sl.value_strings)),
                         )
                         .await?;
-                    sl.shape = reader
-                        .shape_after_strings(slot, &sl.shape, &sl.value_strings, &strings)
-                        .await?;
+                    sl.shape = shape;
                     sl.value_strings = strings;
                     sl.values = values;
                 }
@@ -196,22 +194,14 @@ impl Tracker {
                         continue;
                     }
                     let m = reader.mapping(slot, p).await?;
-                    if m.is_active() {
-                        sl.mappings.insert(p, m);
-                    } else {
-                        sl.mappings.remove(&p);
-                    }
+                    sl.set_mapping(p, m);
                 }
                 Scope::Perf(item) => {
                     if item >= crate::protocol::PERF_ITEMS {
                         continue;
                     }
                     let back = reader.perf_item(item).await?;
-                    new.perf_items.retain(|i| i.index != item);
-                    if let Some(b) = back {
-                        new.perf_items.push(b);
-                        new.perf_items.sort_by_key(|i| i.index);
-                    }
+                    new.set_perf_item(item, back);
                 }
                 Scope::PresetName => new.name = reader.preset_name().await?,
                 Scope::Buses => {

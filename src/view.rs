@@ -344,11 +344,6 @@ fn parameter_json(model: &NtModel, s: &Slot, number: u16, detail: bool) -> Value
     Value::Object(o)
 }
 
-/// Default bus names, to show only renamed buses.
-fn default_bus_name(model: &NtModel, bus: usize) -> String {
-    crate::routing::default_bus_name(&crate::routing::layout(model), bus as u16)
-}
-
 /// `show_routing`.
 pub fn routing(model: &NtModel) -> Value {
     let mut v = serde_json::to_value(crate::routing::derive(model)).unwrap_or_default();
@@ -365,12 +360,13 @@ pub fn preset(model: &NtModel) -> Value {
         .enumerate()
         .map(|(i, s)| slot_summary(model, i, s))
         .collect();
+    let io = model.info.io.unwrap_or_default();
     let renamed: Map<String, Value> = p
         .bus_names
         .iter()
         .enumerate()
         .map(|(i, n)| (i + 1, n))
-        .filter(|(bus, n)| **n != default_bus_name(model, *bus))
+        .filter(|(bus, n)| **n != io.default_bus_name(*bus as u16))
         .map(|(bus, n)| (bus.to_string(), json!(n)))
         .collect();
     let perf: Vec<Value> = p

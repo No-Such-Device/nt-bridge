@@ -120,7 +120,7 @@ fn model(slots: Vec<Slot>) -> NtModel {
         library: vec![],
         preset: Preset {
             name: "P".into(),
-            bus_names: (1..=64).map(|b| default_bus_name(&io, b)).collect(),
+            bus_names: (1..=64).map(|b| io.default_bus_name(b)).collect(),
             slots,
             perf_items: vec![],
         },
@@ -175,7 +175,7 @@ fn slots_read_and_write_buses_with_add_or_replace() {
         (21, "Aux 1", BusKind::Aux)
     );
     let steps: Vec<_> = aux1.steps.iter().map(|s| (s.slot, s.access)).collect();
-    assert_eq!(steps, vec![(0, "replace"), (1, "read")]);
+    assert_eq!(steps, vec![(0, Access::Replace), (1, Access::Read)]);
     assert_eq!(r.buses[0].bus, 13);
     assert_eq!(r.buses[0].kind, BusKind::Output);
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
@@ -359,30 +359,27 @@ fn a_replace_over_an_unread_write_warns() {
 fn a_move_that_keeps_every_bus_in_order_changes_no_routing() {
     let a = model(vec![osc("A", 21, 1), vca("B", 21, 13, 0), osc("C", 22, 1)]);
     let b = model(vec![osc("C", 22, 1), osc("A", 21, 1), vca("B", 21, 13, 0)]);
-    let up = renumbering(3, &Edit::MoveAlgorithm { slot: 2, to: 0 });
+    let up = Edit::MoveAlgorithm { slot: 2, to: 0 }.renumbering(3);
     assert_eq!(up, vec![Some(1), Some(2), Some(0)]);
     assert!(changed(&derive(&a), &derive(&b), &up).is_empty());
     let c = model(vec![vca("B", 21, 13, 0), osc("A", 21, 1), osc("C", 22, 1)]);
-    let swap = renumbering(3, &Edit::MoveAlgorithm { slot: 1, to: 0 });
+    let swap = Edit::MoveAlgorithm { slot: 1, to: 0 }.renumbering(3);
     let ch = changed(&derive(&a), &derive(&c), &swap);
     assert_eq!(ch.len(), 1);
     assert_eq!(ch[0].bus, 21);
     let after: Vec<_> = ch[0].after.iter().map(|s| (s.slot, s.access)).collect();
-    assert_eq!(after, vec![(0, "read"), (1, "replace")]);
+    assert_eq!(after, vec![(0, Access::Read), (1, Access::Replace)]);
 }
 
 #[test]
 fn bus_names_and_kinds() {
-    let io = IoLayout {
-        inputs: 12,
-        outputs: 8,
-        aux: 44,
-    };
-    assert_eq!(default_bus_name(&io, 1), "Input 1");
-    assert_eq!(default_bus_name(&io, 13), "Output 1");
-    assert_eq!(default_bus_name(&io, 20), "Output 8");
-    assert_eq!(default_bus_name(&io, 21), "Aux 1");
-    assert_eq!(default_bus_name(&io, 64), "Aux 44");
+    let io = IoLayout::default();
+    assert_eq!(io.default_bus_name(0), "None");
+    assert_eq!(io.default_bus_name(1), "Input 1");
+    assert_eq!(io.default_bus_name(13), "Output 1");
+    assert_eq!(io.default_bus_name(20), "Output 8");
+    assert_eq!(io.default_bus_name(21), "Aux 1");
+    assert_eq!(io.default_bus_name(64), "Aux 44");
     let mut m = model(vec![osc("A", 21, 1)]);
     m.preset.bus_names[20] = "Kick".into();
     assert_eq!(derive(&m).buses[0].name, "Kick");
@@ -393,7 +390,7 @@ fn alike_slots_swapping_places_change_the_routing() {
     let a = vca("Attenuverter", 21, 21, 1);
     let b = vca("Attenuverter", 21, 21, 1);
     let m = model(vec![osc("Osc", 21, 1), a, b]);
-    let swap = renumbering(3, &Edit::MoveAlgorithm { slot: 1, to: 2 });
+    let swap = Edit::MoveAlgorithm { slot: 1, to: 2 }.renumbering(3);
     assert_eq!(changed(&derive(&m), &derive(&m), &swap).len(), 1);
 }
 
@@ -404,13 +401,13 @@ fn renumbering_for_add_and_remove() {
         specifications: None,
         position: Some(1),
     };
-    assert_eq!(renumbering(3, &add), vec![Some(0), Some(2), Some(3)]);
+    assert_eq!(add.renumbering(3), vec![Some(0), Some(2), Some(3)]);
     let end = Edit::AddAlgorithm {
         guid: "x".into(),
         specifications: None,
         position: None,
     };
-    assert_eq!(renumbering(2, &end), vec![Some(0), Some(1)]);
+    assert_eq!(end.renumbering(2), vec![Some(0), Some(1)]);
     let rm = Edit::RemoveAlgorithm { slot: 1 };
-    assert_eq!(renumbering(3, &rm), vec![Some(0), None, Some(1)]);
+    assert_eq!(rm.renumbering(3), vec![Some(0), None, Some(1)]);
 }

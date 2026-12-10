@@ -8,8 +8,8 @@
 
 use super::{Swept, Tracker, program_changed};
 use crate::codec::MidiMessage;
-use crate::model::{NtInfo, NtModel, Source};
-use crate::reader::{ReadError, Reader, has_dynamic_shape};
+use crate::model::{NtInfo, NtModel, Source, has_dynamic_shape};
+use crate::reader::{ReadError, Reader};
 use crate::session::{Health, Priority, SessionError};
 use crate::view::ParamRef;
 use std::collections::{BTreeSet, HashMap};
@@ -417,8 +417,8 @@ impl Tracker {
                 self.sweep_as(true, Source::Outside, prio, false).await?;
                 return Ok(true);
             }
-            let value_strings = reader
-                .value_strings_changed(
+            let (value_strings, shape) = reader
+                .read_value_strings(
                     slot as u8,
                     &prev.shape,
                     &values,
@@ -429,9 +429,6 @@ impl Tracker {
                 self.sweep_as(true, Source::Outside, prio, false).await?;
                 return Ok(true);
             }
-            let shape = reader
-                .shape_after_strings(slot as u8, &prev.shape, &prev.value_strings, &value_strings)
-                .await?;
             let mut new = self.model.as_ref().unwrap().preset.clone();
             let sl = &mut new.slots[slot];
             sl.name = header.name;
@@ -482,11 +479,7 @@ impl Tracker {
             return Ok(());
         };
         if let Some(sl) = new.slots.get_mut(slot) {
-            if m.is_active() {
-                sl.mappings.insert(n, m);
-            } else {
-                sl.mappings.remove(&n);
-            }
+            sl.set_mapping(n, m);
             self.commit(new, &Source::Outside).await;
             self.fresh.mark_param_mapping(slot, n, Instant::now());
         }

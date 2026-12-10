@@ -1,6 +1,6 @@
 //! Reading the NT into model parts through its session. Read-only.
 
-use crate::model::{AlgorithmShape, Parameter, Preset, Setting, Slot};
+use crate::model::{AlgorithmShape, Parameter, Preset, Setting, Slot, has_dynamic_shape};
 use crate::protocol::{
     self, LibraryEntry, PerfItem, SettingChild, SettingGroup, SettingValue, SlotCount, SlotHeader,
     Value, io, unit,
@@ -20,27 +20,16 @@ pub enum ReadError {
 /// Shapes already read, by algorithm guid and specifications.
 pub type ShapeCache = HashMap<(String, Vec<i32>), Arc<AlgorithmShape>>;
 
-/// Algorithms whose parameter list comes from the program they load (Lua
-/// Script and Three Pot): two slots of one can differ, and one slot changes
-/// shape when its "Program" parameter changes. Never cached.
-pub fn has_dynamic_shape(guid: &str) -> bool {
-    matches!(guid, "lua " | "spin")
-}
-
 /// Whether a shape's parameter names can differ between slots of one
 /// algorithm, and change while it runs: a text parameter renames the
-/// parameters it heads. Naming a Mixer Stereo channel "Kick" turns "1:Gain"
-/// into "Kick:Gain" (checked 2026-12-09, fw 1.21.0beta; its page stays
-/// "Channel 1").
-pub fn names_follow_text(shape: &AlgorithmShape) -> bool {
+/// parameters it heads (e.g. naming a Mixer Stereo channel "Kick" turns
+/// "1:Gain" into "Kick:Gain").
+fn names_follow_text(shape: &AlgorithmShape) -> bool {
     shape
         .parameters
         .iter()
         .any(|p| p.info.unit == unit::TEXT_INPUT)
 }
-
-/// The parameter that loads a program into a dynamic-shape algorithm.
-pub const PROGRAM_PARAMETER: &str = "Program";
 
 pub struct Reader<'a> {
     session: &'a Session,
@@ -87,15 +76,16 @@ impl<'a> Reader<'a> {
         v
     }
 
-    /// The buses a slot uses (`0x61`); none if the NT does not answer.
+    /// The buses a slot uses (`0x61`); empty if the NT does not answer.
     pub async fn bus_use(&self, slot: u8) -> Result<protocol::BusUse, ReadError> {
-        Ok(self
-            .maybe(0x61, &[slot])
-            .await?
-            .and_then(|r| protocol::bus_use(&r))
-            .filter(|(s, _)| *s == slot)
-            .map(|(_, b)| b)
-            .unwrap_or_default())
+        let Some(r) = self.maybe(0x61, &[slot]).await? else {
+            return Ok(protocol::BusUse::default());
+        };
+        let (s, b) = protocol::bus_use(&r).ok_or(ReadError::Malformed(0x61))?;
+        if s != slot {
+            return Err(ReadError::Malformed(0x61));
+        }
+        Ok(b)
     }
 
     pub async fn slot_count(&self) -> Result<SlotCount, ReadError> {
@@ -114,14 +104,7 @@ impl<'a> Reader<'a> {
         let n = self.decode(0x30, &[], protocol::algorithm_count).await?;
         let mut out = Vec::with_capacity(n as usize);
         for i in 0..n {
-            out.push(
-                self.decode(
-                    0x31,
-                    &crate::codec::encode16(i as i32),
-                    protocol::algorithm_info,
-                )
-                .await?,
-            );
+            out.push(self.algorithm(i).await?);
         }
         Ok(out)
     }
@@ -139,6 +122,9 @@ impl<'a> Reader<'a> {
     /// One performance page item; `None` if unused.
     pub async fn perf_item(&self, index: u8) -> Result<Option<PerfItem>, ReadError> {
         let item = self.decode(0x57, &[index], protocol::perf_item).await?;
+        if item.index != index {
+            return Err(ReadError::Malformed(0x57));
+        }
         Ok(item.used.then_some(item))
     }
 
@@ -160,8 +146,7 @@ impl<'a> Reader<'a> {
     pub async fn perf_items(&self) -> Result<Vec<PerfItem>, ReadError> {
         let mut out = Vec::new();
         for i in 0..protocol::PERF_ITEMS {
-            let item = self.decode(0x57, &[i], protocol::perf_item).await?;
-            if item.used {
+            if let Some(item) = self.perf_item(i).await? {
                 out.push(item);
             }
         }
@@ -222,14 +207,40 @@ impl<'a> Reader<'a> {
         slot: u8,
         shape: &AlgorithmShape,
     ) -> Result<BTreeMap<u16, String>, ReadError> {
-        self.value_strings_changed(slot, shape, &[], None).await
+        self.value_strings_raw(slot, shape, &[], None).await
     }
 
-    /// Display text of the slot's string-valued parameters. When `prev` is
-    /// given (`(old_values, old_strings)`), `0x50` is sent only when the raw
-    /// value changed, the cached string is empty or missing, or the parameter
-    /// is `TEXT_INPUT` (whose text does not live in its raw value).
-    pub async fn value_strings_changed(
+    /// Display text of the slot's string-valued parameters, plus an updated
+    /// shape if any `TEXT_INPUT` parameter's text changed (which renames the
+    /// parameters it heads). When `prev` is given (`(old_values, old_strings)`),
+    /// `0x50` is sent only when the raw value changed, the cached string is
+    /// empty or missing, or the parameter is `TEXT_INPUT`.
+    pub async fn read_value_strings(
+        &self,
+        slot: u8,
+        shape: &Arc<AlgorithmShape>,
+        values: &[Value],
+        prev: Option<(&[Value], &BTreeMap<u16, String>)>,
+    ) -> Result<(BTreeMap<u16, String>, Arc<AlgorithmShape>), ReadError> {
+        let strings = self.value_strings_raw(slot, shape, values, prev).await?;
+        let updated_shape = match prev {
+            Some((_, old_strings)) => {
+                let renamed = shape.parameters.iter().any(|p| {
+                    p.info.unit == unit::TEXT_INPUT
+                        && old_strings.get(&p.info.number) != strings.get(&p.info.number)
+                });
+                if renamed {
+                    self.own_names(slot, shape).await?
+                } else {
+                    shape.clone()
+                }
+            }
+            None => shape.clone(),
+        };
+        Ok((strings, updated_shape))
+    }
+
+    async fn value_strings_raw(
         &self,
         slot: u8,
         shape: &AlgorithmShape,
@@ -244,10 +255,11 @@ impl<'a> Reader<'a> {
         {
             let n = p.info.number;
             if let Some((old_values, old_strings)) = prev {
-                let raw_same = old_values.get(n as usize).map(|v| v.raw)
-                    == values.get(n as usize).map(|v| v.raw);
+                let value_same = old_values
+                    .get(n as usize)
+                    .is_some_and(|ov| Some(ov) == values.get(n as usize));
                 if p.info.unit != unit::TEXT_INPUT
-                    && raw_same
+                    && value_same
                     && let Some(cached) = old_strings.get(&n)
                     && !cached.is_empty()
                 {
@@ -255,9 +267,11 @@ impl<'a> Reader<'a> {
                     continue;
                 }
             }
-            if let Some(r) = self.maybe(0x50, &Self::slot_param(slot, n)).await?
-                && let Some((got, s)) = protocol::value_string(&r)
-            {
+            if let Some(r) = self.maybe(0x50, &Self::slot_param(slot, n)).await? {
+                let (got, s) = protocol::value_string(&r).ok_or(ReadError::Malformed(0x50))?;
+                if got != n {
+                    return Err(ReadError::Malformed(0x50));
+                }
                 out.insert(got, s);
             }
         }
@@ -288,11 +302,9 @@ impl<'a> Reader<'a> {
             if stop() {
                 return Ok(None);
             }
-            let (n, m) = self
-                .decode(0x4B, &Self::slot_param(slot, p), protocol::mapping)
-                .await?;
+            let m = self.mapping(slot, p).await?;
             if m.is_active() {
-                out.insert(n, m);
+                out.insert(p, m);
             }
         }
         Ok(Some(out))
@@ -344,8 +356,9 @@ impl<'a> Reader<'a> {
             if let Some(r) = self
                 .maybe(0x55, &Self::slot_param(slot, p.info.number))
                 .await?
-                && let Some((n, used)) = protocol::output_mode_usage(&r)
             {
+                let (n, used) =
+                    protocol::output_mode_usage(&r).ok_or(ReadError::Malformed(0x55))?;
                 output_mode_links.insert(n, used);
             }
         }
@@ -399,27 +412,6 @@ impl<'a> Reader<'a> {
         Ok(Arc::new(new))
     }
 
-    /// `shape` once the slot's value strings went from `old` to `new`: with
-    /// its names read again if a text parameter changed, as that renames
-    /// the parameters it heads. Every path that reads value strings (a sweep,
-    /// an edit, a tunnel write's read-back) goes through here.
-    pub async fn shape_after_strings(
-        &self,
-        slot: u8,
-        shape: &Arc<AlgorithmShape>,
-        old: &BTreeMap<u16, String>,
-        new: &BTreeMap<u16, String>,
-    ) -> Result<Arc<AlgorithmShape>, ReadError> {
-        let renamed = shape.parameters.iter().any(|p| {
-            p.info.unit == unit::TEXT_INPUT && old.get(&p.info.number) != new.get(&p.info.number)
-        });
-        if renamed {
-            self.own_names(slot, shape).await
-        } else {
-            Ok(shape.clone())
-        }
-    }
-
     /// `shape` with its enum strings read again (a bus rename changes the
     /// strings of bus parameters).
     pub async fn refresh_enums(
@@ -445,22 +437,18 @@ impl<'a> Reader<'a> {
         Ok(Arc::new(shape))
     }
 
-    /// Everything about one slot. `mappings: false` keeps the previous ones.
-    pub async fn slot(
+    /// Everything about one slot, given its header (mappings and bus use included).
+    pub async fn slot_from_header(
         &self,
         slot: u8,
+        header: SlotHeader,
         cache: &mut ShapeCache,
-        previous: Option<&Slot>,
-        mappings: bool,
     ) -> Result<Slot, ReadError> {
-        let header = self.slot_header(slot).await?;
         let shape = self.shape(slot, &header, cache).await?;
         let values = self.values(slot).await?;
         let value_strings = self.value_strings(slot, &shape).await?;
-        let mappings = match (mappings, previous) {
-            (false, Some(prev)) if prev.guid == header.guid => prev.mappings.clone(),
-            _ => self.mappings(slot, shape.parameters.len() as u16).await?,
-        };
+        let mappings = self.mappings(slot, shape.parameters.len() as u16).await?;
+        let buses = self.bus_use(slot).await?;
         Ok(Slot {
             guid: header.guid,
             name: header.name,
@@ -470,8 +458,7 @@ impl<'a> Reader<'a> {
             values,
             value_strings,
             mappings,
-            // Filled in before the slot goes into the model.
-            buses: Default::default(),
+            buses,
         })
     }
 
@@ -481,7 +468,8 @@ impl<'a> Reader<'a> {
         let name = self.preset_name().await?;
         let mut slots = Vec::with_capacity(count.slots as usize);
         for s in 0..count.slots {
-            slots.push(self.slot(s, cache, None, true).await?);
+            let header = self.slot_header(s).await?;
+            slots.push(self.slot_from_header(s, header, cache).await?);
         }
         let bus_names = self.bus_names().await?;
         let perf_items = self.perf_items().await?;
@@ -496,6 +484,7 @@ impl<'a> Reader<'a> {
         ))
     }
 }
+
 /// Each setting's menu path, the root left out; the first place a setting
 /// appears wins. `path` is the groups above `group`; `seen` the groups
 /// visited, so a malformed tree cannot loop.

@@ -7,9 +7,9 @@ use crate::edit::{
     self, Edit, EditRequest, MappingFields, MappingKind, StylePatch, ValueSpec, change_mapping,
     section, slot7, wire,
 };
-use crate::model::{Change, NtModel, Preset, Source, diff};
+use crate::model::{Change, NtModel, PROGRAM_PARAMETER, Preset, Source, diff, has_dynamic_shape};
 use crate::protocol::{PERF_ITEMS, PerfItem, SettingInfo, SettingValue, setting_flag, unit};
-use crate::reader::{PROGRAM_PARAMETER, ReadError, Reader, has_dynamic_shape};
+use crate::reader::{ReadError, Reader};
 use crate::session::{Health, Priority, Request, SessionError};
 use crate::view::{self, ToolError, code};
 use serde_json::{Value, json};
@@ -332,7 +332,7 @@ impl Tracker {
                 | Edit::RespecifyAlgorithm { .. }
         );
         let routing_before = routes.then(|| {
-            let moved = crate::routing::renumbering(model.preset.slots.len(), &req.edit);
+            let moved = req.edit.renumbering(model.preset.slots.len());
             (crate::routing::derive(model), moved)
         });
         let source = Source::Client {
@@ -672,17 +672,8 @@ impl Tracker {
                     let s = &self.model_ref()?.preset.slots[slot];
                     (s.values.clone(), s.value_strings.clone())
                 };
-                let strings = reader
-                    .value_strings_changed(
-                        slot8,
-                        &shape,
-                        &values,
-                        Some((&old_values, &old_strings)),
-                    )
-                    .await
-                    .map_err(read_err)?;
-                let named = reader
-                    .shape_after_strings(slot8, &shape, &old_strings, &strings)
+                let (strings, named) = reader
+                    .read_value_strings(slot8, &shape, &values, Some((&old_values, &old_strings)))
                     .await
                     .map_err(read_err)?;
                 let model = self.model_ref()?;
@@ -825,11 +816,7 @@ impl Tracker {
         let back = reader.mapping(slot8, n).await.map_err(read_err)?;
         let model = self.model_ref()?;
         let mut new = model.preset.clone();
-        if back.is_active() {
-            new.slots[slot].mappings.insert(n, back.clone());
-        } else {
-            new.slots[slot].mappings.remove(&n);
-        }
+        new.slots[slot].set_mapping(n, back.clone());
         self.commit(new, source).await;
         self.fresh.mark_param_mapping(slot, n, Instant::now());
         let range = section(kind);
@@ -898,11 +885,7 @@ impl Tracker {
         let back = reader.perf_item(item).await.map_err(read_err)?;
         let model = self.model_ref()?;
         let mut new = model.preset.clone();
-        new.perf_items.retain(|i| i.index != item);
-        if let Some(b) = &back {
-            new.perf_items.push(b.clone());
-            new.perf_items.sort_by_key(|i| i.index);
-        }
+        new.set_perf_item(item, back.clone());
         self.commit(new, source).await;
         let ok = match &back {
             Some(b) => {
@@ -1420,7 +1403,7 @@ impl Tracker {
         // An empty name gives the bus its default name back. The NT keeps
         // leading spaces.
         let want = if name.is_empty() {
-            self.info.io.map(|io| default_bus_name(&io, bus))
+            self.info.io.map(|io| io.default_bus_name(bus as u16))
         } else {
             Some(name.trim_end().to_string())
         };
@@ -1655,9 +1638,4 @@ impl Tracker {
             sleep(PROGRAM_POLL).await;
         }
     }
-}
-
-/// A bus's name when it has none of its own: inputs, then outputs, then aux.
-fn default_bus_name(io: &crate::protocol::IoLayout, bus: usize) -> String {
-    crate::routing::default_bus_name(io, bus as u16)
 }

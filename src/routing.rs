@@ -18,7 +18,8 @@ pub enum Mode {
 }
 
 /// One bus a slot reads or writes, and the parameter that chooses it when
-/// one does (not for the further buses of a multichannel input or output).
+/// identifiable (including the base parameter for multichannel spans; `None`
+/// when no flagged bus parameter or CV mapping matches).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Use {
     pub bus: u16,
@@ -49,12 +50,20 @@ pub enum BusKind {
     Aux,
 }
 
+/// How a slot accesses a bus at one processing step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    Read,
+    Add,
+    Replace,
+}
+
 /// One read or write of a bus, in processing order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Step {
     pub slot: usize,
-    /// `read`, `add` or `replace`.
-    pub access: &'static str,
+    pub access: Access,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parameter: Option<u16>,
 }
@@ -97,16 +106,7 @@ pub struct Routing {
     pub warnings: Vec<Warning>,
 }
 
-/// The I/O layout, or the standard one of fw 1.15+.
-pub fn layout(model: &NtModel) -> IoLayout {
-    model.info.io.unwrap_or(IoLayout {
-        inputs: 12,
-        outputs: 8,
-        aux: 44,
-    })
-}
-
-pub fn bus_kind(io: &IoLayout, bus: u16) -> BusKind {
+fn bus_kind(io: &IoLayout, bus: u16) -> BusKind {
     let (i, o) = (io.inputs as u16, io.outputs as u16);
     if bus <= i {
         BusKind::Input
@@ -117,29 +117,12 @@ pub fn bus_kind(io: &IoLayout, bus: u16) -> BusKind {
     }
 }
 
-/// The name a bus has when nobody renamed it.
-pub fn default_bus_name(io: &IoLayout, bus: u16) -> String {
-    let (i, o) = (io.inputs as u16, io.outputs as u16);
-    match bus_kind(io, bus) {
-        BusKind::Input => format!("Input {bus}"),
-        BusKind::Output => format!("Output {}", bus - i),
-        BusKind::Aux => format!("Aux {}", bus - i - o),
-    }
-}
-
-/// The highest bus number; above it, bus parameters name other things
-/// (Multi-Switch macros).
-pub fn max_bus(io: &IoLayout) -> u16 {
-    io.inputs as u16 + io.outputs as u16 + io.aux as u16
-}
-
 fn bus_name(model: &NtModel, io: &IoLayout, bus: u16) -> String {
-    model
-        .preset
-        .bus_names
-        .get((bus as usize).wrapping_sub(1))
+    (bus as usize)
+        .checked_sub(1)
+        .and_then(|idx| model.preset.bus_names.get(idx))
         .cloned()
-        .unwrap_or_else(|| default_bus_name(io, bus))
+        .unwrap_or_else(|| io.default_bus_name(bus))
 }
 
 /// The buses of a mask, up to `max` (bit `i` is bus `i + 1`).
@@ -184,8 +167,8 @@ fn spanned<'a>(params: &[(&'a Parameter, i32)], kind: u8, bus: u16) -> Option<&'
 }
 
 /// The buses one slot reads and writes.
-pub fn slot_routing(index: usize, s: &Slot, io: &IoLayout) -> SlotRouting {
-    let max = max_bus(io);
+fn slot_routing(index: usize, s: &Slot, io: &IoLayout) -> SlotRouting {
+    let max = io.max_bus();
     let params = bus_parameters(s);
     let used = |bus: u16, p: Option<&Parameter>, mode: Option<Mode>, mapping: bool| Use {
         bus,
@@ -238,7 +221,7 @@ pub fn slot_routing(index: usize, s: &Slot, io: &IoLayout) -> SlotRouting {
 
 /// The routing of the whole preset.
 pub fn derive(model: &NtModel) -> Routing {
-    let io = layout(model);
+    let io = model.info.io.unwrap_or_default();
     let slots: Vec<SlotRouting> = model
         .preset
         .slots
@@ -256,7 +239,7 @@ pub fn derive(model: &NtModel) -> Routing {
         for u in &r.reads {
             steps.entry(u.bus).or_default().push(Step {
                 slot: r.slot,
-                access: "read",
+                access: Access::Read,
                 parameter: u.parameter,
             });
             unread.remove(&u.bus);
@@ -272,7 +255,11 @@ pub fn derive(model: &NtModel) -> Routing {
             let replace = u.mode == Some(Mode::Replace);
             steps.entry(u.bus).or_default().push(Step {
                 slot: r.slot,
-                access: if replace { "replace" } else { "add" },
+                access: if replace {
+                    Access::Replace
+                } else {
+                    Access::Add
+                },
                 parameter: u.parameter,
             });
             let pending = unread.entry(u.bus).or_default();
@@ -342,35 +329,6 @@ pub fn changed(before: &Routing, after: &Routing, moved: &[Option<usize>]) -> Ve
             })
         })
         .collect()
-}
-
-/// Where each of `len` slots ends up after an edit: the slot renumbering a
-/// structural edit makes, for `changed`.
-pub fn renumbering(len: usize, edit: &crate::edit::Edit) -> Vec<Option<usize>> {
-    use crate::edit::Edit;
-    let mut order: Vec<Option<usize>> = (0..len).map(Some).collect();
-    match *edit {
-        Edit::AddAlgorithm { position, .. } => {
-            let at = position.unwrap_or(len).min(len);
-            order.insert(at, None);
-        }
-        Edit::RemoveAlgorithm { slot } if slot < len => {
-            order.remove(slot);
-        }
-        Edit::MoveAlgorithm { slot, to } if slot < len && to < len => {
-            let s = order.remove(slot);
-            order.insert(to, s);
-        }
-        _ => {}
-    }
-    // `order` lists, by new position, the old slot there; invert it.
-    let mut moved = vec![None; len];
-    for (new, old) in order.into_iter().enumerate() {
-        if let Some(old) = old {
-            moved[old] = Some(new);
-        }
-    }
-    moved
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

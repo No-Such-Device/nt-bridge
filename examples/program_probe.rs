@@ -58,7 +58,7 @@ async fn main() -> anyhow::Result<()> {
             shape
                 .parameters
                 .iter()
-                .find(|p| p.info.name == nt_bridge::reader::PROGRAM_PARAMETER)
+                .find(|p| p.info.name == nt_bridge::model::PROGRAM_PARAMETER)
                 .map(|p| p.info.number)
                 .ok_or_else(|| anyhow::anyhow!("no Program parameter"))?
         }

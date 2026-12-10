@@ -1,5 +1,5 @@
-//! Layer 3: the NT model (spec §5). State only, built from observations;
-//! never sees bytes. Changes between two observations become events.
+//! The NT model: state only, built from observations, never touching wire
+//! bytes. Changes between two observations become events.
 
 use crate::protocol::{
     BusUse, IoLayout, LibraryEntry, Mapping, Page, ParamInfo, PerfItem, SettingInfo, SettingValue,
@@ -8,6 +8,16 @@ use crate::protocol::{
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+
+/// The parameter that loads a program into a dynamic-shape algorithm.
+pub const PROGRAM_PARAMETER: &str = "Program";
+
+/// Algorithms whose parameter list comes from the program they load (Lua
+/// Script and Three Pot): two slots of one can differ, and one slot changes
+/// shape when its "Program" parameter changes. Never cached.
+pub fn has_dynamic_shape(guid: &str) -> bool {
+    matches!(guid, "lua " | "spin")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NtInfo {
@@ -55,9 +65,13 @@ pub struct Slot {
 }
 
 impl Slot {
-    /// Algorithm guid and specifications: what `expect` checks (spec §5.2).
-    pub fn algorithm_key(&self) -> (&str, &[i32]) {
-        (&self.guid, &self.specifications)
+    /// Update one parameter's mapping, removing it when inactive.
+    pub fn set_mapping(&mut self, param: u16, mapping: Mapping) {
+        if mapping.is_active() {
+            self.mappings.insert(param, mapping);
+        } else {
+            self.mappings.remove(&param);
+        }
     }
 }
 
@@ -69,6 +83,17 @@ pub struct Preset {
     pub slots: Vec<Slot>,
     /// Used performance page items only.
     pub perf_items: Vec<PerfItem>,
+}
+
+impl Preset {
+    /// Insert, replace, or remove one performance page item, keeping sorted order.
+    pub fn set_perf_item(&mut self, index: u8, item: Option<PerfItem>) {
+        self.perf_items.retain(|i| i.index != index);
+        if let Some(b) = item {
+            self.perf_items.push(b);
+            self.perf_items.sort_by_key(|i| i.index);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -104,7 +129,7 @@ pub enum Source {
     Client { request: String },
     /// A tunnel client's write.
     Tunnel,
-    /// Found by a sweep: the front panel, or anything else.
+    /// Found by reading the NT: the front panel, or anything else.
     Outside,
 }
 
@@ -186,8 +211,13 @@ pub fn diff(old: &Preset, new: &Preset) -> Vec<Change> {
             new: new.name.clone(),
         });
     }
-    let guids = |p: &Preset| p.slots.iter().map(|s| s.guid.clone()).collect::<Vec<_>>();
-    if guids(old) != guids(new) {
+    let same_guids = old.slots.len() == new.slots.len()
+        && old
+            .slots
+            .iter()
+            .zip(&new.slots)
+            .all(|(a, b)| a.guid == b.guid);
+    if !same_guids {
         let labels = |p: &Preset| p.slots.iter().map(slot_label).collect();
         out.push(Change::SlotsChanged {
             before: labels(old),
@@ -217,12 +247,9 @@ pub fn diff(old: &Preset, new: &Preset) -> Vec<Change> {
             });
         }
     }
-    let perf = |p: &Preset| {
-        p.perf_items
-            .iter()
-            .map(|i| (i.index, i.clone()))
-            .collect::<BTreeMap<_, _>>()
-    };
+    fn perf(p: &Preset) -> BTreeMap<u8, &PerfItem> {
+        p.perf_items.iter().map(|i| (i.index, i)).collect()
+    }
     let (pa, pb) = (perf(old), perf(new));
     for index in pa
         .keys()
@@ -256,9 +283,13 @@ fn shape_differs(a: &AlgorithmShape, b: &AlgorithmShape, renamed: &[(&str, &str)
 }
 
 fn diff_slot(slot: usize, a: &Slot, b: &Slot, renamed: &[(&str, &str)], out: &mut Vec<Change>) {
-    let shape_changed = !Arc::ptr_eq(&a.shape, &b.shape)
-        && a.shape != b.shape
-        && shape_differs(&a.shape, &b.shape, renamed);
+    let shape_changed = if Arc::ptr_eq(&a.shape, &b.shape) {
+        false
+    } else if renamed.is_empty() {
+        a.shape != b.shape
+    } else {
+        shape_differs(&a.shape, &b.shape, renamed)
+    };
     if a.name != b.name
         || a.style != b.style
         || a.specifications != b.specifications
@@ -276,69 +307,57 @@ fn diff_slot(slot: usize, a: &Slot, b: &Slot, renamed: &[(&str, &str)], out: &mu
     // appended. A re-specify may renumber and rename (Mixer Stereo puts new
     // sends ahead of its channels), so otherwise the slot_changed above is
     // the whole report and the client re-reads the slot.
-    let before = old_numbers(a, b);
-    let pairs = || {
-        before
-            .iter()
-            .enumerate()
-            .filter_map(|(n, o)| o.map(|o| (o, n as u16)))
-    };
-    for (o, n) in pairs() {
-        let (va, vb) = (a.values.get(o as usize), b.values.get(n as usize));
-        if let (Some(va), Some(vb)) = (va, vb)
+    let n_common = comparable_params(a, b);
+    for i in 0..n_common {
+        if let (Some(va), Some(vb)) = (a.values.get(i), b.values.get(i))
             && va != vb
         {
             out.push(Change::ValueChanged {
                 slot,
-                parameter: n,
+                parameter: i as u16,
                 old: *va,
                 new: *vb,
             });
         }
     }
-    for (o, n) in pairs() {
-        let (x, y) = (a.value_strings.get(&o), b.value_strings.get(&n));
+    for i in 0..n_common {
+        let p = i as u16;
+        let (x, y) = (a.value_strings.get(&p), b.value_strings.get(&p));
         if x != y {
             out.push(Change::ValueStringChanged {
                 slot,
-                parameter: n,
+                parameter: p,
                 old: x.cloned(),
                 new: y.cloned(),
             });
         }
     }
-    for (o, n) in pairs() {
-        if a.mappings.get(&o) != b.mappings.get(&n) {
-            out.push(Change::MappingChanged { slot, parameter: n });
+    for i in 0..n_common {
+        let p = i as u16;
+        if a.mappings.get(&p) != b.mappings.get(&p) {
+            out.push(Change::MappingChanged { slot, parameter: p });
         }
     }
 }
 
-/// For each parameter of `b`, its number in `a`: the same number while it
-/// still means the same parameter, else none. Numbers hold when only names
-/// changed (a text parameter renames the parameters it heads), and when new
-/// parameters were appended. A re-specify can renumber (Mixer Stereo puts
-/// new sends ahead of its channels), and a new program in Lua Script or
-/// Three Pot brings another parameter list.
-fn old_numbers(a: &Slot, b: &Slot) -> Vec<Option<u16>> {
-    fn names(s: &Slot) -> Vec<&str> {
-        s.shape
-            .parameters
-            .iter()
-            .map(|p| p.info.name.as_str())
-            .collect()
+/// How many leading parameter indices still refer to the same parameters
+/// across `a` and `b`. Numbers hold when only names changed (a text parameter
+/// renames the parameters it heads), and when new parameters were appended.
+/// A re-specify can renumber, and a new Lua Script / Three Pot program brings
+/// a different parameter list.
+fn comparable_params(a: &Slot, b: &Slot) -> usize {
+    let had = a.values.len().max(a.shape.parameters.len());
+    let count = b.values.len().max(b.shape.parameters.len());
+    if Arc::ptr_eq(&a.shape, &b.shape) {
+        return had.min(count);
     }
-    let (na, nb) = (names(a), names(b));
-    let count = b.values.len().max(nb.len());
-    let had = a.values.len().max(na.len());
-    let common = na.len().min(nb.len());
-    let renamed_only = a.specifications == b.specifications
-        && na.len() == nb.len()
-        && !crate::reader::has_dynamic_shape(&b.guid);
-    if !renamed_only && na[..common] != nb[..common] {
-        return vec![None; count];
+    let (pa, pb) = (&a.shape.parameters, &b.shape.parameters);
+    let renamed_only =
+        a.specifications == b.specifications && pa.len() == pb.len() && !has_dynamic_shape(&b.guid);
+    if !renamed_only && pa.iter().zip(pb).any(|(x, y)| x.info.name != y.info.name) {
+        return 0;
     }
-    (0..count).map(|n| (n < had).then_some(n as u16)).collect()
+    had.min(count)
 }
 
 /// Bounded event history (spec §5.4).

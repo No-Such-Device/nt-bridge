@@ -7,10 +7,11 @@
 use crate::codec::MidiMessage;
 use crate::edit::{Edit, EditRequest};
 use crate::model::{
-    Change, Changes, EventLog, NtInfo, NtModel, Preset, Slot, Source, diff, diff_settings,
+    Change, Changes, EventLog, NtInfo, NtModel, PROGRAM_PARAMETER, Preset, Slot, Source, diff,
+    diff_settings, has_dynamic_shape,
 };
 use crate::protocol::SlotHeader;
-use crate::reader::{PROGRAM_PARAMETER, ReadError, Reader, ShapeCache, has_dynamic_shape};
+use crate::reader::{ReadError, Reader, ShapeCache};
 use crate::session::{Health, Priority, Request, Session, SessionError};
 use crate::view::ToolError;
 use fresh::{CcKey, Freshness};
@@ -509,9 +510,7 @@ impl Tracker {
         let unit_strings = reader.unit_strings().await?;
         let library = reader.library().await?;
         let settings = reader.settings().await?;
-        let (mut preset, count) = reader.preset(&mut self.cache).await?;
-        self.with_buses(None, &mut preset, Priority::Background)
-            .await?;
+        let (preset, count) = reader.preset(&mut self.cache).await?;
         self.info.io = count.io;
         info!(
             slots = preset.slots.len(),
@@ -700,13 +699,12 @@ impl Tracker {
         if bus_names != old.bus_names && !old.bus_names.is_empty() {
             self.refresh_bus_enums(&reader, &mut slots).await?;
         }
-        let mut new = Preset {
+        let new = Preset {
             name,
             bus_names,
             slots,
             perf_items,
         };
-        self.with_buses(Some(&old), &mut new, prio).await?;
         let changes = diff(&old, &new);
         let mut info_changed = false;
         if let Some(m) = self.model.as_mut() {
@@ -809,17 +807,20 @@ impl Tracker {
     ) -> Result<Option<Slot>, ReadError> {
         let specs = header.specifications.clone().unwrap_or_default();
         let Some(prev) = prev.filter(|p| p.guid == header.guid && p.specifications == specs) else {
-            return self.read_slot(reader, s, header).await.map(Some);
+            return reader
+                .slot_from_header(s, header, &mut self.cache)
+                .await
+                .map(Some);
         };
         let values = reader.values(s).await?;
         let prev_strings = (!structure).then_some((prev.values.as_slice(), &prev.value_strings));
-        let value_strings = reader
-            .value_strings_changed(s, &prev.shape, &values, prev_strings)
+        let (value_strings, shape) = reader
+            .read_value_strings(s, &prev.shape, &values, prev_strings)
             .await?;
         // A different parameter count under the same algorithm, or a new
         // program in Lua Script or Three Pot: the parameter list changed.
         // A program loads ~1 s after it is chosen, and the slot then takes
-        // its name: that is how a sweep sees a load it missed the start of.
+        // its name.
         let reshaped = values.len() != prev.shape.parameters.len()
             || (has_dynamic_shape(&header.guid)
                 && (structure
@@ -827,11 +828,11 @@ impl Tracker {
                     || header.name != prev.name));
         if reshaped {
             self.cache.remove(&(header.guid.clone(), specs));
-            return self.read_slot(reader, s, header).await.map(Some);
+            return reader
+                .slot_from_header(s, header, &mut self.cache)
+                .await
+                .map(Some);
         }
-        let shape = reader
-            .shape_after_strings(s, &prev.shape, &prev.value_strings, &value_strings)
-            .await?;
         let mappings = if structure {
             // Nearly all of a structure check is these reads.
             match reader
@@ -844,6 +845,14 @@ impl Tracker {
         } else {
             prev.mappings.clone()
         };
+        let buses = if values == prev.values
+            && mappings == prev.mappings
+            && Arc::ptr_eq(&shape, &prev.shape)
+        {
+            prev.buses
+        } else {
+            reader.bus_use(s).await?
+        };
         Ok(Some(Slot {
             guid: header.guid,
             name: header.name,
@@ -853,34 +862,8 @@ impl Tracker {
             values,
             value_strings,
             mappings,
-            // Filled in before the slot goes into the model.
-            buses: Default::default(),
+            buses,
         }))
-    }
-
-    /// Everything about one slot, its mappings included.
-    async fn read_slot(
-        &mut self,
-        reader: &Reader<'_>,
-        s: u8,
-        header: SlotHeader,
-    ) -> Result<Slot, ReadError> {
-        let shape = reader.shape(s, &header, &mut self.cache).await?;
-        let values = reader.values(s).await?;
-        let value_strings = reader.value_strings(s, &shape).await?;
-        let mappings = reader.mappings(s, shape.parameters.len() as u16).await?;
-        Ok(Slot {
-            guid: header.guid,
-            name: header.name,
-            specifications: header.specifications.unwrap_or_default(),
-            style: header.style,
-            shape,
-            values,
-            value_strings,
-            mappings,
-            // Filled in before the slot goes into the model.
-            buses: Default::default(),
-        })
     }
 }
 

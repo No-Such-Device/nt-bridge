@@ -2328,6 +2328,10 @@ fn tunnel_write_scopes() {
     assert_eq!(s(0x58, &[1, 7, 0]), Some(Scope::Perf(7)));
     assert_eq!(s(0x54, &[3, 1, 0, 0, 0, 0, 0]), Some(Scope::Header(3)));
     assert_eq!(s(0x37, &[0, 1]), Some(Scope::Structure));
+    assert_eq!(s(0x38, b"plgn"), Some(Scope::Library));
+    assert_eq!(s(0x7A, &[crate::sd::op::RESCAN]), Some(Scope::Library));
+    assert_eq!(s(0x66, &[0, 0, 1, 0, 0, 1]), Some(Scope::Settings));
+    assert_eq!(s(0x67, &[2]), Some(Scope::SettingsRevert));
     assert_eq!(s(0x78, &[1, 2]), Some(Scope::Unknown));
     assert_eq!(
         s(0x6E, &[]),
@@ -3457,4 +3461,80 @@ async fn remote_control_schedules_a_debounced_readback() {
         )),
         "{c:?}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn out_of_bounds_tunnel_scope_escalates_to_structure_sync() {
+    let sim = sim_with(vec![clock_slot()]);
+    let (h, _) = start(sim.clone(), TrackerConfig::default());
+    h.ready().await.unwrap();
+    assert_eq!(h.current().unwrap().preset.slots.len(), 1);
+
+    // Front panel adds slot 1, then a tunnel client writes a value to slot 1.
+    sim.lock().unwrap().slots.push(attn_slot());
+    let mut w = p16(1, 0);
+    w.extend(encode16(88));
+    write(&mut sim.lock().unwrap(), 0x46, &w);
+    h.tunnel_wrote(0x46, &w);
+    sleep(Duration::from_millis(80)).await;
+    let m = h.current().unwrap();
+    assert_eq!(m.preset.slots.len(), 2, "must escalate and read new slot");
+    assert_eq!(m.preset.slots[1].values[0].raw, 88);
+}
+
+#[tokio::test(start_paused = true)]
+async fn preset_name_and_load_path_validation() {
+    let sim = sim_with(vec![clock_slot()]);
+    let (h, _) = start(sim, TrackerConfig::default());
+    h.ready().await.unwrap();
+    for bad in ["", "   ", "a/b", "a\\b"] {
+        assert_eq!(
+            edit(&h, None, Edit::RenamePreset { name: bad.into() })
+                .await
+                .unwrap_err()
+                .code,
+            "invalid_argument",
+            "{bad:?}"
+        );
+    }
+    for bad in ["/", "../a.json", "presets/a.json", "/a/../b.json"] {
+        assert_eq!(
+            edit(
+                &h,
+                None,
+                Edit::LoadPreset {
+                    path: bad.into(),
+                    append: false,
+                }
+            )
+            .await
+            .unwrap_err()
+            .code,
+            "invalid_argument",
+            "{bad:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn structural_edit_prechecks_all_slots_before_settling() {
+    let sim = sim_with(vec![clock_slot(), attn_slot()]);
+    let (h, _) = start(sim.clone(), TrackerConfig::default());
+    h.ready().await.unwrap();
+    // Front panel replaces slot 0 while keeping slot count == 2.
+    sim.lock().unwrap().slots[0] = attn_slot();
+    // Adding a new slot must pre-check all slots so settle() sees the real slot 0.
+    let r = edit(
+        &h,
+        None,
+        Edit::AddAlgorithm {
+            guid: "clck".into(),
+            specifications: None,
+            position: None,
+        },
+    )
+    .await
+    .expect("must confirm despite front-panel swap in another slot");
+    assert_eq!(r["slot"], 2);
+    assert_eq!(h.current().unwrap().preset.slots.len(), 3);
 }

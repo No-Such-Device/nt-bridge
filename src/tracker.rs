@@ -16,7 +16,7 @@ use crate::session::{Health, Priority, Request, Session, SessionError, SessionSt
 use crate::view::ToolError;
 use fresh::Freshness;
 use serde_json::Value as Json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -221,6 +221,7 @@ pub fn spawn(session: Session, info: NtInfo, cfg: TrackerConfig) -> ModelHandle 
         edits_waiting: edits_waiting.clone(),
         structure_due: false,
         settings_due: false,
+        buses_due: false,
         last_save: None,
         clock_due: true,
         session,
@@ -235,8 +236,8 @@ pub fn spawn(session: Session, info: NtInfo, cfg: TrackerConfig) -> ModelHandle 
         tunnel_due: None,
         readback_source: Source::Tunnel,
         fresh: Freshness::default(),
-        cc_burst: Vec::new(),
-        echoes: Vec::new(),
+        cc_burst: HashMap::new(),
+        echoes: HashMap::new(),
     };
     tokio::spawn(tracker.run(commands_rx));
     ModelHandle {
@@ -262,6 +263,8 @@ struct Tracker {
     structure_due: bool,
     /// Settings values need re-reading on the next full sync (e.g. after reconnect).
     settings_due: bool,
+    /// A prior bus-use (`0x61`) read failed; force re-reading buses on the next sync.
+    buses_due: bool,
     /// What tunnel or remote-control writes can have changed, read back at
     /// `tunnel_due`.
     tunnel: BTreeSet<Scope>,
@@ -270,11 +273,10 @@ struct Tracker {
     /// When each part of the model was last checked against the NT.
     fresh: Freshness,
     /// Recent mapped `(slot, param)` CCs within `CC_BURST_WINDOW`, for preset-load detection.
-    cc_burst: Vec<(Instant, (usize, u16))>,
-    /// Edits the NT answers with CCs of its own (`fresh::ECHO_WINDOW`): when
-    /// each ended, and the slot, or `None` for any slot. Their read-back has
-    /// already read what those CCs would.
-    echoes: Vec<(Instant, Option<usize>)>,
+    cc_burst: HashMap<(usize, u16), Instant>,
+    /// Edits the NT answers with CCs of its own (`fresh::ECHO_WINDOW`): latest
+    /// timestamp per slot (or `None` for any slot). Bounded to ≤129 entries.
+    echoes: HashMap<Option<usize>, Instant>,
     /// When the Bridge last saw a preset save land on the SD card.
     last_save: Option<Instant>,
     /// The NT's clock is to be set, once it answers (at the start, and
@@ -456,7 +458,10 @@ impl Tracker {
             }
             _ => false,
         };
-        if self.tunnel_due.is_some() && !coalesce {
+        if let Some(due) = self.tunnel_due
+            && !coalesce
+        {
+            sleep_until(due).await;
             self.tunnel_readback().await;
         }
         match c {
@@ -503,8 +508,10 @@ impl Tracker {
                     _ => None,
                 };
                 let r = self.apply(*req).await;
-                if let Some(slot) = echo {
-                    self.echoes.push((Instant::now(), slot));
+                if r.is_ok()
+                    && let Some(slot) = echo
+                {
+                    self.echoes.insert(slot, Instant::now());
                 }
                 let _ = reply.send(r);
             }
@@ -730,6 +737,12 @@ impl Tracker {
             perf_items,
         };
         let changes = diff(&old, &new);
+        let buses_changed = old.slots.len() != new.slots.len()
+            || old
+                .slots
+                .iter()
+                .zip(&new.slots)
+                .any(|(a, b)| a.buses != b.buses);
         let mut info_changed = false;
         if let Some(m) = self.model.as_mut() {
             m.preset = new;
@@ -742,6 +755,7 @@ impl Tracker {
             m.info = info;
         }
         self.needs_full_read = false;
+        self.buses_due = false;
         if structure {
             self.structure_due = false;
         }
@@ -749,7 +763,7 @@ impl Tracker {
         if !changes.is_empty() {
             self.record(source, changes.clone());
         }
-        if info_changed {
+        if info_changed || (buses_changed && changes.is_empty()) {
             self.publish();
         }
         let done = SyncOutcome::Done(changes);
@@ -868,7 +882,8 @@ impl Tracker {
         } else {
             prev.mappings.clone()
         };
-        let buses = if values == prev.values
+        let buses = if !self.buses_due
+            && values == prev.values
             && mappings == prev.mappings
             && Arc::ptr_eq(&shape, &prev.shape)
         {

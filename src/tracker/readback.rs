@@ -13,6 +13,9 @@ use tracing::{debug, warn};
 
 /// Quiet time after a tunnel write before reading back.
 pub(super) const QUIET: Duration = Duration::from_millis(50);
+/// The same after a settings revert/reset (`0x67`): hardware takes ~55 ms+
+/// while restarting audio before the reverted settings settle.
+pub(super) const QUIET_REVERT: Duration = Duration::from_millis(300);
 /// The same after a structural write, which the NT applies late (a preset
 /// load takes about 250 ms, spec §6).
 pub(super) const QUIET_STRUCTURAL: Duration = Duration::from_millis(500);
@@ -34,9 +37,12 @@ pub enum Scope {
     Buses,
     /// Algorithms added, removed, moved or re-specified; a preset loaded.
     Structure,
-    /// The NT's settings: one written (`0x66`), or reverted or reset
-    /// (`0x67`).
+    /// The algorithm library changed (plug-in loaded via `0x38` or SD rescan `7A 08`).
+    Library,
+    /// A single NT setting written (`0x66`).
     Settings,
+    /// Settings reverted or reset (`0x67`), needing a longer settle window.
+    SettingsRevert,
     /// A write the Bridge cannot classify: a full values read.
     Unknown,
 }
@@ -53,8 +59,11 @@ pub fn scope(cmd: u8, payload: &[u8]) -> Option<Scope> {
         0x51 | 0x54 => Some(Scope::Header(slot)),
         0x47 => Some(Scope::PresetName),
         0x5A => Some(Scope::Buses),
-        0x32..=0x35 | 0x37 | 0x38 | 0x3A => Some(Scope::Structure),
-        0x66 | 0x67 => Some(Scope::Settings),
+        0x32..=0x35 | 0x37 | 0x3A => Some(Scope::Structure),
+        0x38 => Some(Scope::Library),
+        0x7A if payload.first() == Some(&crate::sd::op::RESCAN) => Some(Scope::Library),
+        0x66 => Some(Scope::Settings),
+        0x67 => Some(Scope::SettingsRevert),
         // Saves, and requests that change only what the NT shows (display
         // mode, focus, wake), its clock or its tuning: nothing the model holds.
         0x36 | 0x20 | 0x4A | 0x07 | 0x04 | 0x11 | 0x12 | 0x7F => None,
@@ -95,6 +104,8 @@ impl Tracker {
             QUIET_PROGRAM
         } else if structure {
             QUIET_STRUCTURAL
+        } else if self.tunnel.contains(&Scope::SettingsRevert) {
+            QUIET_REVERT
         } else {
             QUIET
         };
@@ -108,7 +119,7 @@ impl Tracker {
         if self.session.health() != Health::Responsive || self.model.is_none() {
             return;
         }
-        let settings = scopes.contains(&Scope::Settings);
+        let settings = scopes.contains(&Scope::Settings) || scopes.contains(&Scope::SettingsRevert);
         if let Err(e) = self.read_scopes(scopes, source).await {
             self.settings_due |= settings;
             // Most often a slot went meanwhile; the structure check reads
@@ -124,9 +135,22 @@ impl Tracker {
         source: Source,
     ) -> Result<(), ReadError> {
         debug!(?scopes, ?source, "read-back after writes");
-        if scopes.contains(&Scope::Settings) {
+        if scopes.contains(&Scope::Settings) || scopes.contains(&Scope::SettingsRevert) {
             self.sync_settings(source.clone(), Priority::Background, false)
                 .await?;
+        }
+        if scopes.contains(&Scope::Library) {
+            let session = self.session.clone();
+            let library = Reader::new(&session, Priority::Background)
+                .library()
+                .await?;
+            let changed = self.model.as_ref().is_some_and(|m| m.library != library);
+            if changed {
+                if let Some(m) = self.model.as_mut() {
+                    m.library = library;
+                }
+                self.publish();
+            }
         }
         if scopes.contains(&Scope::Structure) {
             self.sync_preset(true, source, Priority::Background, false)
@@ -146,12 +170,17 @@ impl Tracker {
             return Ok(());
         };
         let mut new = model.preset.clone();
-        // Set when what was written can have changed a slot's parameters.
+        // Set when what was written can have changed a slot's parameters or
+        // targeted a slot/parameter outside the cached model.
         let mut reshaped = false;
+        let mut read_slots = Vec::new();
+        let mut read_mappings = Vec::new();
+        let mut read_buses = false;
         for s in &scopes {
             match *s {
                 Scope::Values(slot) if !swept => {
                     let Some(sl) = new.slots.get_mut(slot as usize) else {
+                        reshaped = true;
                         continue;
                     };
                     let values = reader.values(slot).await?;
@@ -172,9 +201,11 @@ impl Tracker {
                     sl.shape = shape;
                     sl.value_strings = strings;
                     sl.values = values;
+                    read_slots.push(slot as usize);
                 }
                 Scope::Header(slot) if !swept => {
                     let Some(sl) = new.slots.get_mut(slot as usize) else {
+                        reshaped = true;
                         continue;
                     };
                     let h = reader.slot_header(slot).await?;
@@ -189,13 +220,16 @@ impl Tracker {
                 }
                 Scope::Mapping(slot, p) => {
                     let Some(sl) = new.slots.get_mut(slot as usize) else {
+                        reshaped = true;
                         continue;
                     };
                     if p as usize >= sl.shape.parameters.len() {
+                        reshaped = true;
                         continue;
                     }
                     let m = reader.mapping(slot, p).await?;
                     sl.set_mapping(p, m);
+                    read_mappings.push((slot as usize, p));
                 }
                 Scope::Perf(item) => {
                     if item >= crate::protocol::PERF_ITEMS {
@@ -211,19 +245,21 @@ impl Tracker {
                         self.refresh_bus_enums(&reader, &mut new.slots).await?;
                         new.bus_names = names;
                     }
+                    read_buses = true;
                 }
                 _ => {}
             }
         }
         self.commit(new, &source).await;
         let now = tokio::time::Instant::now();
-        for s in &scopes {
-            match *s {
-                Scope::Values(slot) if !swept => self.fresh.mark_slot(slot as usize, now),
-                Scope::Mapping(slot, p) => self.fresh.mark_param_mapping(slot as usize, p, now),
-                Scope::Buses => self.fresh.mark_buses(now),
-                _ => {}
-            }
+        for slot in read_slots {
+            self.fresh.mark_slot(slot, now);
+        }
+        for (slot, p) in read_mappings {
+            self.fresh.mark_param_mapping(slot, p, now);
+        }
+        if read_buses {
+            self.fresh.mark_buses(now);
         }
         if reshaped {
             self.sync_preset(true, source, Priority::Background, false)

@@ -183,16 +183,25 @@ impl Tracker {
         };
         if let Err(e) = self.with_buses(Some(&old), &mut new, prio).await {
             // The routing of the slots it could not read shows as none
-            // until the next read of them.
+            // until the next full sync re-reads them.
+            self.buses_due = true;
             tracing::warn!(error = %e, "reading bus use failed");
         }
         let Some(m) = self.model.as_mut() else {
             return vec![];
         };
+        let buses_changed = m.preset.slots.len() != new.slots.len()
+            || m.preset
+                .slots
+                .iter()
+                .zip(&new.slots)
+                .any(|(a, b)| a.buses != b.buses);
         let changes = diff(&m.preset, &new);
         m.preset = new;
         if !changes.is_empty() {
             self.record(source.clone(), changes.clone());
+        } else if buses_changed {
+            self.publish();
         }
         changes
     }
@@ -407,7 +416,8 @@ impl Tracker {
                     let n = view::parameter(s, &parameter)?;
                     (n, s.shape.parameters[n as usize].info.name.clone())
                 };
-                self.send(wire::focus(slot as u8, n)).await?;
+                let slot_b = slot7(slot)?;
+                self.send(wire::focus(slot_b, n)).await?;
                 json!({
                     "slot": slot, "parameter": n, "name": name,
                     "sent": true, "confirmed": false,
@@ -1222,6 +1232,12 @@ impl Tracker {
 
     async fn rename_preset(&mut self, name: &str, source: &Source) -> Result<Value, ToolError> {
         edit::ascii("preset name", name, PRESET_NAME_MAX)?;
+        if name.trim().is_empty() {
+            return Err(invalid("preset name may not be empty"));
+        }
+        if name.contains('/') || name.contains('\\') {
+            return Err(invalid("preset name may not contain / or \\"));
+        }
         self.send(wire::preset_name(name)).await?;
         let held = Reader::new(&self.session, Priority::Client)
             .preset_name()
@@ -1247,14 +1263,16 @@ impl Tracker {
         append: bool,
         source: &Source,
     ) -> Result<Value, ToolError> {
-        edit::ascii("path", path, 255)?;
-        if path.is_empty() {
-            return Err(invalid("give the preset's path on the SD card"));
+        crate::ops::check_path(path)?;
+        if path == "/" {
+            return Err(invalid("give a preset file path, not /"));
         }
-        let (count, name) = {
-            let m = self.model_ref()?;
-            (m.preset.slots.len(), m.preset.name.clone())
-        };
+        edit::ascii("path", path, 255)?;
+        // Read live count and name so settle_load compares against hardware
+        // rather than a cache that may predate a front-panel edit.
+        let reader = Reader::new(&self.session, Priority::Client);
+        let count = reader.slot_count().await.map_err(read_err)?.slots as usize;
+        let name = reader.preset_name().await.map_err(read_err)?;
         self.send(wire::load_preset(path, append)).await?;
         // Reloading the preset already there loads (the NT empties and
         // refills it) but changes nothing.
@@ -1278,21 +1296,44 @@ impl Tracker {
     /// confirms it. An existing file is refused unless `overwrite`, as the
     /// NT would keep it.
     async fn save_preset(&mut self, overwrite: bool) -> Result<Value, ToolError> {
-        let path = {
-            let m = self.model_ref()?;
-            let folder = m
-                .settings
-                .iter()
-                .find(|s| s.info.name == PRESET_FOLDER_SETTING)
-                .map(|s| s.value.display.trim().to_string())
-                .filter(|f| f.starts_with('/'))
-                .unwrap_or_else(|| PRESET_FOLDER.to_string());
-            format!(
-                "{}/{}.json",
-                folder.trim_end_matches('/'),
-                m.preset.name.trim_end()
-            )
+        // Read live preset name and save folder so a front-panel rename or
+        // setting change never causes us to stat the wrong file.
+        let folder_setting = self
+            .model_ref()?
+            .settings
+            .iter()
+            .find(|s| s.info.name == PRESET_FOLDER_SETTING)
+            .map(|s| (s.info.id, s.info.kind));
+        let reader = Reader::new(&self.session, Priority::Client);
+        let live_name = reader.preset_name().await.map_err(read_err)?;
+        let stem = live_name.trim_end();
+        if stem.trim().is_empty() || stem.contains('/') || stem.contains('\\') {
+            return Err(invalid(format!(
+                "cannot save preset \"{live_name}\": rename it first"
+            )));
+        }
+        let live_folder = match folder_setting {
+            Some((id, kind)) => reader
+                .setting_value(id, kind)
+                .await
+                .ok()
+                .map(|v| v.display.trim().to_string())
+                .filter(|f| f.starts_with('/')),
+            None => None,
         };
+        let folder = live_folder.unwrap_or_else(|| {
+            self.model_ref()
+                .ok()
+                .and_then(|m| {
+                    m.settings
+                        .iter()
+                        .find(|s| s.info.name == PRESET_FOLDER_SETTING)
+                        .map(|s| s.value.display.trim().to_string())
+                        .filter(|f| f.starts_with('/'))
+                })
+                .unwrap_or_else(|| PRESET_FOLDER.to_string())
+        });
+        let path = format!("{}/{}.json", folder.trim_end_matches('/'), stem);
         let file = |e: &crate::sd::Entry| json!({ "modified": e.modified, "size": e.size });
         let before = crate::ops::stat(&self.session, &path).await?;
         if let Some(e) = &before
@@ -1373,8 +1414,12 @@ impl Tracker {
         if bus == 0 || bus > count {
             return Err(invalid(format!("bus must be 1–{count}")));
         }
+        let bus_b = u8::try_from(bus)
+            .ok()
+            .filter(|b| *b < 0x80)
+            .ok_or_else(|| invalid(format!("bus {bus} is out of range")))?;
         edit::ascii("bus name", name, BUS_NAME_MAX)?;
-        self.send(wire::bus_name(bus as u8, name)).await?;
+        self.send(wire::bus_name(bus_b, name)).await?;
         let session = self.session.clone();
         let reader = Reader::new(&session, Priority::Client);
         let names = reader.bus_names().await.map_err(read_err)?;

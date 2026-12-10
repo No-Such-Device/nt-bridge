@@ -14,6 +14,7 @@ use crate::reader::{ReadError, Reader};
 use crate::session::{Health, Priority, SessionError};
 use crate::view::ParamRef;
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio::time::{Instant, sleep};
@@ -199,6 +200,9 @@ impl Tracker {
             return;
         }
         if let Err(e) = self.ensure_fresh_inner(want).await {
+            if matches!(e, ReadError::Session(SessionError::NoReply)) {
+                self.structure_due = true;
+            }
             warn!(error = %e, "on-demand read failed");
         }
     }
@@ -357,7 +361,15 @@ impl Tracker {
         if names != old.bus_names {
             let mut new = old;
             if !new.bus_names.is_empty() {
-                self.refresh_bus_enums(&reader, &mut new.slots).await?;
+                match self.refresh_bus_enums(&reader, &mut new.slots).await {
+                    Ok(()) => {}
+                    Err(ReadError::Session(SessionError::NoReply)) => {
+                        self.sync_preset(true, Source::Outside, Priority::Client, false)
+                            .await?;
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             new.bus_names = names;
             self.commit(new, &Source::Outside).await;
@@ -446,14 +458,22 @@ impl Tracker {
                 self.sync_preset(true, Source::Outside, prio, false).await?;
                 return Ok(true);
             }
-            let (value_strings, shape) = reader
+            let (value_strings, shape) = match reader
                 .read_value_strings(
                     slot as u8,
                     &prev.shape,
                     &values,
                     Some((&prev.values, &prev.value_strings)),
                 )
-                .await?;
+                .await
+            {
+                Ok(v) => v,
+                Err(ReadError::Session(SessionError::NoReply)) => {
+                    self.sync_preset(true, Source::Outside, prio, false).await?;
+                    return Ok(true);
+                }
+                Err(e) => return Err(e),
+            };
             if has_dynamic_shape(&header.guid) && program_changed(&prev, &values, &value_strings) {
                 self.sync_preset(true, Source::Outside, prio, false).await?;
                 return Ok(true);
@@ -528,12 +548,13 @@ impl Tracker {
         first: (u8, u8),
         other: &mut broadcast::Receiver<MidiMessage>,
     ) {
-        let mut ccs = vec![first];
+        let mut ccs = BTreeSet::new();
+        ccs.insert(first);
         sleep(self.cfg.hint_delay).await;
         loop {
             match other.try_recv() {
                 Ok(MidiMessage::Short(m)) if m.len() >= 2 && m[0] & 0xF0 == 0xB0 => {
-                    ccs.push((m[0] & 0x0F, m[1] & 0x7F));
+                    ccs.insert((m[0] & 0x0F, m[1] & 0x7F));
                 }
                 Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
                 Err(
@@ -546,6 +567,7 @@ impl Tracker {
         if self.session.health() != Health::Responsive
             || self.session.busy_since().is_some()
             || self.tunnel_due.is_some()
+            || self.edits_waiting.load(Ordering::SeqCst) > 0
         {
             return;
         }
@@ -554,10 +576,11 @@ impl Tracker {
         };
         let now = Instant::now();
         self.echoes
-            .retain(|(at, _)| now.saturating_duration_since(*at) <= ECHO_WINDOW);
-        let echoed = |slot: usize| self.echoes.iter().any(|(_, s)| s.is_none_or(|s| s == slot));
+            .retain(|_, at| now.saturating_duration_since(*at) <= ECHO_WINDOW);
+        let echoed =
+            |slot: usize| self.echoes.contains_key(&None) || self.echoes.contains_key(&Some(slot));
         self.cc_burst
-            .retain(|(at, _)| now.saturating_duration_since(*at) <= CC_BURST_WINDOW);
+            .retain(|_, at| now.saturating_duration_since(*at) <= CC_BURST_WINDOW);
         let mut slots = BTreeSet::new();
         for (ch, cc) in ccs {
             for (slot, param) in cc_targets(model, ch, cc) {
@@ -565,16 +588,10 @@ impl Tracker {
                     continue;
                 }
                 slots.insert(slot);
-                self.cc_burst.push((now, (slot, param)));
+                self.cc_burst.insert((slot, param), now);
             }
         }
-        let distinct = self
-            .cc_burst
-            .iter()
-            .map(|(_, k)| *k)
-            .collect::<BTreeSet<_>>()
-            .len();
-        if distinct > CC_BURST_THRESHOLD {
+        if self.cc_burst.len() > CC_BURST_THRESHOLD {
             self.cc_burst.clear();
             self.sync_background(true).await;
             return;
@@ -602,14 +619,16 @@ impl Tracker {
         req: &crate::edit::EditRequest,
     ) -> Result<(), ReadError> {
         use crate::edit::Edit;
-        let structural = matches!(
+        if matches!(
             req.edit,
-            Edit::AddAlgorithm { .. }
-                | Edit::RemoveAlgorithm { .. }
-                | Edit::MoveAlgorithm { .. }
-                | Edit::RespecifyAlgorithm { .. }
-        );
-        if structural {
+            Edit::AddAlgorithm { .. } | Edit::RemoveAlgorithm { .. } | Edit::MoveAlgorithm { .. }
+        ) {
+            // Confirm every slot's header so settle(Until::Slots) compares
+            // against live hardware even if another slot changed on the panel.
+            self.fresh_preset().await?;
+            return Ok(());
+        }
+        if matches!(req.edit, Edit::RespecifyAlgorithm { .. }) {
             let session = self.session.clone();
             let reader = Reader::new(&session, Priority::Client);
             let count = reader.slot_count().await?;
@@ -639,11 +658,6 @@ impl Tracker {
             } else if self.check_slot_header(slot, Priority::Client).await? {
                 return Ok(());
             }
-        }
-        if let Edit::MoveAlgorithm { slot, to } = req.edit
-            && to != slot
-        {
-            self.check_slot_header(to, Priority::Client).await?;
         }
         Ok(())
     }

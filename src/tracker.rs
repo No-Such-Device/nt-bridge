@@ -1,8 +1,8 @@
-//! Keeping one NT's model fresh (spec §7): an initial full read, on-demand
-//! checks when MCP tools read or edit the model, targeted re-reads when the NT
-//! sends a CC or a tunnel/remote-control write lands, and change events with a
-//! revision number. No background polling: USB traffic can be heard as noise on
-//! the NT's analog outputs.
+//! Keeping one NT's model fresh: an initial full read, on-demand checks when
+//! MCP tools read or edit the model, targeted re-reads when the NT sends a CC
+//! or a tunnel/remote-control write lands, and change events with a revision
+//! number. No background polling: USB traffic can be heard as noise on the
+//! NT's analog outputs.
 
 use crate::codec::MidiMessage;
 use crate::edit::{Edit, EditRequest};
@@ -14,7 +14,7 @@ use crate::protocol::SlotHeader;
 use crate::reader::{ReadError, Reader, ShapeCache};
 use crate::session::{Health, Priority, Request, Session, SessionError};
 use crate::view::ToolError;
-use fresh::{CcKey, Freshness};
+use fresh::Freshness;
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -60,8 +60,8 @@ enum Command {
 
 impl Command {
     /// Answer without doing the work: the tracker has stopped or could not
-    /// read the NT. Edits and tunnel writes no longer wait, so sweeps need
-    /// not give way to them.
+    /// read the NT. Edits and tunnel writes no longer wait, so background
+    /// reads need not give way to them.
     fn fail(self, e: ReadError, waiting: &AtomicUsize) {
         match self {
             Command::Refresh(r) => {
@@ -87,7 +87,7 @@ pub struct ModelHandle {
     model: watch::Receiver<Option<Arc<NtModel>>>,
     log: Arc<Mutex<EventLog>>,
     commands: mpsc::UnboundedSender<Command>,
-    /// Edits and tunnel writes sent but not yet taken; background sweeps
+    /// Edits and tunnel writes sent but not yet taken; background reads
     /// give way to them.
     edits_waiting: Arc<AtomicUsize>,
 }
@@ -241,12 +241,12 @@ struct Tracker {
     model: Option<NtModel>,
     model_tx: watch::Sender<Option<Arc<NtModel>>>,
     log: Arc<Mutex<EventLog>>,
-    /// The next sweep must be a full one (after recovery from an outage).
+    /// The next read must be a full one (after recovery from an outage).
     needs_full_read: bool,
     edits_waiting: Arc<AtomicUsize>,
-    /// A structure check gave way to an edit; the next sweep does it.
+    /// A full structure read gave way or failed; the next read does it.
     structure_due: bool,
-    /// The settings are to be read again (each structure check).
+    /// Settings values need re-reading on the next full sync (e.g. after reconnect).
     settings_due: bool,
     /// What tunnel or remote-control writes can have changed, read back at
     /// `tunnel_due`.
@@ -255,8 +255,8 @@ struct Tracker {
     readback_source: Source,
     /// When each part of the model was last checked against the NT.
     fresh: Freshness,
-    /// Recent incoming CCs within `CC_BURST_WINDOW`, for preset-load detection.
-    cc_burst: Vec<(Instant, CcKey)>,
+    /// Recent mapped `(slot, param)` CCs within `CC_BURST_WINDOW`, for preset-load detection.
+    cc_burst: Vec<(Instant, (usize, u16))>,
     /// Edits the NT answers with CCs of its own (`fresh::ECHO_WINDOW`): when
     /// each ended, and the slot, or `None` for any slot. Their read-back has
     /// already read what those CCs would.
@@ -268,12 +268,12 @@ struct Tracker {
     clock_due: bool,
 }
 
-/// How a sweep ended.
+/// How a model sync ended.
 #[derive(Debug, PartialEq)]
-enum Swept {
+enum SyncOutcome {
     /// Applied; these are the changes it recorded.
     Done(Vec<Change>),
-    /// Stopped early to let an edit go first; nothing applied.
+    /// Stopped early to let a waiting edit or tunnel write go first; nothing applied.
     GaveWay,
 }
 
@@ -415,7 +415,7 @@ impl Tracker {
             self.needs_full_read = true;
             self.settings_due = true;
             self.clock_due = true;
-            self.sweep_logged(true).await;
+            self.sync_background(true).await;
         }
     }
 
@@ -437,12 +437,12 @@ impl Tracker {
         match c {
             Command::Refresh(reply) => {
                 let mut r = self
-                    .sweep_as(true, Source::Outside, Priority::Client, false)
+                    .sync_preset(true, Source::Outside, Priority::Client, false)
                     .await
                     .map(|_| ());
                 if r.is_ok() {
                     r = self
-                        .sweep_settings(Source::Outside, Priority::Client, false)
+                        .sync_settings(Source::Outside, Priority::Client, false)
                         .await
                         .map(|_| ());
                 }
@@ -558,41 +558,38 @@ impl Tracker {
         }
     }
 
-    async fn sweep_logged(&mut self, structure: bool) {
+    async fn sync_background(&mut self, structure: bool) {
         if self.session.health() != Health::Responsive {
             return;
         }
-        // A tunnel write is waiting to be read back: a sweep now would put
-        // its change down to `outside`.
+        // A write read-back is pending: syncing now would misattribute its change to `outside`.
         if self.tunnel_due.is_some() {
             self.structure_due |= structure;
             return;
         }
-        // An SD download holds the NT: a sweep would only wait behind it.
+        // An SD download holds the NT: defer rather than queue behind it.
         if self.session.busy_since().is_some() {
             self.structure_due |= structure;
             return;
         }
         match self
-            .sweep_as(structure, Source::Outside, Priority::Background, true)
+            .sync_preset(structure, Source::Outside, Priority::Background, true)
             .await
         {
-            Ok(Swept::GaveWay) => self.structure_due |= structure,
-            Ok(Swept::Done(_)) if self.settings_due => {
+            Ok(SyncOutcome::GaveWay) => self.structure_due |= structure,
+            Ok(SyncOutcome::Done(_)) if self.settings_due => {
                 match self
-                    .sweep_settings(Source::Outside, Priority::Background, true)
+                    .sync_settings(Source::Outside, Priority::Background, true)
                     .await
                 {
-                    Ok(Swept::Done(_)) => self.settings_due = false,
-                    Ok(Swept::GaveWay) => {}
-                    Err(e) => warn!(error = %e, "settings sweep failed"),
+                    Ok(SyncOutcome::Done(_)) => self.settings_due = false,
+                    Ok(SyncOutcome::GaveWay) => {}
+                    Err(e) => warn!(error = %e, "settings read failed"),
                 }
             }
-            Ok(Swept::Done(_)) => {}
+            Ok(SyncOutcome::Done(_)) => {}
             Err(e) => {
-                // Most often the preset changed during the sweep (a slot
-                // went); a structure check reads it as it now is.
-                warn!(error = %e, structure, "sweep failed; checking the structure next");
+                warn!(error = %e, structure, "background read failed; checking structure next");
                 self.structure_due = true;
             }
         }
@@ -634,22 +631,21 @@ impl Tracker {
         }
     }
 
-    /// Re-read and report differences. A value sweep reads slot headers,
-    /// values and value strings; a structure check (`structure`, or any
-    /// change to the preset's name or list of algorithms) also reads
-    /// mappings, bus names and perf items.
-    ///
-    /// `source` is what the changes are put down to; a background sweep
-    /// (`give_way`) stops early, applying nothing, when an edit is waiting.
-    async fn sweep_as(
+    /// Re-read the preset and record differences under `source`.
+    /// When `structure` is false, reads slot headers, values, and incremental
+    /// value strings; when `structure` is true (or the preset name or slot
+    /// layout changed), also reads mappings, bus names, and perf items.
+    /// With `give_way`, stops early without applying if an edit or tunnel
+    /// write is waiting.
+    async fn sync_preset(
         &mut self,
         structure: bool,
         source: Source,
         prio: Priority,
         give_way: bool,
-    ) -> Result<Swept, ReadError> {
+    ) -> Result<SyncOutcome, ReadError> {
         let Some(model) = self.model.as_ref() else {
-            return Ok(Swept::Done(vec![]));
+            return Ok(SyncOutcome::Done(vec![]));
         };
         let old = model.preset.clone();
         let session = self.session.clone();
@@ -658,7 +654,7 @@ impl Tracker {
         let yield_now = move || give_way && waiting.load(Ordering::SeqCst) > 0;
         let stop: &(dyn Fn() -> bool + Send + Sync) = &yield_now;
         if stop() {
-            return Ok(Swept::GaveWay);
+            return Ok(SyncOutcome::GaveWay);
         }
         let count = reader.slot_count().await?;
         let name = reader.preset_name().await?;
@@ -677,15 +673,15 @@ impl Tracker {
         let mut slots = Vec::with_capacity(headers.len());
         for (s, header) in headers.into_iter().enumerate() {
             if yield_now() {
-                return Ok(Swept::GaveWay);
+                return Ok(SyncOutcome::GaveWay);
             }
             let prev = if rearranged { None } else { old.slots.get(s) };
             match self
-                .sweep_slot(&reader, s as u8, header, prev, structure, stop)
+                .sync_slot(&reader, s as u8, header, prev, structure, stop)
                 .await?
             {
                 Some(slot) => slots.push(slot),
-                None => return Ok(Swept::GaveWay),
+                None => return Ok(SyncOutcome::GaveWay),
             }
         }
         let (bus_names, perf_items) = if structure {
@@ -694,7 +690,7 @@ impl Tracker {
             (old.bus_names.clone(), old.perf_items.clone())
         };
         if yield_now() {
-            return Ok(Swept::GaveWay);
+            return Ok(SyncOutcome::GaveWay);
         }
         if bus_names != old.bus_names && !old.bus_names.is_empty() {
             self.refresh_bus_enums(&reader, &mut slots).await?;
@@ -728,22 +724,21 @@ impl Tracker {
         if info_changed {
             self.publish();
         }
-        let done = Swept::Done(changes);
-        fresh::mark_swept(&mut self.fresh, structure, &done);
+        let done = SyncOutcome::Done(changes);
+        fresh::mark_synced(&mut self.fresh, structure, &done);
         Ok(done)
     }
 
-    /// Read every setting's value again and report the differences, put
-    /// down to `source`. A background sweep (`give_way`) stops early,
-    /// applying nothing, when an edit is waiting.
-    async fn sweep_settings(
+    /// Re-read every setting's value and record differences under `source`.
+    /// With `give_way`, stops early without applying when an edit is waiting.
+    async fn sync_settings(
         &mut self,
         source: Source,
         prio: Priority,
         give_way: bool,
-    ) -> Result<Swept, ReadError> {
+    ) -> Result<SyncOutcome, ReadError> {
         let Some(model) = self.model.as_ref() else {
-            return Ok(Swept::Done(vec![]));
+            return Ok(SyncOutcome::Done(vec![]));
         };
         let old = model.settings.clone();
         let session = self.session.clone();
@@ -752,7 +747,7 @@ impl Tracker {
         let mut new = old.clone();
         for s in &mut new {
             if give_way && self.edits_waiting.load(Ordering::SeqCst) > 0 {
-                return Ok(Swept::GaveWay);
+                return Ok(SyncOutcome::GaveWay);
             }
             s.value = reader.setting_value(s.info.id, s.info.kind).await?;
         }
@@ -769,7 +764,7 @@ impl Tracker {
             self.record(source, changes.clone());
         }
         self.fresh.mark_settings(Instant::now());
-        Ok(Swept::Done(changes))
+        Ok(SyncOutcome::Done(changes))
     }
 
     /// A bus rename changes the enum strings of bus parameters (spec §5.1).
@@ -796,7 +791,7 @@ impl Tracker {
     /// One slot. `prev` is the same slot as last read, if it still holds the
     /// same algorithm with the same specifications. `None` if it stopped for
     /// `stop` (an edit is waiting).
-    async fn sweep_slot(
+    async fn sync_slot(
         &mut self,
         reader: &Reader<'_>,
         s: u8,

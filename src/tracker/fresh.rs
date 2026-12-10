@@ -6,9 +6,10 @@
 //! turn costs one check), edits verify the target before writing, and CCs
 //! from the NT re-read only the slot(s) they map to.
 
-use super::{Swept, Tracker, program_changed};
+use super::{SyncOutcome, Tracker, program_changed};
 use crate::codec::MidiMessage;
 use crate::model::{NtInfo, NtModel, Source, has_dynamic_shape};
+use crate::protocol::SlotHeader;
 use crate::reader::{ReadError, Reader};
 use crate::session::{Health, Priority, SessionError};
 use crate::view::ParamRef;
@@ -151,10 +152,14 @@ impl Freshness {
     }
 }
 
-/// Key for counting distinct mapped parameters in a 200 ms burst.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum CcKey {
-    Param(usize, u16),
+/// Result of checking one slot's `0x40` header against the cached model.
+enum HeaderCheck {
+    /// Slot matches our cached algorithm/specs (and dynamic slot name).
+    Matched(SlotHeader),
+    /// Out-of-bounds slot absent on the NT too (nothing to escalate).
+    Missing,
+    /// Mismatch or vanished slot triggered a full structure read.
+    Escalated,
 }
 
 /// Which `(slot, parameter)` pairs a MIDI CC on `(channel, cc)` maps to in
@@ -200,10 +205,10 @@ impl Tracker {
 
     async fn ensure_fresh_inner(&mut self, want: Fresh) -> Result<(), ReadError> {
         if self.needs_full_read || self.structure_due {
-            self.sweep_as(true, Source::Outside, Priority::Client, false)
+            self.sync_preset(true, Source::Outside, Priority::Client, false)
                 .await?;
             if self.settings_due {
-                self.sweep_settings(Source::Outside, Priority::Client, false)
+                self.sync_settings(Source::Outside, Priority::Client, false)
                     .await?;
                 self.settings_due = false;
             }
@@ -220,11 +225,13 @@ impl Tracker {
                 if self.fresh.values_fresh(Instant::now(), w) {
                     return Ok(());
                 }
-                self.sweep_values_or_escalate().await
+                self.sync_values_or_escalate(Source::Outside, Priority::Client)
+                    .await
             }
             Fresh::Routing => {
                 if !self.fresh.values_fresh(Instant::now(), w) {
-                    self.sweep_values_or_escalate().await?;
+                    self.sync_values_or_escalate(Source::Outside, Priority::Client)
+                        .await?;
                 }
                 if !self.fresh.buses_fresh(Instant::now(), w) {
                     self.fresh_buses().await?;
@@ -253,7 +260,7 @@ impl Tracker {
             }
             Fresh::Settings => {
                 if !self.fresh.settings_fresh(Instant::now(), w) {
-                    self.sweep_settings(Source::Outside, Priority::Client, false)
+                    self.sync_settings(Source::Outside, Priority::Client, false)
                         .await?;
                 }
                 Ok(())
@@ -261,18 +268,18 @@ impl Tracker {
         }
     }
 
-    /// Light values sweep across all slots; if a slot vanishes mid-read
+    /// Light values read across all slots; if a slot vanishes mid-read
     /// (`NoReply`), immediately re-read the structure so the caller gets a
     /// consistent model without marking the NT unresponsive.
-    async fn sweep_values_or_escalate(&mut self) -> Result<(), ReadError> {
-        match self
-            .sweep_as(false, Source::Outside, Priority::Client, false)
-            .await
-        {
+    pub(super) async fn sync_values_or_escalate(
+        &mut self,
+        source: Source,
+        prio: Priority,
+    ) -> Result<(), ReadError> {
+        match self.sync_preset(false, source.clone(), prio, false).await {
             Ok(_) => Ok(()),
             Err(ReadError::Session(SessionError::NoReply)) => {
-                self.sweep_as(true, Source::Outside, Priority::Client, false)
-                    .await?;
+                self.sync_preset(true, source, prio, false).await?;
                 Ok(())
             }
             Err(e) => Err(e),
@@ -291,7 +298,7 @@ impl Tracker {
         let count = reader.slot_count().await?;
         let name = reader.preset_name().await?;
         if name != old.name || count.slots as usize != old.slots.len() {
-            self.sweep_as(true, Source::Outside, Priority::Client, false)
+            self.sync_preset(true, Source::Outside, Priority::Client, false)
                 .await?;
             return Ok(());
         }
@@ -300,7 +307,7 @@ impl Tracker {
             match reader.slot_header(s).await {
                 Ok(h) => headers.push(h),
                 Err(ReadError::Session(SessionError::NoReply)) => {
-                    self.sweep_as(true, Source::Outside, Priority::Client, false)
+                    self.sync_preset(true, Source::Outside, Priority::Client, false)
                         .await?;
                     return Ok(());
                 }
@@ -313,7 +320,7 @@ impl Tracker {
                 || (has_dynamic_shape(&h.guid) && h.name != p.name)
         });
         if changed_structure {
-            self.sweep_as(true, Source::Outside, Priority::Client, false)
+            self.sync_preset(true, Source::Outside, Priority::Client, false)
                 .await?;
             return Ok(());
         }
@@ -359,6 +366,47 @@ impl Tracker {
         Ok(())
     }
 
+    /// Read one slot's `0x40` header and verify it still matches the cached
+    /// slot's algorithm, specifications, and (for dynamic slots) name.
+    /// Escalates to a full structure read on any mismatch or vanished slot.
+    async fn read_matching_header(
+        &mut self,
+        slot: usize,
+        prio: Priority,
+    ) -> Result<HeaderCheck, ReadError> {
+        if slot >= 127 {
+            return Ok(HeaderCheck::Missing);
+        }
+        let session = self.session.clone();
+        let reader = Reader::new(&session, prio);
+        let cached_len = self.model.as_ref().map_or(0, |m| m.preset.slots.len());
+        let header = match reader.slot_header(slot as u8).await {
+            Ok(h) => h,
+            Err(ReadError::Session(SessionError::NoReply)) => {
+                if slot < cached_len {
+                    self.sync_preset(true, Source::Outside, prio, false).await?;
+                    return Ok(HeaderCheck::Escalated);
+                }
+                return Ok(HeaderCheck::Missing);
+            }
+            Err(e) => return Err(e),
+        };
+        if slot >= cached_len {
+            self.sync_preset(true, Source::Outside, prio, false).await?;
+            return Ok(HeaderCheck::Escalated);
+        }
+        let prev = &self.model.as_ref().unwrap().preset.slots[slot];
+        let specs = header.specifications.as_deref().unwrap_or_default();
+        if header.guid != prev.guid
+            || specs != prev.specifications
+            || (has_dynamic_shape(&header.guid) && header.name != prev.name)
+        {
+            self.sync_preset(true, Source::Outside, prio, false).await?;
+            return Ok(HeaderCheck::Escalated);
+        }
+        Ok(HeaderCheck::Matched(header))
+    }
+
     /// Check one slot's header (`0x40`), values (`0x44`), and incremental
     /// value strings (`0x50`), plus its `0x4B` mappings when `detail` is set.
     /// Escalates to a full structure read if the slot vanished, appeared,
@@ -380,41 +428,22 @@ impl Tracker {
         let session = self.session.clone();
         let reader = Reader::new(&session, prio);
         if force || !self.fresh.slot_fresh(slot, now, w) {
-            let cached_len = self.model.as_ref().map_or(0, |m| m.preset.slots.len());
-            let header = match reader.slot_header(slot as u8).await {
-                Ok(h) => h,
-                Err(ReadError::Session(SessionError::NoReply)) => {
-                    if slot < cached_len {
-                        self.sweep_as(true, Source::Outside, prio, false).await?;
-                        return Ok(true);
-                    }
-                    return Ok(false);
-                }
-                Err(e) => return Err(e),
+            let header = match self.read_matching_header(slot, prio).await? {
+                HeaderCheck::Matched(h) => h,
+                HeaderCheck::Missing => return Ok(false),
+                HeaderCheck::Escalated => return Ok(true),
             };
-            if slot >= cached_len {
-                self.sweep_as(true, Source::Outside, prio, false).await?;
-                return Ok(true);
-            }
             let prev = self.model.as_ref().unwrap().preset.slots[slot].clone();
-            let specs = header.specifications.clone().unwrap_or_default();
-            if header.guid != prev.guid
-                || specs != prev.specifications
-                || (has_dynamic_shape(&header.guid) && header.name != prev.name)
-            {
-                self.sweep_as(true, Source::Outside, prio, false).await?;
-                return Ok(true);
-            }
             let values = match reader.values(slot as u8).await {
                 Ok(v) => v,
                 Err(ReadError::Session(SessionError::NoReply)) => {
-                    self.sweep_as(true, Source::Outside, prio, false).await?;
+                    self.sync_preset(true, Source::Outside, prio, false).await?;
                     return Ok(true);
                 }
                 Err(e) => return Err(e),
             };
             if values.len() != prev.shape.parameters.len() {
-                self.sweep_as(true, Source::Outside, prio, false).await?;
+                self.sync_preset(true, Source::Outside, prio, false).await?;
                 return Ok(true);
             }
             let (value_strings, shape) = reader
@@ -426,7 +455,7 @@ impl Tracker {
                 )
                 .await?;
             if has_dynamic_shape(&header.guid) && program_changed(&prev, &values, &value_strings) {
-                self.sweep_as(true, Source::Outside, prio, false).await?;
+                self.sync_preset(true, Source::Outside, prio, false).await?;
                 return Ok(true);
             }
             let mut new = self.model.as_ref().unwrap().preset.clone();
@@ -450,7 +479,7 @@ impl Tracker {
             let mappings = match reader.mappings(slot as u8, param_count).await {
                 Ok(m) => m,
                 Err(ReadError::Session(SessionError::NoReply)) => {
-                    self.sweep_as(true, Source::Outside, prio, false).await?;
+                    self.sync_preset(true, Source::Outside, prio, false).await?;
                     return Ok(true);
                 }
                 Err(e) => return Err(e),
@@ -469,7 +498,7 @@ impl Tracker {
         let m = match reader.mapping(slot as u8, n).await {
             Ok(m) => m,
             Err(ReadError::Session(SessionError::NoReply)) => {
-                self.sweep_as(true, Source::Outside, Priority::Client, false)
+                self.sync_preset(true, Source::Outside, Priority::Client, false)
                     .await?;
                 return Ok(());
             }
@@ -489,17 +518,11 @@ impl Tracker {
     /// Handle incoming CCs from the NT: coalesce over `hint_delay`, then
     /// re-read only the slot(s) whose MIDI mappings they match, and treat
     /// more than 8 distinct mapped parameters within 200 ms as a preset load
-    /// (full read), as nt_helper does.
+    /// (full read).
     ///
-    /// What the NT sends was measured on fw 1.21.0beta (2026-12-09, spec
-    /// §7): a CC for a MIDI-mapped parameter when it changes, by front panel
-    /// (one per encoder step) or by SysEx, and for each mapped parameter of
-    /// a preset as it loads. Nothing for unmapped parameters, and nothing on
-    /// loading a preset with no MIDI mappings. A CC that matches no mapping
-    /// is ignored: it is an algorithm's own MIDI output (MIDI CC Generator,
-    /// sequencer heads), which looks the same, or a mapping made since the
-    /// last read. CCs for what the Bridge's own edits just changed are their
-    /// echo and are ignored too.
+    /// Unmatched CCs are ignored (algorithms such as MIDI CC Generator and
+    /// sequencers emit their own CCs on the same stream), as are echo CCs
+    /// emitted within `ECHO_WINDOW` after the Bridge's own edits.
     pub(super) async fn handle_ccs(
         &mut self,
         first: (u8, u8),
@@ -542,7 +565,7 @@ impl Tracker {
                     continue;
                 }
                 slots.insert(slot);
-                self.cc_burst.push((now, CcKey::Param(slot, param)));
+                self.cc_burst.push((now, (slot, param)));
             }
         }
         let distinct = self
@@ -553,7 +576,7 @@ impl Tracker {
             .len();
         if distinct > CC_BURST_THRESHOLD {
             self.cc_burst.clear();
-            self.sweep_logged(true).await;
+            self.sync_background(true).await;
             return;
         }
         for slot in slots {
@@ -592,7 +615,7 @@ impl Tracker {
             let count = reader.slot_count().await?;
             let cached = self.model.as_ref().map_or(0, |m| m.preset.slots.len());
             if count.slots as usize != cached {
-                self.sweep_as(true, Source::Outside, Priority::Client, false)
+                self.sync_preset(true, Source::Outside, Priority::Client, false)
                     .await?;
                 return Ok(());
             }
@@ -626,40 +649,14 @@ impl Tracker {
     }
 
     /// Check one slot's `0x40` header only (1 message) and escalate to a full
-    /// structure read if it vanished, appeared, changed GUID/specifications,
-    /// or (for Lua Script / Three Pot) changed name. Returns `true` if it
-    /// escalated to a full read.
+    /// structure read on mismatch. Returns `true` if it escalated.
     async fn check_slot_header(&mut self, slot: usize, prio: Priority) -> Result<bool, ReadError> {
-        if slot >= 127 {
-            return Ok(false);
-        }
-        let session = self.session.clone();
-        let reader = Reader::new(&session, prio);
-        let cached_len = self.model.as_ref().map_or(0, |m| m.preset.slots.len());
-        let header = match reader.slot_header(slot as u8).await {
-            Ok(h) => h,
-            Err(ReadError::Session(SessionError::NoReply)) => {
-                if slot < cached_len {
-                    self.sweep_as(true, Source::Outside, prio, false).await?;
-                    return Ok(true);
-                }
-                return Ok(false);
-            }
-            Err(e) => return Err(e),
+        let header = match self.read_matching_header(slot, prio).await? {
+            HeaderCheck::Matched(h) => h,
+            HeaderCheck::Missing => return Ok(false),
+            HeaderCheck::Escalated => return Ok(true),
         };
-        if slot >= cached_len {
-            self.sweep_as(true, Source::Outside, prio, false).await?;
-            return Ok(true);
-        }
         let prev = &self.model.as_ref().unwrap().preset.slots[slot];
-        let specs = header.specifications.clone().unwrap_or_default();
-        if header.guid != prev.guid
-            || specs != prev.specifications
-            || (has_dynamic_shape(&header.guid) && header.name != prev.name)
-        {
-            self.sweep_as(true, Source::Outside, prio, false).await?;
-            return Ok(true);
-        }
         if header.name != prev.name || header.style != prev.style {
             let mut new = self.model.as_ref().unwrap().preset.clone();
             new.slots[slot].name = header.name;
@@ -670,9 +667,9 @@ impl Tracker {
     }
 }
 
-/// Ensure a sweep result's freshness is recorded (`Swept::Done` only).
-pub(super) fn mark_swept(fresh: &mut Freshness, structure: bool, r: &Swept) {
-    if matches!(r, Swept::Done(_)) {
+/// Record freshness timestamps when a preset sync completed.
+pub(super) fn mark_synced(fresh: &mut Freshness, structure: bool, r: &SyncOutcome) {
+    if matches!(r, SyncOutcome::Done(_)) {
         let now = Instant::now();
         if structure {
             fresh.mark_full(now);

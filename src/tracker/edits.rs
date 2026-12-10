@@ -1,7 +1,7 @@
 //! Confirmed changes (spec §6): check, write, read back what the write can
 //! affect, record it as the client's change, and say what the NT now holds.
 
-use super::{Swept, Tracker};
+use super::{SyncOutcome, Tracker};
 use crate::edit::setting::{self, SYSEX_ID_SETTING, SettingInput, SettingRef, Want};
 use crate::edit::{
     self, Edit, EditRequest, MappingFields, MappingKind, StylePatch, ValueSpec, change_mapping,
@@ -280,15 +280,33 @@ impl Tracker {
         }
     }
 
-    /// A full re-read after a structural write, put down to the client.
+    /// A full re-read after a structural write, attributed to the client.
     async fn reread(&mut self, source: &Source) -> Result<Vec<Change>, ToolError> {
         match self
-            .sweep_as(true, source.clone(), Priority::Client, false)
+            .sync_preset(true, source.clone(), Priority::Client, false)
             .await
             .map_err(read_err)?
         {
-            Swept::Done(c) => Ok(c),
-            Swept::GaveWay => unreachable!("client re-reads never give way"),
+            SyncOutcome::Done(c) => Ok(c),
+            SyncOutcome::GaveWay => unreachable!("client re-reads never give way"),
+        }
+    }
+
+    async fn reread_settings(&mut self, source: &Source) -> Result<Vec<Change>, ToolError> {
+        match self
+            .sync_settings(source.clone(), Priority::Client, false)
+            .await
+            .map_err(read_err)?
+        {
+            SyncOutcome::Done(c) => Ok(c),
+            SyncOutcome::GaveWay => unreachable!("client re-reads never give way"),
+        }
+    }
+
+    fn publish_sysex_id(&mut self) {
+        if let Some(m) = self.model.as_mut() {
+            m.info.sysex_id = self.session.sysex_id();
+            self.publish();
         }
     }
 
@@ -303,18 +321,7 @@ impl Tracker {
         }
         // Reject pure argument errors before sending any pre-check to the NT.
         if let Edit::SetMapping { kind, fields, .. } = &req.edit {
-            if *fields == MappingFields::default() {
-                return Err(invalid(
-                    "give at least one mapping field (source, input, volts, cc, …) next to `kind`",
-                ));
-            }
-            let wrong = edit::misplaced(*kind, fields);
-            if !wrong.is_empty() {
-                return Err(invalid(format!(
-                    "not for a {kind:?} mapping: {}",
-                    wrong.join(", ")
-                )));
-            }
+            fields.validate(*kind)?;
         }
         self.precheck_edit(&req).await.map_err(read_err)?;
         let model = self.model_ref()?;
@@ -783,20 +790,6 @@ impl Tracker {
         f: &MappingFields,
         source: &Source,
     ) -> Result<Value, ToolError> {
-        if *f == MappingFields::default() {
-            // Fields go at the top level of the arguments; a misplaced
-            // object would otherwise rewrite the mapping unchanged.
-            return Err(invalid(
-                "give at least one mapping field (source, input, volts, cc, …) next to `kind`",
-            ));
-        }
-        let wrong = edit::misplaced(kind, f);
-        if !wrong.is_empty() {
-            return Err(invalid(format!(
-                "not for a {kind:?} mapping: {}",
-                wrong.join(", ")
-            )));
-        }
         let model = self.model_ref()?;
         let s = &model.preset.slots[slot];
         let n = view::parameter(s, parameter)?;
@@ -1444,19 +1437,11 @@ impl Tracker {
             Some(id) => self.follow_sysex_id(id).await?,
             None => false,
         };
-        if moved && let Some(m) = self.model.as_mut() {
-            m.info.sysex_id = self.session.sysex_id();
-            self.publish();
+        if moved {
+            self.publish_sysex_id();
         }
         let held = self.await_setting(&info, &want).await?;
-        let changes = match self
-            .sweep_settings(source.clone(), Priority::Client, false)
-            .await
-            .map_err(read_err)?
-        {
-            Swept::Done(c) => c,
-            Swept::GaveWay => unreachable!("client re-reads never give way"),
-        };
+        let changes = self.reread_settings(source).await?;
         let now = self
             .model_ref()?
             .settings
@@ -1509,18 +1494,10 @@ impl Tracker {
         self.send(setting::revert()).await?;
         sleep(REVERT_SETTLE).await;
         let moved = self.find_sysex_id().await?;
-        if moved && let Some(m) = self.model.as_mut() {
-            m.info.sysex_id = self.session.sysex_id();
-            self.publish();
+        if moved {
+            self.publish_sysex_id();
         }
-        let changes = match self
-            .sweep_settings(source.clone(), Priority::Client, false)
-            .await
-            .map_err(read_err)?
-        {
-            Swept::Done(c) => c,
-            Swept::GaveWay => unreachable!("client re-reads never give way"),
-        };
+        let changes = self.reread_settings(source).await?;
         let mut notes = vec![
             "the NT does not answer a revert, and the saved values cannot be read; changes lists what it altered",
         ];

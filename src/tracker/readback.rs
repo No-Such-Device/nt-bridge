@@ -37,7 +37,7 @@ pub enum Scope {
     /// The NT's settings: one written (`0x66`), or reverted or reset
     /// (`0x67`).
     Settings,
-    /// A write the Bridge cannot classify: a full value sweep.
+    /// A write the Bridge cannot classify: a full values read.
     Unknown,
 }
 
@@ -125,18 +125,19 @@ impl Tracker {
     ) -> Result<(), ReadError> {
         debug!(?scopes, ?source, "read-back after writes");
         if scopes.contains(&Scope::Settings) {
-            self.sweep_settings(source.clone(), Priority::Background, false)
+            self.sync_settings(source.clone(), Priority::Background, false)
                 .await?;
         }
         if scopes.contains(&Scope::Structure) {
-            self.sweep_as(true, source, Priority::Background, false)
+            self.sync_preset(true, source, Priority::Background, false)
                 .await?;
             return Ok(());
         }
         let swept = scopes.contains(&Scope::Unknown);
         if swept {
-            // Values, value strings, names and styles of every slot.
-            self.sweep_as(false, source.clone(), Priority::Background, false)
+            // Values, value strings, names and styles of every slot; escalates
+            // to a full structure read if a slot vanished mid-read.
+            self.sync_values_or_escalate(source.clone(), Priority::Background)
                 .await?;
         }
         let session = self.session.clone();
@@ -225,7 +226,7 @@ impl Tracker {
             }
         }
         if reshaped {
-            self.sweep_as(true, source, Priority::Background, false)
+            self.sync_preset(true, source, Priority::Background, false)
                 .await?;
         }
         Ok(())

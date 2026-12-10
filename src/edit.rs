@@ -93,6 +93,25 @@ pub struct MappingFields {
     pub lower_label: Option<String>,
 }
 
+impl MappingFields {
+    /// Validate that at least one field is set and every set field belongs to `kind`.
+    pub fn validate(&self, kind: MappingKind) -> Result<(), ToolError> {
+        if *self == MappingFields::default() {
+            return Err(invalid(
+                "give at least one mapping field (source, input, volts, cc, …) next to `kind`",
+            ));
+        }
+        let wrong = misplaced(kind, self);
+        if !wrong.is_empty() {
+            return Err(invalid(format!(
+                "not for a {kind:?} mapping: {}",
+                wrong.join(", ")
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DisplayMode {

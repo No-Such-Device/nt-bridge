@@ -511,3 +511,182 @@ async fn a_remount_is_confirmed_by_the_card_listing() {
     let (s, _, _) = card_full(&["/"], usize::MAX);
     assert_eq!(remount(&s).await.unwrap()["remounted"], true);
 }
+
+#[tokio::test]
+async fn a_file_is_read_in_pieces_from_one_download() {
+    let (s, files) = card(&["/", "/presets"]);
+    let data: Vec<u8> = (0..1300u32).map(|i| (i * 31 % 256) as u8).collect();
+    write(&s, "/presets/a.bin", &data, false, 1 << 20)
+        .await
+        .unwrap();
+    let cache = FileCache::default();
+    let piece = |v: &Value| {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD
+            .decode(v["base64"].as_str().unwrap())
+            .unwrap()
+    };
+
+    let v = read_range(
+        &s,
+        &cache,
+        "nt",
+        "/presets/a.bin",
+        1 << 20,
+        Piece {
+            offset: 0,
+            length: Some(500),
+            as_text: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            v["size"].clone(),
+            v["length"].clone(),
+            v["next_offset"].clone()
+        ),
+        (json!(1300), json!(500), json!(500))
+    );
+    assert_eq!(piece(&v), data[..500]);
+
+    // The card changes the bytes but lists the same size and stamp: the
+    // next piece comes from the file the Bridge kept, not a new download.
+    files
+        .lock()
+        .unwrap()
+        .get_mut("/presets/a.bin")
+        .unwrap()
+        .fill(0);
+    let v = read_range(
+        &s,
+        &cache,
+        "nt",
+        "/presets/a.bin",
+        1 << 20,
+        Piece {
+            offset: 500,
+            length: None,
+            as_text: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(piece(&v), data[500..]);
+    assert!(v.get("next_offset").is_none(), "the rest fits");
+    // Another NT, or a cleared cache, downloads again.
+    let v = read_range(
+        &s,
+        &cache,
+        "other",
+        "/presets/a.bin",
+        1 << 20,
+        Piece {
+            offset: 0,
+            length: Some(4),
+            as_text: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(piece(&v), [0; 4]);
+
+    // At the end: nothing more. Past it, or a bad length: refused.
+    let v = read_range(
+        &s,
+        &cache,
+        "nt",
+        "/presets/a.bin",
+        1 << 20,
+        Piece {
+            offset: 1300,
+            length: None,
+            as_text: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(v["length"], 0);
+    for (offset, length) in [(1301, None), (0, Some(0)), (0, Some(READ_MAX + 1))] {
+        let e = read_range(
+            &s,
+            &cache,
+            "nt",
+            "/presets/a.bin",
+            1 << 20,
+            Piece {
+                offset,
+                length,
+                as_text: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.code, code::INVALID, "{offset} {length:?}");
+    }
+}
+
+#[tokio::test]
+async fn text_pieces_end_on_a_whole_character() {
+    let (s, _files) = card(&["/", "/presets"]);
+    write(&s, "/presets/t.txt", "hé€x".as_bytes(), false, 1 << 20)
+        .await
+        .unwrap();
+    let cache = FileCache::default();
+    let read = |offset, length| {
+        let (s, cache) = (&s, &cache);
+        async move {
+            read_range(
+                s,
+                cache,
+                "nt",
+                "/presets/t.txt",
+                1 << 20,
+                Piece {
+                    offset,
+                    length: Some(length),
+                    as_text: true,
+                },
+            )
+            .await
+        }
+    };
+    // "h" is 1 byte, "é" 2, "€" 3: a 2-byte piece stops before the é.
+    let v = read(0, 2).await.unwrap();
+    assert_eq!(
+        (v["text"].clone(), v["next_offset"].clone()),
+        (json!("h"), json!(1))
+    );
+    let v = read(1, 4).await.unwrap();
+    assert_eq!(
+        (v["text"].clone(), v["next_offset"].clone()),
+        (json!("é"), json!(3))
+    );
+    let v = read(3, 100).await.unwrap();
+    assert_eq!(v["text"], "€x");
+    assert!(v.get("next_offset").is_none());
+    let e = read(2, 10).await.unwrap_err();
+    assert!(e.message.contains("inside a character"), "{}", e.message);
+    let e = read(3, 2).await.unwrap_err();
+    assert!(e.message.contains("too short"), "{}", e.message);
+
+    write(&s, "/presets/b.bin", &[0x66, 0xFF, 0x66], false, 1 << 20)
+        .await
+        .unwrap();
+    let e = read_range(
+        &s,
+        &cache,
+        "nt",
+        "/presets/b.bin",
+        1 << 20,
+        Piece {
+            offset: 0,
+            length: None,
+            as_text: true,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(e.message.contains("not UTF-8"), "{}", e.message);
+}

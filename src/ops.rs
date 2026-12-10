@@ -243,8 +243,14 @@ fn too_large(what: &str, size: usize, max: usize) -> ToolError {
     )
 }
 
-/// `read_sd_file`.
+/// `read_sd_file`: the whole file, after checking its listing.
 pub async fn read(session: &Session, path: &str, max: usize) -> Result<Vec<u8>, ToolError> {
+    let entry = file_entry(session, path, max).await?;
+    download(session, path, &entry).await
+}
+
+/// The listing of a file `read_sd_file` may read.
+async fn file_entry(session: &Session, path: &str, max: usize) -> Result<Entry, ToolError> {
     check_path(path)?;
     let entry = stat(session, path)
         .await?
@@ -255,6 +261,13 @@ pub async fn read(session: &Session, path: &str, max: usize) -> Result<Vec<u8>, 
     if entry.size > max as u64 {
         return Err(too_large(path, entry.size as usize, max));
     }
+    Ok(entry)
+}
+
+/// Download a whole file (the NT has no partial download: offset and count
+/// fields after the path are ignored, checked on fw 1.21.0beta) and check
+/// its length against the listing.
+async fn download(session: &Session, path: &str, entry: &Entry) -> Result<Vec<u8>, ToolError> {
     let p = sd(session, sd::download(path)).await?;
     let bytes = sd::parse_download(&p)
         .ok_or_else(|| ToolError::new(code::NT_ERROR, "unexpected download reply"))?;
@@ -269,6 +282,140 @@ pub async fn read(session: &Session, path: &str, max: usize) -> Result<Vec<u8>, 
         ));
     }
     Ok(bytes)
+}
+
+/// The last file `read_sd_file` downloaded, so that reading it a piece at
+/// a time downloads it once. Shared by every MCP session.
+#[derive(Default)]
+pub struct FileCache(std::sync::Mutex<Option<Cached>>);
+
+struct Cached {
+    nt: String,
+    path: String,
+    size: u64,
+    modified: Option<String>,
+    bytes: std::sync::Arc<Vec<u8>>,
+}
+
+impl FileCache {
+    /// Forget the file: the Bridge changed something on the card.
+    pub fn clear(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+
+    fn get(&self, nt: &str, path: &str, entry: &Entry) -> Option<std::sync::Arc<Vec<u8>>> {
+        let c = self.0.lock().unwrap();
+        let c = c.as_ref()?;
+        (c.nt == nt
+            && c.path.eq_ignore_ascii_case(path)
+            && c.size == entry.size
+            && c.modified == entry.modified)
+            .then(|| c.bytes.clone())
+    }
+
+    fn put(&self, nt: &str, path: &str, entry: &Entry, bytes: std::sync::Arc<Vec<u8>>) {
+        *self.0.lock().unwrap() = Some(Cached {
+            nt: nt.to_string(),
+            path: path.to_string(),
+            size: entry.size,
+            modified: entry.modified.clone(),
+            bytes,
+        });
+    }
+}
+
+/// Which part of a file `read_sd_file` returns, and how.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Piece {
+    pub offset: usize,
+    pub length: Option<usize>,
+    pub as_text: bool,
+}
+
+/// Most of a file one `read_sd_file` reply carries, and the default.
+pub const READ_MAX: usize = 64 << 10;
+pub const READ_DEFAULT: usize = 32 << 10;
+
+/// `read_sd_file`: `length` bytes from `offset`. The file is downloaded
+/// whole and kept, so the next piece comes from the Bridge, as long as the
+/// card still lists it with the same size and date stamp. With `as_text`
+/// the piece ends before a character the length would cut.
+pub async fn read_range(
+    session: &Session,
+    cache: &FileCache,
+    nt: &str,
+    path: &str,
+    max: usize,
+    piece: Piece,
+) -> Result<Value, ToolError> {
+    let Piece {
+        offset,
+        length,
+        as_text,
+    } = piece;
+    let entry = file_entry(session, path, max).await?;
+    let size = entry.size as usize;
+    if offset > size {
+        return Err(invalid(format!(
+            "offset {offset} is past the end ({size} bytes)"
+        )));
+    }
+    let length = length.unwrap_or(READ_DEFAULT);
+    if !(1..=READ_MAX).contains(&length) {
+        return Err(invalid(format!("length is 1 to {READ_MAX}")));
+    }
+    let bytes = match cache.get(nt, path, &entry) {
+        Some(b) => b,
+        None => {
+            let b = std::sync::Arc::new(download(session, path, &entry).await?);
+            cache.put(nt, path, &entry, b.clone());
+            b
+        }
+    };
+    let mut end = (offset + length).min(size);
+    let mut out = json!({ "path": path, "size": size, "offset": offset });
+    if let Some(m) = &entry.modified {
+        out["modified"] = json!(m);
+    }
+    if as_text {
+        let piece = &bytes[offset..end];
+        let text = match std::str::from_utf8(piece) {
+            Ok(t) => t,
+            // A character cut by the end of the piece: stop before it.
+            Err(e) if e.error_len().is_none() && end < size => {
+                if e.valid_up_to() == 0 {
+                    return Err(invalid(format!(
+                        "length {length} is too short for the character at offset {offset}"
+                    )));
+                }
+                end = offset + e.valid_up_to();
+                std::str::from_utf8(&bytes[offset..end]).expect("valid up to here")
+            }
+            Err(e) if e.valid_up_to() == 0 && piece[0] & 0xC0 == 0x80 => {
+                return Err(invalid(format!(
+                    "offset {offset} is inside a character; use the next_offset a reply gave"
+                )));
+            }
+            Err(_) => {
+                return Err(invalid(
+                    "the file is not UTF-8 text; read it without as_text",
+                ));
+            }
+        };
+        out["text"] = json!(text);
+    } else {
+        out["base64"] = json!(b64(&bytes[offset..end]));
+    }
+    out["length"] = json!(end - offset);
+    if end < size {
+        out["next_offset"] = json!(end);
+    }
+    Ok(out)
+}
+
+fn b64(b: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(b)
 }
 
 /// Upload a whole file, a chunk at a time; the NT answers each chunk. On

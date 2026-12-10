@@ -137,8 +137,13 @@ pub fn router(registry: Arc<Registry>, cfg: &ServeConfig, cancel: CancellationTo
     }
     let reg = registry.clone();
     let max_file = cfg.max_file;
+    let files = Arc::new(crate::ops::FileCache::default());
     let mcp = StreamableHttpService::new(
-        move || Ok(NtMcp::new(reg.clone()).with_max_file(max_file)),
+        move || {
+            Ok(NtMcp::new(reg.clone())
+                .with_max_file(max_file)
+                .with_file_cache(files.clone()))
+        },
         LocalSessionManager::default().into(),
         mcp_cfg,
     );

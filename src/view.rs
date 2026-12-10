@@ -84,6 +84,10 @@ pub struct ParamRef {
     pub occurrence: Option<u32>,
 }
 
+/// The most items one page holds, whatever `limit` asks for: a page of
+/// detailed parameters or search matches stays near 25 KB.
+pub const PAGE_MAX: usize = 100;
+
 /// A page of a longer list.
 #[derive(Debug, Clone, Copy)]
 pub struct Paging {
@@ -95,7 +99,7 @@ impl Paging {
     pub fn new(offset: Option<usize>, limit: Option<usize>, default_limit: usize) -> Paging {
         Paging {
             offset: offset.unwrap_or(0),
-            limit: limit.unwrap_or(default_limit).clamp(1, 500),
+            limit: limit.unwrap_or(default_limit).clamp(1, PAGE_MAX),
         }
     }
 

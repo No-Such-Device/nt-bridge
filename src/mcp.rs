@@ -72,7 +72,7 @@ pub struct ShowSlotArgs {
     pub detail: Option<bool>,
     /// First parameter to list. Default 0.
     pub offset: Option<usize>,
-    /// Parameters to list. Default 64 (32 with detail).
+    /// Parameters to list, at most 100. Default 64 (32 with detail).
     pub limit: Option<usize>,
     /// Refuse if the slot no longer holds this algorithm.
     pub expect: Option<Expect>,
@@ -99,7 +99,7 @@ pub struct SearchArgs {
     /// Only this slot.
     pub slot: Option<usize>,
     pub offset: Option<usize>,
-    /// Default 50.
+    /// Default 50, at most 100.
     pub limit: Option<usize>,
 }
 
@@ -110,7 +110,7 @@ pub struct AlgorithmsArgs {
     /// Text the algorithm's name or GUID contains (case-insensitive).
     pub query: Option<String>,
     pub offset: Option<usize>,
-    /// Default 50.
+    /// Default 50, at most 100.
     pub limit: Option<usize>,
 }
 
@@ -121,7 +121,7 @@ pub struct SettingsArgs {
     /// Text the setting's name or menu group contains (case-insensitive).
     pub query: Option<String>,
     pub offset: Option<usize>,
-    /// Default 100.
+    /// Default and most 100.
     pub limit: Option<usize>,
 }
 
@@ -221,6 +221,7 @@ pub struct ListSdArgs {
     /// Directory, from the root: "/", "/presets", "/programs/plug-ins".
     pub path: Option<String>,
     pub offset: Option<usize>,
+    /// Default and most 100.
     pub limit: Option<usize>,
 }
 
@@ -258,6 +259,11 @@ pub struct ReadSdArgs {
     pub path: String,
     /// Return the content as `text` (it must be UTF-8) instead of `base64`.
     pub as_text: Option<bool>,
+    /// First byte to return. Default 0; a reply that stops short gives the
+    /// next one as `next_offset`.
+    pub offset: Option<usize>,
+    /// Bytes to return, 1–65536. Default 32768.
+    pub length: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -457,6 +463,8 @@ pub struct NtMcp {
     registry: Arc<Registry>,
     /// Largest file the SD tools read or write.
     max_file: usize,
+    /// The file read_sd_file last downloaded; shared by every session.
+    files: Arc<crate::ops::FileCache>,
     tool_router: ToolRouter<NtMcp>,
 }
 
@@ -515,12 +523,19 @@ impl NtMcp {
         NtMcp {
             registry,
             max_file: crate::ops::DEFAULT_MAX_FILE,
+            files: Arc::default(),
             tool_router: Self::tool_router(),
         }
     }
 
     pub fn with_max_file(mut self, max_file: usize) -> NtMcp {
         self.max_file = max_file;
+        self
+    }
+
+    /// Share the cache of the last file read with other sessions.
+    pub fn with_file_cache(mut self, files: Arc<crate::ops::FileCache>) -> NtMcp {
+        self.files = files;
         self
     }
 
@@ -711,21 +726,29 @@ impl NtMcp {
     }
 
     #[tool(
-        description = "Read a file from the NT's SD card, as base64 or (as_text) as text. Large files are slow: about 32 KB/s, and nothing else reaches the NT meanwhile."
+        description = "Read a file from the NT's SD card, as base64 or (as_text) as text, up to 32 KB a reply (`length`, at most 64 KB). A longer file gives `next_offset`: call again with it as `offset`. The NT sends only whole files, about 32 KB/s, and nothing else reaches it meanwhile; the Bridge keeps the last file read, so the next pieces come at once."
     )]
     pub async fn read_sd_file(&self, Parameters(a): Parameters<ReadSdArgs>) -> CallToolResult {
         let max = self.max_file;
+        let files = self.files.clone();
+        let nt = match self.registry.find(a.nt.as_deref()) {
+            Ok(e) => e.identity.clone(),
+            Err(e) => return reply(Err(e)),
+        };
         self.operate(a.nt.as_deref(), |s| async move {
-            let bytes = crate::ops::read(&s, &a.path, max).await?;
-            let mut out = json!({ "path": a.path, "size": bytes.len() });
-            if a.as_text.unwrap_or(false) {
-                let text = String::from_utf8(bytes)
-                    .map_err(|_| ToolError::new(code::INVALID, "the file is not UTF-8 text"))?;
-                out["text"] = json!(text);
-            } else {
-                out["base64"] = json!(b64().encode(bytes));
-            }
-            Ok(out)
+            crate::ops::read_range(
+                &s,
+                &files,
+                &nt,
+                &a.path,
+                max,
+                crate::ops::Piece {
+                    offset: a.offset.unwrap_or(0),
+                    length: a.length,
+                    as_text: a.as_text.unwrap_or(false),
+                },
+            )
+            .await
         })
         .await
     }
@@ -734,6 +757,7 @@ impl NtMcp {
         description = "Write a file to the NT's SD card from `text` or `base64`. Refused if the file exists, unless `overwrite`. Confirmed by the size the NT then lists."
     )]
     pub async fn write_sd_file(&self, Parameters(a): Parameters<WriteSdArgs>) -> CallToolResult {
+        self.files.clear();
         let max = self.max_file;
         let bytes = match (a.text, a.base64) {
             (Some(t), None) => t.into_bytes(),
@@ -764,6 +788,7 @@ impl NtMcp {
         description = "Delete a file, or an empty directory, from the NT's SD card. Confirmed by it no longer being listed."
     )]
     pub async fn delete_sd_file(&self, Parameters(a): Parameters<SdPathArgs>) -> CallToolResult {
+        self.files.clear();
         self.operate(a.nt.as_deref(), |s| async move {
             crate::ops::delete(&s, &a.path).await
         })
@@ -784,6 +809,7 @@ impl NtMcp {
         description = "Rename or move a file or directory on the NT's SD card. `to` may be in another directory that exists. Refused if `to` exists, unless only the case of the name changes. Renaming a preset, sample or plug-in the NT is using is not prevented. Confirmed by the listings."
     )]
     pub async fn rename_sd(&self, Parameters(a): Parameters<RenameSdArgs>) -> CallToolResult {
+        self.files.clear();
         self.operate(a.nt.as_deref(), |s| async move {
             crate::ops::rename(&s, &a.from, &a.to).await
         })
@@ -809,6 +835,7 @@ impl NtMcp {
         Parameters(a): Parameters<InstallPluginArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> CallToolResult {
+        self.files.clear();
         let bytes = match b64().decode(a.base64.trim()) {
             Ok(b) => b,
             Err(e) => {

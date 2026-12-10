@@ -755,12 +755,14 @@ async fn initial_read_builds_the_model() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn outside_value_change_is_found_by_the_sweep() {
+async fn outside_value_change_is_found_on_demand() {
     let sim = sim_with(vec![clock_slot()]);
     let (h, _) = start(sim.clone(), TrackerConfig::default());
     h.ready().await.unwrap();
+    sleep(Duration::from_secs(1)).await;
     sim.lock().unwrap().slots[0].values[0] = 1300;
-    let c = wait_for_change(&h, 0, Duration::from_secs(3)).await;
+    h.ensure_fresh(Fresh::Values).await;
+    let c = h.changes_since(0);
     assert_eq!(c.revision, 1);
     assert_eq!(c.events[0].source, Source::Outside);
     assert!(
@@ -771,19 +773,14 @@ async fn outside_value_change_is_found_by_the_sweep() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_cc_from_the_nt_triggers_an_immediate_sweep() {
+async fn a_cc_from_the_nt_triggers_an_immediate_read() {
     let sim = sim_with(vec![clock_slot()]);
-    let cfg = TrackerConfig {
-        sweep_interval: Duration::from_secs(60),
-        structure_interval: Duration::from_secs(600),
-        ..TrackerConfig::default()
-    };
-    let (h, nt) = start(sim.clone(), cfg);
+    let (h, nt) = start(sim.clone(), TrackerConfig::default());
     h.ready().await.unwrap();
     sim.lock().unwrap().slots[0].values[0] = 900;
     nt.inject.send(vec![0xBF, 0x76, 33]).unwrap();
     let c = wait_for_change(&h, 0, Duration::from_millis(500)).await;
-    assert_eq!(c.events.len(), 1, "found well before the 60 s sweep");
+    assert_eq!(c.events.len(), 1, "found right after the CC");
 }
 
 #[tokio::test(start_paused = true)]
@@ -791,8 +788,10 @@ async fn added_slot_is_one_structural_change_and_its_shape_is_read() {
     let sim = sim_with(vec![clock_slot()]);
     let (h, _) = start(sim.clone(), TrackerConfig::default());
     h.ready().await.unwrap();
+    sleep(Duration::from_secs(1)).await;
     sim.lock().unwrap().slots.push(attn_slot());
-    let c = wait_for_change(&h, 0, Duration::from_secs(3)).await;
+    h.ensure_fresh(Fresh::Preset).await;
+    let c = h.changes_since(0);
     assert_eq!(c.events.len(), 1);
     assert!(
         matches!(&c.events[0].change, Change::SlotsChanged { before, after } if before.len() == 1 && after.len() == 2)
@@ -806,6 +805,7 @@ async fn program_change_rereads_the_shape() {
     let sim = sim_with(vec![attn_slot()]);
     let (h, _) = start(sim.clone(), TrackerConfig::default());
     h.ready().await.unwrap();
+    sleep(Duration::from_secs(1)).await;
     {
         let mut s = sim.lock().unwrap();
         s.slots[0].params.push(SimParam {
@@ -816,7 +816,12 @@ async fn program_change_rereads_the_shape() {
         });
         s.slots[0].values.push(3);
     }
-    let c = wait_for_change(&h, 0, Duration::from_secs(3)).await;
+    h.ensure_fresh(Fresh::Slot {
+        slot: 0,
+        detail: false,
+    })
+    .await;
+    let c = h.changes_since(0);
     assert!(matches!(
         &c.events[0].change,
         Change::SlotChanged { slot: 0, .. }
@@ -827,12 +832,14 @@ async fn program_change_rereads_the_shape() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn bus_rename_is_found_by_the_structure_check() {
+async fn bus_rename_is_found_by_routing_read() {
     let sim = sim_with(vec![attn_slot()]);
     let (h, _) = start(sim.clone(), TrackerConfig::default());
     h.ready().await.unwrap();
+    sleep(Duration::from_secs(1)).await;
     sim.lock().unwrap().buses[0] = "Kick".into();
-    let c = wait_for_change(&h, 0, Duration::from_secs(12)).await;
+    h.ensure_fresh(Fresh::Routing).await;
+    let c = h.changes_since(0);
     assert!(c.events.iter().any(|e| e.change
         == Change::BusNameChanged {
             bus: 1,
@@ -846,8 +853,11 @@ async fn unresponsive_and_back_are_events_and_trigger_a_full_read() {
     let sim = sim_with(vec![clock_slot()]);
     let (h, _) = start(sim.clone(), TrackerConfig::default());
     h.ready().await.unwrap();
+    sleep(Duration::from_secs(1)).await;
     sim.lock().unwrap().silent.store(true, Ordering::SeqCst);
-    let c = wait_for_change(&h, 0, Duration::from_secs(10)).await;
+    // Detected on the next request (no idle polling).
+    h.ensure_fresh(Fresh::Values).await;
+    let c = wait_for_change(&h, 0, Duration::from_secs(5)).await;
     assert_eq!(
         c.events[0].change,
         Change::Health {
@@ -880,12 +890,7 @@ async fn unresponsive_and_back_are_events_and_trigger_a_full_read() {
 #[tokio::test(start_paused = true)]
 async fn refresh_reads_now_and_returns_the_revision() {
     let sim = sim_with(vec![clock_slot()]);
-    let cfg = TrackerConfig {
-        sweep_interval: Duration::from_secs(60),
-        structure_interval: Duration::from_secs(600),
-        ..TrackerConfig::default()
-    };
-    let (h, _) = start(sim.clone(), cfg);
+    let (h, _) = start(sim.clone(), TrackerConfig::default());
     h.ready().await.unwrap();
     sim.lock().unwrap().name = "Other".into();
     let rev = h.refresh().await.unwrap();
@@ -934,13 +939,15 @@ async fn removing_a_slot_does_not_leave_its_mappings_on_the_next() {
     assert_eq!(m.preset.slots[0].mappings.len(), 1);
     assert!(m.preset.slots[1].mappings.is_empty());
     sim.lock().unwrap().slots.remove(0);
-    let c = wait_for_change(&h, 0, Duration::from_secs(3)).await;
+    sleep(Duration::from_secs(1)).await;
+    h.ensure_fresh(Fresh::Values).await;
+    let c = h.changes_since(0);
     assert!(matches!(&c.events[0].change, Change::SlotsChanged { .. }));
     let m = h.current().unwrap();
     assert_eq!(m.preset.slots.len(), 1);
     assert!(
         m.preset.slots[0].mappings.is_empty(),
-        "read again within one sweep, not 10 s later"
+        "read again on escalation, not left stale"
     );
 }
 
@@ -955,13 +962,19 @@ async fn lua_program_change_with_the_same_parameter_count_rereads_the_shape() {
         ("Rate".into(), "Depth".into()),
         "two Lua slots never share a shape"
     );
+    sleep(Duration::from_secs(1)).await;
     {
         let mut s = sim.lock().unwrap();
         s.slots[0].values[0] = 1;
         s.slots[0].strings = vec![(0, "c.lua")];
         s.slots[0].params[1].name = "Cutoff";
     }
-    let c = wait_for_change(&h, 0, Duration::from_secs(3)).await;
+    h.ensure_fresh(Fresh::Slot {
+        slot: 0,
+        detail: false,
+    })
+    .await;
+    let c = h.changes_since(0);
     assert!(
         c.events
             .iter()
@@ -983,8 +996,9 @@ async fn bus_rename_updates_bus_enum_strings() {
     let sim = sim_with(vec![slot]);
     let (h, _) = start(sim.clone(), TrackerConfig::default());
     h.ready().await.unwrap();
+    sleep(Duration::from_secs(1)).await;
     sim.lock().unwrap().buses[0] = "Kick".into();
-    wait_for_change(&h, 0, Duration::from_secs(12)).await;
+    h.ensure_fresh(Fresh::Routing).await;
     let m = h.current().unwrap();
     assert_eq!(
         m.preset.slots[0].shape.parameters[1].enums,
@@ -1023,11 +1037,7 @@ use crate::edit::{Edit, EditRequest, MappingFields, MappingKind, MidiType, Style
 use crate::view::{Expect, ParamRef};
 
 fn quiet() -> TrackerConfig {
-    TrackerConfig {
-        sweep_interval: Duration::from_secs(60),
-        structure_interval: Duration::from_secs(600),
-        ..TrackerConfig::default()
-    }
+    TrackerConfig::default()
 }
 
 async fn edit(
@@ -1449,8 +1459,10 @@ async fn edits_are_refused_while_the_nt_is_unresponsive() {
     let sim = sim_with(vec![clock_slot()]);
     let (h, _) = start(sim.clone(), TrackerConfig::default());
     h.ready().await.unwrap();
+    sleep(Duration::from_secs(1)).await;
     sim.lock().unwrap().silent.store(true, Ordering::SeqCst);
-    wait_for_change(&h, 0, Duration::from_secs(10)).await;
+    h.ensure_fresh(Fresh::Values).await;
+    wait_for_change(&h, 0, Duration::from_secs(5)).await;
     let e = edit(&h, None, set(0, 0, ValueSpec::Raw(1)))
         .await
         .unwrap_err();
@@ -1460,24 +1472,18 @@ async fn edits_are_refused_while_the_nt_is_unresponsive() {
 
 #[tokio::test(start_paused = true)]
 async fn a_background_sweep_gives_way_to_an_edit() {
-    // A big slot makes the structure check long.
+    // A big slot makes the reconnect full read long.
     let mut big = attn_slot();
     big.params = vec![big.params[0].clone(); 120];
     big.values = vec![50; 120];
     let sim = sim_with(vec![big, clock_slot()]);
     sim.lock().unwrap().reply_delay = Duration::from_millis(1);
-    let cfg = TrackerConfig {
-        structure_interval: Duration::from_millis(1500),
-        ..TrackerConfig::default()
-    };
-    let (h, nt) = start(sim.clone(), cfg);
+    let (h, nt) = start(sim.clone(), TrackerConfig::default());
     h.ready().await.unwrap();
-    // The intervals start when the initial read is done. The structure check
-    // starts 1.5 s later and reads 120 mappings at 1 ms each (page counts
-    // are one 7-bit byte, so a slot has at most 127 parameters).
-    let t0 = Instant::now();
     let read_so_far = nt.cmds().len();
-    tokio::time::sleep_until(t0 + Duration::from_millis(1520)).await;
+    // A quick replug starts a background full read of all 120 mappings.
+    nt.replug();
+    sleep(Duration::from_millis(40)).await;
     edit(&h, None, set(1, 0, ValueSpec::Raw(1000)))
         .await
         .unwrap();
@@ -1487,10 +1493,10 @@ async fn a_background_sweep_gives_way_to_an_edit() {
         .iter()
         .filter(|c| **c == 0x4B)
         .count();
-    assert!(mappings > 0, "the structure check had started");
+    assert!(mappings > 0, "the full read had started");
     assert!(
         mappings < 60,
-        "the edit did not wait for the whole structure check"
+        "the edit did not wait for the whole full read"
     );
 }
 
@@ -1611,7 +1617,8 @@ async fn a_slot_going_during_a_sweep_is_not_an_unresponsive_nt() {
         s.slots.pop();
         s.stale_count = Some(3);
     }
-    sleep(Duration::from_secs(20)).await;
+    sleep(Duration::from_secs(1)).await;
+    h.ensure_fresh(Fresh::Values).await;
     let events = h.changes_since(0).events;
     assert!(
         !events
@@ -1718,10 +1725,15 @@ async fn a_channel_name_renames_its_parameters_in_that_slot_only() {
     .await
     .unwrap();
     assert_eq!(r["parameter"], 0);
-    // And from the front panel, seen by a sweep.
+    // And from the front panel, seen on demand.
     let rev = h.current().unwrap().revision;
     sim.lock().unwrap().slots[0].strings = vec![(1, "Hat")];
-    sleep(Duration::from_secs(70)).await;
+    sleep(Duration::from_secs(1)).await;
+    h.ensure_fresh(Fresh::Slot {
+        slot: 0,
+        detail: false,
+    })
+    .await;
     assert_eq!(names(0), ["Hat:Gain", "Hat:Name"]);
     let events = h.changes_since(rev).events;
     assert!(
@@ -2326,15 +2338,11 @@ async fn a_structure_check_gives_way_to_a_tunnel_write() {
     big.values = vec![50; 120];
     let sim = sim_with(vec![big, clock_slot()]);
     sim.lock().unwrap().reply_delay = Duration::from_millis(1);
-    let cfg = TrackerConfig {
-        structure_interval: Duration::from_millis(1500),
-        ..TrackerConfig::default()
-    };
-    let (h, _) = start(sim.clone(), cfg);
+    let (h, nt) = start(sim.clone(), TrackerConfig::default());
     h.ready().await.unwrap();
-    let t0 = Instant::now();
-    // The structure check (120 mapping reads at 1 ms) is under way.
-    tokio::time::sleep_until(t0 + Duration::from_millis(1520)).await;
+    // A replug starts a background full read of all 120 mappings.
+    nt.replug();
+    sleep(Duration::from_millis(40)).await;
     sim.lock().unwrap().name = "Renamed".into();
     h.tunnel_wrote(0x47, b"Renamed\0");
     sleep(Duration::from_millis(80)).await;
@@ -2344,8 +2352,12 @@ async fn a_structure_check_gives_way_to_a_tunnel_write() {
         "read back without waiting"
     );
     let events = h.changes_since(0).events;
-    assert_eq!(events.len(), 1, "{events:?}");
-    assert_eq!(events[0].source, Source::Tunnel);
+    assert!(
+        events
+            .iter()
+            .any(|e| e.source == Source::Tunnel && matches!(e.change, Change::PresetChanged { .. })),
+        "{events:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -2626,10 +2638,12 @@ async fn an_nt_absent_before_its_first_read_fails_edits_and_is_read_on_return() 
     sleep(Duration::from_secs(3)).await;
     nt.replug();
     h.ready().await.unwrap();
-    // Sweeps run: nothing failed while absent is still counted as waiting.
+    // On-demand reads work: nothing failed while absent is still counted as waiting.
     let rev = h.current().unwrap().revision;
+    sleep(Duration::from_secs(1)).await;
     sim.lock().unwrap().slots[0].values[0] = 444;
-    let c = wait_for_change(&h, rev, Duration::from_secs(5)).await;
+    h.ensure_fresh(Fresh::Values).await;
+    let c = h.changes_since(rev);
     assert!(
         c.events
             .iter()
@@ -2678,17 +2692,22 @@ async fn a_program_chosen_on_the_module_is_read_when_it_loads() {
     let sim = sim_with(vec![lua_slot("a.lua", "Rate")]);
     let (h, _) = start(sim.clone(), TrackerConfig::default());
     h.ready().await.unwrap();
-    // Just after a sweep, chosen at the front panel: the value changes now,
-    // and the next sweep sees it before the program loads a second later.
+    // Chosen at the front panel: the value changes now, and the program loads
+    // a second later. Reading after it loads sees the new parameter name.
     sleep(Duration::from_millis(1100)).await;
     let mut w = p16(0, 0);
     w.extend(encode16(2));
     write(&mut sim.lock().unwrap(), 0x46, &w);
     sleep(Duration::from_millis(2500)).await;
+    h.ensure_fresh(Fresh::Slot {
+        slot: 0,
+        detail: false,
+    })
+    .await;
     let m = h.current().unwrap();
     assert_eq!(
         m.preset.slots[0].shape.parameters[1].info.name, "Cutoff",
-        "read within a few sweeps, not at the 10 s structure check"
+        "escalates on dynamic slot name/program change"
     );
 }
 
@@ -2761,9 +2780,11 @@ async fn settings_are_read_and_their_changes_reported() {
         ("Add algorithms bypassed", vec!["UI".to_string()], "Yes")
     );
     assert_eq!(s.info.enums, vec!["No", "Yes"]);
-    // Changed in the NT's menu: found at the next structure check.
+    // Changed in the NT's menu: found on demand by show_settings.
+    sleep(Duration::from_secs(1)).await;
     sim.lock().unwrap().settings[1].2 = 7;
-    let c = wait_for_change(&h, 0, Duration::from_secs(12)).await;
+    h.ensure_fresh(Fresh::Settings).await;
+    let c = h.changes_since(0);
     assert!(
         c.events.iter().any(|e| e.source == Source::Outside
             && matches!(&e.change, Change::SettingChanged { id: 1, new, .. } if new.raw == Some(7))),
@@ -3064,5 +3085,315 @@ async fn value_strings_skip_unchanged_non_text_parameters() {
             .get(&1)
             .map(String::as_str),
         Some("Minor")
+    );
+}
+
+fn midi_map_bytes(channel: u8, cc: u8, kind: u8) -> Vec<u8> {
+    let mut d = vec![0u8; 25];
+    d[7] = cc;
+    // enabled (bit 0) | channel (bits 3..6)
+    d[8] = 1 | ((channel & 0x0F) << 3);
+    d[9] = kind << 2;
+    d
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_tracker_sends_nothing_for_ten_minutes() {
+    let sim = sim_with(vec![clock_slot(), attn_slot()]);
+    let (h, nt) = start(sim, TrackerConfig::default());
+    h.ready().await.unwrap();
+    // Let the post-initial clock sync settle.
+    sleep(Duration::from_millis(50)).await;
+    let after_init = nt.log.lock().unwrap().len();
+    sleep(Duration::from_secs(600)).await;
+    assert_eq!(
+        nt.log.lock().unwrap().len(),
+        after_init,
+        "idle tracker must send zero SysEx messages over 10 minutes"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_tools_share_a_freshness_window_and_see_front_panel_changes() {
+    let sim = sim_with(vec![clock_slot(), attn_slot()]);
+    let (h, nt) = start(sim.clone(), TrackerConfig::default());
+    h.ready().await.unwrap();
+
+    // After the 1 s window, a front-panel change is seen by a slot read,
+    // and a second read within 1 s sends nothing.
+    sleep(Duration::from_secs(1)).await;
+    sim.lock().unwrap().slots[0].values[0] = 1350;
+    h.ensure_fresh(Fresh::Slot {
+        slot: 0,
+        detail: false,
+    })
+    .await;
+    assert_eq!(h.current().unwrap().preset.slots[0].values[0].raw, 1350);
+    let sent_before = nt.log.lock().unwrap().len();
+    sim.lock().unwrap().slots[0].values[0] = 1400;
+    sleep(Duration::from_millis(200)).await;
+    h.ensure_fresh(Fresh::Slot {
+        slot: 0,
+        detail: false,
+    })
+    .await;
+    assert_eq!(
+        nt.log.lock().unwrap().len(),
+        sent_before,
+        "within 1 s freshness window, no extra MIDI traffic"
+    );
+
+    // After 1 s, changes_since (Fresh::Values) sees it and is rate-limited too.
+    let rev = h.current().unwrap().revision;
+    sleep(Duration::from_secs(1)).await;
+    h.ensure_fresh(Fresh::Values).await;
+    let c = h.changes_since(rev);
+    assert!(
+        c.events
+            .iter()
+            .any(|e| matches!(&e.change, Change::ValueChanged { slot: 0, parameter: 0, new, .. } if new.raw == 1400)),
+        "{c:?}"
+    );
+    let sent_before = nt.log.lock().unwrap().len();
+    h.ensure_fresh(Fresh::Values).await;
+    assert_eq!(
+        nt.log.lock().unwrap().len(),
+        sent_before,
+        "changes_since is rate-limited to at most once a second"
+    );
+
+    // A front-panel mapping change is not fetched by detail: false, but IS
+    // fetched on demand by show_parameter (one 0x4B) and show_slot(detail).
+    sleep(Duration::from_secs(1)).await;
+    sim.lock().unwrap().slots[0]
+        .extra
+        .maps
+        .insert(0, midi_map_bytes(0, 7, 0));
+    let before = nt.log.lock().unwrap().len();
+    h.ensure_fresh(Fresh::Slot {
+        slot: 0,
+        detail: false,
+    })
+    .await;
+    assert!(
+        !nt.cmds()[before..].contains(&0x4B),
+        "detail: false sends no 0x4B mapping reads"
+    );
+    assert!(h.current().unwrap().preset.slots[0].mappings.is_empty());
+
+    let before = nt.log.lock().unwrap().len();
+    h.ensure_fresh(Fresh::Parameter {
+        slot: 0,
+        parameter: by_number(0),
+    })
+    .await;
+    let mapping_reads = nt.cmds()[before..].iter().filter(|&&c| c == 0x4B).count();
+    assert_eq!(mapping_reads, 1, "show_parameter reads only its one 0x4B");
+    assert!(
+        h.current().unwrap().preset.slots[0]
+            .mappings
+            .contains_key(&0)
+    );
+
+    // Detail on slot 1 reads slot 1's mappings.
+    sleep(Duration::from_secs(1)).await;
+    sim.lock().unwrap().slots[1]
+        .extra
+        .maps
+        .insert(0, midi_map_bytes(1, 10, 0));
+    h.ensure_fresh(Fresh::Slot {
+        slot: 1,
+        detail: true,
+    })
+    .await;
+    assert!(
+        h.current().unwrap().preset.slots[1]
+            .mappings
+            .contains_key(&0)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cc_re_reads_only_its_mapped_slot_and_unmatched_falls_back() {
+    let mut s0 = clock_slot();
+    s0.extra.maps.insert(0, midi_map_bytes(0, 1, 0)); // ch 0, CC 1 (7-bit)
+    let mut s1 = attn_slot();
+    s1.extra.maps.insert(0, midi_map_bytes(0, 2, 3)); // ch 0, CC 2 / 34 (14-bit low)
+    let sim = sim_with(vec![s0, s1]);
+    let (h, nt) = start(sim.clone(), TrackerConfig::default());
+    h.ready().await.unwrap();
+
+    // Mutate both slots, then send CC 1 (mapped only to slot 0).
+    {
+        let mut s = sim.lock().unwrap();
+        s.slots[0].values[0] = 1111;
+        s.slots[1].values[0] = 77;
+    }
+    let before = nt.log.lock().unwrap().len();
+    nt.inject.send(vec![0xB0, 1, 64]).unwrap();
+    let c = wait_for_change(&h, 0, Duration::from_millis(500)).await;
+    assert_eq!(c.events.len(), 1, "{c:?}");
+    assert_eq!(h.current().unwrap().preset.slots[0].values[0].raw, 1111);
+    assert_eq!(
+        h.current().unwrap().preset.slots[1].values[0].raw,
+        50,
+        "slot 1 was not queried"
+    );
+    let queried_slots: Vec<u8> = nt.log.lock().unwrap()[before..]
+        .iter()
+        .filter(|(_, m)| matches!(m[6], 0x40 | 0x44))
+        .map(|(_, m)| m[7])
+        .collect();
+    assert_eq!(queried_slots, vec![0, 0]);
+
+    // 14-bit LSB CC 34 maps to slot 1 only.
+    let rev = h.current().unwrap().revision;
+    let before = nt.log.lock().unwrap().len();
+    nt.inject.send(vec![0xB0, 34, 12]).unwrap();
+    wait_for_change(&h, rev, Duration::from_millis(500)).await;
+    assert_eq!(h.current().unwrap().preset.slots[1].values[0].raw, 77);
+    let queried_slots: Vec<u8> = nt.log.lock().unwrap()[before..]
+        .iter()
+        .filter(|(_, m)| matches!(m[6], 0x40 | 0x44))
+        .map(|(_, m)| m[7])
+        .collect();
+    assert_eq!(queried_slots, vec![1, 1]);
+
+    // Unmatched CC falls back to a light multi-slot values check (no 0x4B).
+    let rev = h.current().unwrap().revision;
+    sim.lock().unwrap().slots[0].values[0] = 1234;
+    let before = nt.log.lock().unwrap().len();
+    nt.inject.send(vec![0xB5, 99, 10]).unwrap();
+    wait_for_change(&h, rev, Duration::from_millis(500)).await;
+    assert_eq!(h.current().unwrap().preset.slots[0].values[0].raw, 1234);
+    assert!(!nt.cmds()[before..].contains(&0x4B));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_burst_of_more_than_eight_ccs_triggers_a_full_read() {
+    let mut s0 = clock_slot();
+    s0.extra.maps.insert(0, midi_map_bytes(0, 1, 0));
+    let sim = sim_with(vec![s0]);
+    let (h, nt) = start(sim.clone(), TrackerConfig::default());
+    h.ready().await.unwrap();
+
+    // Repeated messages on the same CC never trigger a full read.
+    let before = nt.log.lock().unwrap().len();
+    for v in 1..=12u8 {
+        nt.inject.send(vec![0xB0, 1, v]).unwrap();
+    }
+    sleep(Duration::from_millis(100)).await;
+    assert!(
+        !nt.cmds()[before..].contains(&0x4B),
+        "single-CC knob turn is not a preset load"
+    );
+
+    // More than 8 distinct CCs within 200 ms trigger a full structure read.
+    {
+        let mut s = sim.lock().unwrap();
+        s.buses[0] = "NewBus".into();
+        s.slots[0].extra.maps.insert(1, midi_map_bytes(0, 2, 0));
+    }
+    let before = nt.log.lock().unwrap().len();
+    for cc in 10..15u8 {
+        nt.inject.send(vec![0xB0, cc, 1]).unwrap();
+    }
+    sleep(Duration::from_millis(50)).await;
+    for cc in 15..19u8 {
+        nt.inject.send(vec![0xB0, cc, 1]).unwrap();
+    }
+    sleep(Duration::from_millis(150)).await;
+    assert!(
+        nt.cmds()[before..].contains(&0x4B),
+        "burst > 8 distinct CCs triggers a full read including mappings"
+    );
+    let m = h.current().unwrap();
+    assert_eq!(m.preset.bus_names[0], "NewBus");
+    assert!(m.preset.slots[0].mappings.contains_key(&1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_front_panel_preset_load_makes_an_edit_with_a_stale_expect_fail() {
+    let sim = sim_with(vec![clock_slot(), attn_slot()]);
+    let (h, nt) = start(sim.clone(), TrackerConfig::default());
+    h.ready().await.unwrap();
+
+    // Immediately (even within the 1 s read window), load another preset on
+    // the front panel: slot 0 is now Trim, not Clock.
+    {
+        let mut s = sim.lock().unwrap();
+        s.name = "Other".into();
+        s.slots = vec![attn_slot()];
+    }
+    let before = nt.log.lock().unwrap().len();
+    let e = edit(
+        &h,
+        Some(Expect {
+            guid: "clck".into(),
+            specifications: None,
+        }),
+        set(0, 0, ValueSpec::Raw(1300)),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "stale_expectation", "{e:?}");
+    assert_eq!(e.current.unwrap()["guid"], "attn");
+    assert!(
+        !nt.cmds()[before..].contains(&0x46),
+        "stale expect must refuse before sending 0x46"
+    );
+    assert_eq!(h.current().unwrap().preset.name, "Other");
+
+    // Same for expect_value when the front panel changed the parameter value.
+    sim.lock().unwrap().slots[0].values[0] = 75;
+    let before = nt.log.lock().unwrap().len();
+    let e = edit(
+        &h,
+        None,
+        Edit::SetParameter {
+            slot: 0,
+            parameter: by_number(0),
+            value: ValueSpec::Raw(90),
+            expect_value: Some(50),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "stale_expectation", "{e:?}");
+    assert_eq!(e.current.unwrap()["value"], 75);
+    assert!(
+        !nt.cmds()[before..].contains(&0x46),
+        "stale expect_value must refuse before sending 0x46"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_control_schedules_a_debounced_readback() {
+    use crate::edit::Remote;
+    let sim = sim_with(vec![clock_slot()]);
+    let (h, _) = start(sim.clone(), TrackerConfig::default());
+    h.ready().await.unwrap();
+
+    sim.lock().unwrap().slots[0].values[0] = 1450;
+    edit(
+        &h,
+        None,
+        Edit::RemoteControl {
+            action: Remote::Turn {
+                encoder: 0,
+                delta: 1,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    sleep(Duration::from_millis(80)).await;
+    let c = h.changes_since(0);
+    assert!(
+        c.events.iter().any(|e| matches!(
+            &e.change,
+            Change::ValueChanged { slot: 0, parameter: 0, new, .. } if new.raw == 1450
+        )),
+        "{c:?}"
     );
 }

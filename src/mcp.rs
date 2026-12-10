@@ -569,7 +569,7 @@ impl NtMcp {
         }))
     }
 
-    /// Run `f` on the named NT's model.
+    /// Run `f` on the named NT's model without polling the NT.
     fn read(
         &self,
         nt: Option<&str>,
@@ -579,6 +579,30 @@ impl NtMcp {
             let m = e.model()?;
             f(&m).map(|v| with_status(&e, v))
         }))
+    }
+
+    /// Ensure `want` is fresh on the named NT (within the tracker's freshness
+    /// window), then run `f` on its model.
+    async fn read_fresh(
+        &self,
+        nt: Option<&str>,
+        want: crate::tracker::Fresh,
+        f: impl FnOnce(&crate::model::NtModel) -> Result<Value, ToolError>,
+    ) -> CallToolResult {
+        let entry = match self.registry.find(nt) {
+            Ok(e) => e,
+            Err(e) => return reply(Err(e)),
+        };
+        if let Err(e) = entry.model() {
+            return reply(Err(e));
+        }
+        let handle = entry.model.as_ref().expect("model() checked it");
+        handle.ensure_fresh(want).await;
+        reply(
+            entry
+                .model()
+                .and_then(|m| f(&m).map(|v| with_status(&entry, v))),
+        )
     }
 }
 
@@ -596,7 +620,10 @@ impl NtMcp {
         description = "Show the current preset: name, the algorithm in each slot (GUID, name, specifications, parameter count), renamed buses and the performance page."
     )]
     pub async fn show_preset(&self, Parameters(a): Parameters<NtArgs>) -> CallToolResult {
-        self.read(a.nt.as_deref(), |m| Ok(view::preset(m)))
+        self.read_fresh(a.nt.as_deref(), crate::tracker::Fresh::Preset, |m| {
+            Ok(view::preset(m))
+        })
+        .await
     }
 
     #[tool(
@@ -605,10 +632,15 @@ impl NtMcp {
     pub async fn show_slot(&self, Parameters(a): Parameters<ShowSlotArgs>) -> CallToolResult {
         let detail = a.detail.unwrap_or(false);
         let paging = Paging::new(a.offset, a.limit, if detail { 32 } else { 64 });
-        self.read(a.nt.as_deref(), |m| {
+        let want = crate::tracker::Fresh::Slot {
+            slot: a.slot,
+            detail,
+        };
+        self.read_fresh(a.nt.as_deref(), want, |m| {
             let s = view::slot(m, a.slot, a.expect.as_ref())?;
             Ok(view::slot_view(m, a.slot, s, detail, paging))
         })
+        .await
     }
 
     #[tool(
@@ -618,19 +650,32 @@ impl NtMcp {
         &self,
         Parameters(a): Parameters<ShowParameterArgs>,
     ) -> CallToolResult {
-        self.read(a.nt.as_deref(), |m| {
+        let want = crate::tracker::Fresh::Parameter {
+            slot: a.slot,
+            parameter: a.parameter.clone(),
+        };
+        self.read_fresh(a.nt.as_deref(), want, |m| {
             let s = view::slot(m, a.slot, a.expect.as_ref())?;
             let n = view::parameter(s, &a.parameter)?;
             Ok(view::parameter_view(m, a.slot, s, n))
         })
+        .await
     }
 
     #[tool(description = "Find parameters in the current preset whose name contains the query.")]
     pub async fn search_parameters(&self, Parameters(a): Parameters<SearchArgs>) -> CallToolResult {
         let paging = Paging::new(a.offset, a.limit, 50);
-        self.read(a.nt.as_deref(), |m| {
+        let want = match a.slot {
+            Some(slot) => crate::tracker::Fresh::Slot {
+                slot,
+                detail: false,
+            },
+            None => crate::tracker::Fresh::Values,
+        };
+        self.read_fresh(a.nt.as_deref(), want, |m| {
             view::search(m, &a.query, a.slot, paging)
         })
+        .await
     }
 
     #[tool(
@@ -651,9 +696,10 @@ impl NtMcp {
     )]
     pub async fn show_settings(&self, Parameters(a): Parameters<SettingsArgs>) -> CallToolResult {
         let paging = Paging::new(a.offset, a.limit, 100);
-        self.read(a.nt.as_deref(), |m| {
+        self.read_fresh(a.nt.as_deref(), crate::tracker::Fresh::Settings, |m| {
             Ok(view::settings(m, a.query.as_deref(), paging))
         })
+        .await
     }
 
     #[tool(
@@ -873,25 +919,33 @@ impl NtMcp {
         description = "Show the preset's signal routing: the buses each slot reads and writes (add or replace), the reads and writes on each bus in processing order, and warnings (a bus read before anything writes it; a replace that overwrites a write nothing read)."
     )]
     pub async fn show_routing(&self, Parameters(a): Parameters<NtArgs>) -> CallToolResult {
-        self.read(a.nt.as_deref(), |m| Ok(view::routing(m)))
+        self.read_fresh(a.nt.as_deref(), crate::tracker::Fresh::Routing, |m| {
+            Ok(view::routing(m))
+        })
+        .await
     }
 
     #[tool(
-        description = "What changed on the NT after `revision`, whoever changed it (an agent, nt_helper or the front panel). If `truncated`, re-read with show_preset/show_slot."
+        description = "What changed on the NT after `revision`, whoever changed it (an agent, nt_helper or the front panel). Checks the NT (at most once a second) before answering. If `truncated`, re-read with show_preset/show_slot."
     )]
     pub async fn changes_since(&self, Parameters(a): Parameters<ChangesArgs>) -> CallToolResult {
-        reply(self.registry.find(a.nt.as_deref()).and_then(|e| {
-            e.model()?;
-            let handle = e.model.as_ref().expect("model() checked it");
-            Ok(with_status(
-                &e,
-                view::changes(&handle.changes_since(a.revision)),
-            ))
-        }))
+        let entry = match self.registry.find(a.nt.as_deref()) {
+            Ok(e) => e,
+            Err(e) => return reply(Err(e)),
+        };
+        if let Err(e) = entry.model() {
+            return reply(Err(e));
+        }
+        let handle = entry.model.as_ref().expect("model() checked it");
+        handle.ensure_fresh(crate::tracker::Fresh::Values).await;
+        reply(Ok(with_status(
+            &entry,
+            view::changes(&handle.changes_since(a.revision)),
+        )))
     }
 
     #[tool(
-        description = "Re-read the NT now (values, mappings, bus names, performance page) instead of waiting for the next sweep. Returns the revision afterwards."
+        description = "Re-read the whole NT now (slots, values, mappings, bus names, performance page, settings). Returns the revision afterwards."
     )]
     pub async fn refresh(&self, Parameters(a): Parameters<NtArgs>) -> CallToolResult {
         let entry = match self.registry.find(a.nt.as_deref()) {

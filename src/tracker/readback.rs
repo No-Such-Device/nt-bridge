@@ -70,6 +70,14 @@ pub fn scope(cmd: u8, payload: &[u8]) -> Option<Scope> {
 impl Tracker {
     /// Note a tunnel write; the read-back waits until the burst is over.
     pub(super) fn tunnel_wrote(&mut self, s: Scope) {
+        self.schedule_readback(s, Source::Tunnel);
+    }
+
+    /// Schedule a debounced read-back attributed to `source` (used by tunnel
+    /// writes and `remote_control`).
+    pub(super) fn schedule_readback(&mut self, s: Scope, source: Source) {
+        self.readback_source = source;
+        self.fresh.invalidate();
         self.tunnel.insert(s);
         let program = |s: &Scope| match s {
             Scope::Values(slot) => self
@@ -96,34 +104,39 @@ impl Tracker {
     pub(super) async fn tunnel_readback(&mut self) {
         let scopes = std::mem::take(&mut self.tunnel);
         self.tunnel_due = None;
+        let source = std::mem::replace(&mut self.readback_source, Source::Tunnel);
         if self.session.health() != Health::Responsive || self.model.is_none() {
             return;
         }
         let settings = scopes.contains(&Scope::Settings);
-        if let Err(e) = self.read_scopes(scopes).await {
+        if let Err(e) = self.read_scopes(scopes, source).await {
             self.settings_due |= settings;
             // Most often a slot went meanwhile; the structure check reads
             // the preset as it now is.
-            warn!(error = %e, "read-back after a tunnel write failed");
+            warn!(error = %e, "read-back after a write failed");
             self.structure_due = true;
         }
     }
 
-    async fn read_scopes(&mut self, scopes: BTreeSet<Scope>) -> Result<(), ReadError> {
-        debug!(?scopes, "read-back after tunnel writes");
+    async fn read_scopes(
+        &mut self,
+        scopes: BTreeSet<Scope>,
+        source: Source,
+    ) -> Result<(), ReadError> {
+        debug!(?scopes, ?source, "read-back after writes");
         if scopes.contains(&Scope::Settings) {
-            self.sweep_settings(Source::Tunnel, Priority::Background, false)
+            self.sweep_settings(source.clone(), Priority::Background, false)
                 .await?;
         }
         if scopes.contains(&Scope::Structure) {
-            self.sweep_as(true, Source::Tunnel, Priority::Background, false)
+            self.sweep_as(true, source, Priority::Background, false)
                 .await?;
             return Ok(());
         }
         let swept = scopes.contains(&Scope::Unknown);
         if swept {
             // Values, value strings, names and styles of every slot.
-            self.sweep_as(false, Source::Tunnel, Priority::Background, false)
+            self.sweep_as(false, source.clone(), Priority::Background, false)
                 .await?;
         }
         let session = self.session.clone();
@@ -211,9 +224,18 @@ impl Tracker {
                 _ => {}
             }
         }
-        self.commit(new, &Source::Tunnel);
+        self.commit(new, &source);
+        let now = tokio::time::Instant::now();
+        for s in &scopes {
+            match *s {
+                Scope::Values(slot) if !swept => self.fresh.mark_slot(slot as usize, now),
+                Scope::Mapping(slot, p) => self.fresh.mark_param_mapping(slot as usize, p, now),
+                Scope::Buses => self.fresh.mark_buses(now),
+                _ => {}
+            }
+        }
         if reshaped {
-            self.sweep_as(true, Source::Tunnel, Priority::Background, false)
+            self.sweep_as(true, source, Priority::Background, false)
                 .await?;
         }
         Ok(())

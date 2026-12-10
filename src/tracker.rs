@@ -1,10 +1,11 @@
-//! Keeping one NT's model fresh (spec §7): an initial full read, a value
-//! sweep (1 Hz), a structure check (every 10 s), an immediate sweep when the
-//! NT sends a CC, and change events with a revision number. Edits run here
-//! too, between sweeps, as confirmed changes (spec §6; `edits.rs`).
+//! Keeping one NT's model fresh (spec §7): an initial full read, on-demand
+//! checks when MCP tools read or edit the model, targeted re-reads when the NT
+//! sends a CC or a tunnel/remote-control write lands, and change events with a
+//! revision number. No background polling: USB traffic can be heard as noise on
+//! the NT's analog outputs.
 
 use crate::codec::MidiMessage;
-use crate::edit::EditRequest;
+use crate::edit::{Edit, EditRequest};
 use crate::model::{
     Change, Changes, EventLog, NtInfo, NtModel, Preset, Slot, Source, diff, diff_settings,
 };
@@ -12,20 +13,22 @@ use crate::protocol::SlotHeader;
 use crate::reader::{PROGRAM_PARAMETER, ReadError, Reader, ShapeCache, has_dynamic_shape};
 use crate::session::{Health, Priority, Request, Session, SessionError};
 use crate::view::ToolError;
+use fresh::{CcKey, Freshness};
 use serde_json::Value as Json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, sleep_until};
+use tokio::time::{Instant, sleep, sleep_until};
 use tracing::{debug, info, warn};
 
 #[derive(Debug, Clone)]
 pub struct TrackerConfig {
-    pub sweep_interval: Duration,
-    pub structure_interval: Duration,
-    /// Wait after a CC before sweeping, so a burst gives one sweep.
+    /// How long an on-demand read stays fresh across MCP read tools so one
+    /// agent turn shares one check (and `changes_since` is rate-limited).
+    pub fresh_for: Duration,
+    /// Wait after a CC before reading, so a burst coalesces.
     pub hint_delay: Duration,
     pub history: usize,
     /// Wait between attempts at the initial read.
@@ -35,8 +38,7 @@ pub struct TrackerConfig {
 impl Default for TrackerConfig {
     fn default() -> Self {
         TrackerConfig {
-            sweep_interval: Duration::from_secs(1),
-            structure_interval: Duration::from_secs(10),
+            fresh_for: Duration::from_secs(1),
             hint_delay: Duration::from_millis(20),
             history: 1000,
             retry_delay: Duration::from_secs(2),
@@ -49,6 +51,7 @@ type EditReply = oneshot::Sender<Result<Json, ToolError>>;
 
 enum Command {
     Refresh(RefreshReply),
+    Fresh(Fresh, oneshot::Sender<()>),
     Edit(Box<EditRequest>, EditReply),
     /// A tunnel client wrote this (spec §10).
     Tunnel(Scope),
@@ -62,6 +65,9 @@ impl Command {
         match self {
             Command::Refresh(r) => {
                 let _ = r.send(Err(e));
+            }
+            Command::Fresh(_, r) => {
+                let _ = r.send(());
             }
             Command::Edit(_, r) => {
                 waiting.fetch_sub(1, Ordering::SeqCst);
@@ -150,6 +156,17 @@ impl ModelHandle {
         }
     }
 
+    /// Make `want` fresh against the NT before reading from the model, within
+    /// the tracker's freshness window. Returns immediately if there is no live
+    /// tracker behind this handle (e.g. a fixed model in tests) or while the
+    /// NT is absent, unresponsive, or busy downloading.
+    pub async fn ensure_fresh(&self, want: Fresh) {
+        let (tx, rx) = oneshot::channel();
+        if self.commands.send(Command::Fresh(want, tx)).is_ok() {
+            let _ = rx.await;
+        }
+    }
+
     /// Re-read everything now. Returns the revision afterwards.
     pub async fn refresh(&self) -> Result<u64, ReadError> {
         let (tx, rx) = oneshot::channel();
@@ -201,6 +218,9 @@ pub fn spawn(session: Session, info: NtInfo, cfg: TrackerConfig) -> ModelHandle 
         needs_full_read: false,
         tunnel: BTreeSet::new(),
         tunnel_due: None,
+        readback_source: Source::Tunnel,
+        fresh: Freshness::default(),
+        cc_burst: Vec::new(),
     };
     tokio::spawn(tracker.run(commands_rx));
     ModelHandle {
@@ -226,9 +246,15 @@ struct Tracker {
     structure_due: bool,
     /// The settings are to be read again (each structure check).
     settings_due: bool,
-    /// What tunnel writes can have changed, read back at `tunnel_due`.
+    /// What tunnel or remote-control writes can have changed, read back at
+    /// `tunnel_due`.
     tunnel: BTreeSet<Scope>,
     tunnel_due: Option<Instant>,
+    readback_source: Source,
+    /// When each part of the model was last checked against the NT.
+    fresh: Freshness,
+    /// Recent incoming CCs within `CC_BURST_WINDOW`, for preset-load detection.
+    cc_burst: Vec<(Instant, CcKey)>,
     /// When the Bridge last saw a preset save land on the SD card.
     last_save: Option<Instant>,
     /// The NT's clock is to be set, once it answers (at the start, and
@@ -256,6 +282,7 @@ impl Tracker {
         // Commands that arrive during the initial read wait for it.
         let mut waiting: Vec<Command> = Vec::new();
         loop {
+            ports.borrow_and_update();
             let result = {
                 let read = self.initial();
                 tokio::pin!(read);
@@ -314,19 +341,11 @@ impl Tracker {
         for c in waiting {
             self.command(c).await;
         }
-        let start = Instant::now();
-        let mut sweep = interval_at(start + self.cfg.sweep_interval, self.cfg.sweep_interval);
-        let mut structure = interval_at(
-            start + self.cfg.structure_interval,
-            self.cfg.structure_interval,
-        );
-        sweep.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        structure.set_missed_tick_behavior(MissedTickBehavior::Delay);
         // The initial read just worked: anything else since is news.
         let mut last = Health::Responsive;
         loop {
             tokio::select! {
-                // A waiting edit or refresh goes before the next sweep.
+                // Commands and pending read-backs go before incoming CC hints.
                 biased;
                 req = commands.recv() => match req {
                     Some(c) => self.command(c).await,
@@ -334,20 +353,9 @@ impl Tracker {
                 },
                 () = sleep_until(self.tunnel_due.unwrap_or_else(Instant::now)),
                     if self.tunnel_due.is_some() => self.tunnel_readback().await,
-                _ = sweep.tick() => {
-                    let due = std::mem::take(&mut self.structure_due);
-                    self.sweep_logged(due).await;
-                }
-                _ = structure.tick() => {
-                    self.settings_due = true;
-                    self.sweep_logged(true).await;
-                }
                 msg = other.recv() => match msg {
-                    Ok(MidiMessage::Short(m)) if m.first().is_some_and(|s| s & 0xF0 == 0xB0) => {
-                        sleep(self.cfg.hint_delay).await;
-                        while other.try_recv().is_ok() {}
-                        self.sweep_logged(false).await;
-                        sweep.reset();
+                    Ok(MidiMessage::Short(m)) if m.len() >= 2 && m[0] & 0xF0 == 0xB0 => {
+                        self.handle_ccs((m[0] & 0x0F, m[1] & 0x7F), &mut other).await;
                     }
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
@@ -396,6 +404,7 @@ impl Tracker {
         );
         let back = *last != Health::Responsive && now == Health::Responsive;
         *last = now;
+        self.fresh.invalidate();
         if back {
             self.needs_full_read = true;
             self.settings_due = true;
@@ -405,9 +414,18 @@ impl Tracker {
     }
 
     async fn command(&mut self, c: Command) {
-        // A tunnel write waiting to be read back goes first: an edit's or a
-        // refresh's read-back would otherwise put its change down to them.
-        if self.tunnel_due.is_some() && !matches!(c, Command::Tunnel(_)) {
+        // A pending read-back goes first so an edit, refresh, or read does not
+        // misattribute its change — except when another write of the same
+        // source extends the burst.
+        let coalesce = match &c {
+            Command::Tunnel(_) => self.readback_source == Source::Tunnel,
+            Command::Edit(req, _) => {
+                matches!(req.edit, Edit::RemoteControl { .. })
+                    && matches!(self.readback_source, Source::Client { .. })
+            }
+            _ => false,
+        };
+        if self.tunnel_due.is_some() && !coalesce {
             self.tunnel_readback().await;
         }
         match c {
@@ -424,6 +442,10 @@ impl Tracker {
                 }
                 let r = r.map(|_| self.revision());
                 let _ = reply.send(r);
+            }
+            Command::Fresh(want, reply) => {
+                self.ensure_fresh(want).await;
+                let _ = reply.send(());
             }
             Command::Tunnel(s) => {
                 self.edits_waiting.fetch_sub(1, Ordering::SeqCst);
@@ -485,6 +507,9 @@ impl Tracker {
         };
         self.model_tx.send_replace(Some(Arc::new(model.clone())));
         self.model = Some(model);
+        let now = Instant::now();
+        self.fresh.mark_full(now);
+        self.fresh.mark_settings(now);
         self.set_clock().await;
         Ok(())
     }
@@ -653,7 +678,9 @@ impl Tracker {
         if info_changed {
             self.publish();
         }
-        Ok(Swept::Done(changes))
+        let done = Swept::Done(changes);
+        fresh::mark_swept(&mut self.fresh, structure, &done);
+        Ok(done)
     }
 
     /// Read every setting's value again and report the differences, put
@@ -691,6 +718,7 @@ impl Tracker {
         if !changes.is_empty() {
             self.record(source, changes.clone());
         }
+        self.fresh.mark_settings(Instant::now());
         Ok(Swept::Done(changes))
     }
 
@@ -736,24 +764,15 @@ impl Tracker {
         let value_strings = reader
             .value_strings_changed(s, &prev.shape, &values, prev_strings)
             .await?;
-        let program_changed = || {
-            prev.shape
-                .parameters
-                .iter()
-                .filter(|p| p.info.name == PROGRAM_PARAMETER)
-                .any(|p| {
-                    let n = p.info.number;
-                    prev.values.get(n as usize) != values.get(n as usize)
-                        || prev.value_strings.get(&n) != value_strings.get(&n)
-                })
-        };
         // A different parameter count under the same algorithm, or a new
         // program in Lua Script or Three Pot: the parameter list changed.
         // A program loads ~1 s after it is chosen, and the slot then takes
         // its name: that is how a sweep sees a load it missed the start of.
         let reshaped = values.len() != prev.shape.parameters.len()
             || (has_dynamic_shape(&header.guid)
-                && (structure || program_changed() || header.name != prev.name));
+                && (structure
+                    || program_changed(prev, &values, &value_strings)
+                    || header.name != prev.name));
         if reshaped {
             self.cache.remove(&(header.guid.clone(), specs));
             return self.read_slot(reader, s, header).await.map(Some);
@@ -809,9 +828,27 @@ impl Tracker {
     }
 }
 
+pub(super) fn program_changed(
+    prev: &Slot,
+    values: &[crate::protocol::Value],
+    value_strings: &BTreeMap<u16, String>,
+) -> bool {
+    prev.shape
+        .parameters
+        .iter()
+        .filter(|p| p.info.name == PROGRAM_PARAMETER)
+        .any(|p| {
+            let n = p.info.number;
+            prev.values.get(n as usize) != values.get(n as usize)
+                || prev.value_strings.get(&n) != value_strings.get(&n)
+        })
+}
+
 mod edits;
+mod fresh;
 mod readback;
 
+pub use fresh::Fresh;
 pub use readback::{Scope, scope as tunnel_scope};
 
 #[cfg(test)]

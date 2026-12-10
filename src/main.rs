@@ -173,10 +173,7 @@ async fn serve(
         max_file,
     };
     server::check(&serve_cfg)?;
-    let tracker_cfg = TrackerConfig {
-        sweep_interval: Duration::from_millis(cfg.sweep_interval_ms.unwrap_or(1000)),
-        ..TrackerConfig::default()
-    };
+    let tracker_cfg = TrackerConfig::default();
 
     // Before any port is opened: CoreMIDI updates this process's port list
     // only once a run loop serves its notifications.

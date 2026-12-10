@@ -281,7 +281,7 @@ impl Tracker {
     }
 
     pub(super) async fn apply(&mut self, req: EditRequest) -> Result<Value, ToolError> {
-        let model = self.model_ref()?;
+        self.model_ref()?;
         match self.session.health() {
             Health::Responsive => {}
             Health::Unresponsive => {
@@ -289,6 +289,23 @@ impl Tracker {
             }
             Health::Closed => return Err(ToolError::new(code::NT_ABSENT, "the NT is absent")),
         }
+        // Reject pure argument errors before sending any pre-check to the NT.
+        if let Edit::SetMapping { kind, fields, .. } = &req.edit {
+            if *fields == MappingFields::default() {
+                return Err(invalid(
+                    "give at least one mapping field (source, input, volts, cc, …) next to `kind`",
+                ));
+            }
+            let wrong = edit::misplaced(*kind, fields);
+            if !wrong.is_empty() {
+                return Err(invalid(format!(
+                    "not for a {kind:?} mapping: {}",
+                    wrong.join(", ")
+                )));
+            }
+        }
+        self.precheck_edit(&req).await.map_err(read_err)?;
+        let model = self.model_ref()?;
         if let Some(slot) = req.edit.slot() {
             view::slot(model, slot, req.expect.as_ref())?;
         }
@@ -409,7 +426,7 @@ impl Tracker {
                 for msg in wire::remote(action)? {
                     self.send(msg).await?;
                 }
-                // What a press or turn did shows up in the next sweep.
+                self.schedule_readback(super::Scope::Unknown, source.clone());
                 json!({
                     "sent": true, "confirmed": false,
                     "note": "remote control cannot be confirmed; poll changes_since for its effects",
@@ -661,7 +678,9 @@ impl Tracker {
                 new.slots[slot].values = values;
                 new.slots[slot].value_strings = strings;
                 new.slots[slot].shape = named;
-                self.commit(new, source)
+                let c = self.commit(new, source);
+                self.fresh.mark_slot(slot, Instant::now());
+                c
             }
         };
         let model = self.model_ref()?;
@@ -800,6 +819,7 @@ impl Tracker {
             new.slots[slot].mappings.remove(&n);
         }
         self.commit(new, source);
+        self.fresh.mark_param_mapping(slot, n, Instant::now());
         let range = section(kind);
         if back.raw.get(range.clone()) != raw.get(range) {
             return Err(not_confirmed(

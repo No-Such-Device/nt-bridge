@@ -4,7 +4,6 @@
 //! listen = "0.0.0.0:3848"
 //! token_file = "~/.config/nt-bridge/token"
 //! scan_all_ids = false
-//! sweep_interval_ms = 1000
 //! max_file_mib = 8
 //!
 //! [nts."11112-0077"]   # by serial (or 8-hex-digit device ID)
@@ -26,7 +25,6 @@ pub struct Config {
     pub listen: Option<SocketAddr>,
     pub token_file: Option<PathBuf>,
     pub scan_all_ids: Option<bool>,
-    pub sweep_interval_ms: Option<u64>,
     pub max_file_mib: Option<u64>,
     /// By NT identity (serial).
     #[serde(default)]
@@ -63,9 +61,6 @@ impl Config {
             && !(1..=MAX_FILE_MIB).contains(&m)
         {
             anyhow::bail!("max_file_mib must be 1–{MAX_FILE_MIB}");
-        }
-        if c.sweep_interval_ms.is_some_and(|ms| ms < 100) {
-            anyhow::bail!("sweep_interval_ms must be at least 100");
         }
         let mut names = std::collections::BTreeSet::new();
         for (id, nt) in &c.nts {
@@ -135,7 +130,6 @@ mod tests {
             r#"
             listen = "0.0.0.0:3848"
             token_file = "~/t"
-            sweep_interval_ms = 500
             max_file_mib = 8
             [nts."11112-0077"]
             name = "left"
@@ -151,7 +145,7 @@ mod tests {
     #[test]
     fn rejects_bad_values_and_unknown_keys() {
         assert!(Config::parse("max_file_mib = 51").is_err());
-        assert!(Config::parse("sweep_interval_ms = 10").is_err());
+        assert!(Config::parse("sweep_interval_ms = 1000").is_err());
         assert!(Config::parse("[nts.x]\nsysex_id = 127").is_err());
         assert!(Config::parse("lisen = \"x\"").is_err());
         assert!(Config::parse("[nts.a]\nname = \"x\"\n[nts.b]\nname = \"x\"").is_err());

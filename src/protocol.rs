@@ -413,7 +413,7 @@ pub struct CvMapping {
     pub unipolar: bool,
     pub gate: bool,
     pub volts: u8,
-    pub delta: u16,
+    pub delta: i16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -470,7 +470,7 @@ pub fn mapping(p: &[u8]) -> Option<(u16, Mapping)> {
             unipolar: d[2] & 1 != 0,
             gate: d[2] & 2 != 0,
             volts: d[3],
-            delta: u16_at(d, 4)?,
+            delta: i16_at(d, 4)? as i16,
         });
         let (flags, flags2) = (d[8], d[9]);
         let v8 = version >= 8;

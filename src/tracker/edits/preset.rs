@@ -64,6 +64,55 @@ impl Tracker {
         }
     }
 
+    /// Re-read one algorithm's `0x31` library entry and keep the model in sync.
+    async fn refresh_library_entry(
+        &mut self,
+        index: u32,
+    ) -> Result<crate::protocol::LibraryEntry, ToolError> {
+        let reader = Reader::new(&self.session, Priority::Client);
+        let now = reader.algorithm(index).await.map_err(read_err)?;
+        let mut changed = false;
+        if let Some(m) = self.model.as_mut()
+            && let Some(e) = m.library.iter_mut().find(|e| e.index == index)
+            && *e != now
+        {
+            *e = now.clone();
+            changed = true;
+        }
+        if changed {
+            self.publish();
+        }
+        Ok(now)
+    }
+
+    /// Ask `0x39` whether `(guid, specs)` fits in memory. Returns the names of
+    /// exhausted pools and the memory report only when the NT confirms it does
+    /// not fit.
+    async fn memory_shortfall(
+        &self,
+        guid: &str,
+        specs: &[i32],
+    ) -> Option<(Vec<&'static str>, Value)> {
+        let library = self.model.as_ref()?.library.clone();
+        let mem = crate::ops::memory(&self.session, &library, guid, specs)
+            .await
+            .ok()?;
+        if mem["fits"] != false {
+            return None;
+        }
+        let exhausted: Vec<&'static str> = [
+            ("sram", "SRAM"),
+            ("dram", "DRAM"),
+            ("dtc", "DTC"),
+            ("itc", "ITC"),
+        ]
+        .into_iter()
+        .filter(|(k, _)| mem["pools"][*k]["fits"] == false)
+        .map(|(_, label)| label)
+        .collect();
+        Some((exhausted, mem))
+    }
+
     pub(super) async fn add(
         &mut self,
         guid: &str,
@@ -72,9 +121,7 @@ impl Tracker {
         source: &Source,
     ) -> Result<Value, ToolError> {
         let model = self.model_ref()?;
-        let entry = view::algorithm(&model.library, guid)?.clone();
-        let specs =
-            view::resolve_specifications(&entry, specifications.as_deref(), SpecPolicy::Exact)?;
+        let mut entry = view::algorithm(&model.library, guid)?.clone();
         let before = model.preset.slots.len();
         if let Some(p) = position
             && p > before
@@ -84,41 +131,63 @@ impl Tracker {
             )));
         }
         let mut steps = Vec::new();
-        if entry.is_plugin && !entry.is_loaded {
-            self.send(wire::load_plugin(guid)?).await?;
-            self.settle(Until::Loaded(entry.index), SETTLE_LOAD).await?;
-            let reader = Reader::new(&self.session, Priority::Client);
-            let now = reader.algorithm(entry.index).await.map_err(read_err)?;
-            let loaded = now.is_loaded;
-            if let Some(m) = self.model.as_mut()
-                && let Some(e) = m.library.iter_mut().find(|e| e.index == entry.index)
-            {
-                *e = now;
+        if entry.is_plugin {
+            // Live-check plug-in state: a preset load with "Unload automatically"
+            // can unload plug-ins, and an unloaded plug-in reports 0 specifications
+            // until 0x38 loads it.
+            entry = self.refresh_library_entry(entry.index).await?;
+            if !entry.is_loaded {
+                self.send(wire::load_plugin(guid)?).await?;
+                self.settle(Until::Loaded(entry.index), SETTLE_LOAD).await?;
+                entry = self.refresh_library_entry(entry.index).await?;
+                if !entry.is_loaded {
+                    return Err(not_confirmed(
+                        format!("step \"load plug-in\" failed: {} did not load", entry.name),
+                        json!({ "slots": self.slots_json() }),
+                    ));
+                }
+                steps.push("load plug-in");
             }
-            // Loaded even if the add below fails.
-            self.publish();
-            if !loaded {
-                return Err(not_confirmed(
-                    format!("step \"load plug-in\" failed: {} did not load", entry.name),
-                    json!({ "slots": self.slots_json() }),
-                ));
-            }
-            steps.push("load plug-in");
         }
+        // Resolve specifications after any plug-in load so newly loaded
+        // plug-ins use their actual specification table and defaults.
+        let specs =
+            view::resolve_specifications(&entry, specifications.as_deref(), SpecPolicy::Exact)?;
         let mut expected = self.ids();
         expected.push(SlotId {
             guid: guid.to_string(),
             name: None,
             specs: Some(specs.clone()),
         });
-        let changes = self
+        let changes = match self
             .apply_slot_layout(wire::add(guid, &specs)?, &expected, source, || {
                 format!(
-                    "step \"add\" failed: the NT did not add {} (out of memory?)",
+                    "step \"add\" failed: the NT did not add {} (check show_screen for any NT message)",
                     entry.name
                 )
             })
-            .await?;
+            .await
+        {
+            Ok(c) => c,
+            Err(mut e) if e.code == code::NOT_CONFIRMED => {
+                if let Some((pools, mem)) = self.memory_shortfall(guid, &specs).await {
+                    let which = if pools.is_empty() {
+                        "insufficient memory".to_string()
+                    } else {
+                        format!("out of memory ({})", pools.join(", "))
+                    };
+                    e.message = format!(
+                        "step \"add\" failed: {} does not fit ({which})",
+                        entry.name
+                    );
+                    if let Some(obj) = e.current.as_mut().and_then(Value::as_object_mut) {
+                        obj.insert("memory".into(), mem);
+                    }
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         steps.push("add");
         let mut slot = before;
         let mut all = changes;
@@ -231,10 +300,17 @@ impl Tracker {
         specifications: &[i32],
         source: &Source,
     ) -> Result<Value, ToolError> {
-        let model = self.model_ref()?;
-        let guid = model.preset.slots[slot].guid.clone();
-        if let Some(entry) = model.library.iter().find(|a| a.guid == guid) {
-            view::resolve_specifications(entry, Some(specifications), SpecPolicy::Exact)?;
+        let (guid, entry) = {
+            let model = self.model_ref()?;
+            let guid = model.preset.slots[slot].guid.clone();
+            let entry = model.library.iter().find(|a| a.guid == guid).cloned();
+            (guid, entry)
+        };
+        if let Some(mut entry) = entry {
+            if entry.is_plugin && !entry.is_loaded {
+                entry = self.refresh_library_entry(entry.index).await?;
+            }
+            view::resolve_specifications(&entry, Some(specifications), SpecPolicy::Exact)?;
         }
         let slot8 = slot7(slot)?;
         self.send(wire::respecify(slot8, specifications)?).await?;
@@ -248,8 +324,19 @@ impl Tracker {
             .get(slot)
             .map(|s| s.specifications.clone());
         if held.as_deref() != Some(specifications) {
+            if let Some((pools, mem)) = self.memory_shortfall(&guid, specifications).await {
+                let which = if pools.is_empty() {
+                    "insufficient memory".to_string()
+                } else {
+                    format!("out of memory ({})", pools.join(", "))
+                };
+                return Err(not_confirmed(
+                    format!("the NT did not take those specifications ({which})"),
+                    json!({ "specifications": held, "memory": mem }),
+                ));
+            }
             return Err(not_confirmed(
-                "the NT did not take those specifications (out of memory?)",
+                "the NT did not take those specifications (check show_screen for any NT message)",
                 json!({ "specifications": held }),
             ));
         }

@@ -81,6 +81,7 @@ impl ToolError {
 /// What the caller expects at a slot (spec §5.2). If the slot holds
 /// something else, the call is refused.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Expect {
     /// Algorithm GUID, e.g. "clck".
     pub guid: String,
@@ -91,6 +92,7 @@ pub struct Expect {
 /// A parameter by number, or by name plus occurrence (names repeat in
 /// multi-channel algorithms).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ParamRef {
     /// Parameter number within the slot.
     pub parameter: Option<u16>,

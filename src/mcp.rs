@@ -4,7 +4,8 @@
 
 use crate::edit::setting::{SettingInput, SettingRef};
 use crate::edit::{
-    DisplayMode, Edit, EditRequest, MappingFields, MappingKind, Remote, StylePatch, ValueSpec,
+    DisplayMode, Edit, EditRequest, MappingFields, MappingKind, MidiType, Remote, StylePatch,
+    ValueSpec,
 };
 use crate::registry::{NtEntry, NtStatus, Registry};
 use crate::view::{self, Expect, Paging, ParamRef, ToolError, code};
@@ -77,6 +78,7 @@ fn request_name(ctx: &RequestContext<RoleServer>) -> String {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GuideArgs {
     /// Guide topic to read: `overview` (default), `signal-flow`, `mappings`, `presets`, `polysynths`, `sd-card`, or `controls` (also accepts aliases like `routing`, `midi`, `cv`, `tuning`, `lua`, `plugins`, `hardware`).
     pub topic: Option<String>,
@@ -85,12 +87,14 @@ pub struct GuideArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct NtArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ShowSlotArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -108,18 +112,34 @@ pub struct ShowSlotArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ShowParameterArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
     /// Slot position, from 0.
     pub slot: usize,
-    #[serde(flatten)]
-    pub parameter: ParamRef,
+    /// Parameter number within the slot.
+    pub parameter: Option<u16>,
+    /// Parameter name (case-insensitive); used when `parameter` is omitted.
+    pub name: Option<String>,
+    /// Which occurrence of `name`, from 1. Default 1.
+    pub occurrence: Option<u32>,
     /// Refuse if the slot no longer holds this algorithm.
     pub expect: Option<Expect>,
 }
 
+impl ShowParameterArgs {
+    fn param_ref(&self) -> ParamRef {
+        ParamRef {
+            parameter: self.parameter,
+            name: self.name.clone(),
+            occurrence: self.occurrence,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SearchArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -133,6 +153,7 @@ pub struct SearchArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AlgorithmsArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -144,6 +165,7 @@ pub struct AlgorithmsArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SettingsArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -155,6 +177,7 @@ pub struct SettingsArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetSettingArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -174,6 +197,7 @@ pub struct SetSettingArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ChangesArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -182,13 +206,18 @@ pub struct ChangesArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetParameterArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
     /// Slot position, from 0.
     pub slot: usize,
-    #[serde(flatten)]
-    pub parameter: ParamRef,
+    /// Parameter number within the slot.
+    pub parameter: Option<u16>,
+    /// Parameter name (case-insensitive); used when `parameter` is omitted.
+    pub name: Option<String>,
+    /// Which occurrence of `name`, from 1. Default 1.
+    pub occurrence: Option<u32>,
     /// The raw value the NT stores (see show_parameter's min/max).
     pub value: Option<i32>,
     /// The value as displayed, e.g. 72.5 for a parameter shown with one
@@ -203,18 +232,24 @@ pub struct SetParameterArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct FocusArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
     /// Slot position, from 0.
     pub slot: usize,
-    #[serde(flatten)]
-    pub parameter: ParamRef,
+    /// Parameter number within the slot.
+    pub parameter: Option<u16>,
+    /// Parameter name (case-insensitive); used when `parameter` is omitted.
+    pub name: Option<String>,
+    /// Which occurrence of `name`, from 1. Default 1.
+    pub occurrence: Option<u32>,
     /// Refuse if the slot no longer holds this algorithm.
     pub expect: Option<Expect>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TuningArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -225,6 +260,7 @@ pub struct TuningArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ScreenArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -233,6 +269,7 @@ pub struct ScreenArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct MemoryArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -245,6 +282,7 @@ pub struct MemoryArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ListSdArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -256,6 +294,7 @@ pub struct ListSdArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SdPathArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -264,6 +303,7 @@ pub struct SdPathArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SdDirArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -272,6 +312,7 @@ pub struct SdDirArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RenameSdArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -282,6 +323,7 @@ pub struct RenameSdArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ReadSdArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -297,6 +339,7 @@ pub struct ReadSdArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WriteSdArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -311,6 +354,7 @@ pub struct WriteSdArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct InstallPluginArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -323,22 +367,65 @@ pub struct InstallPluginArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetMappingArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
     /// Slot position, from 0.
     pub slot: usize,
-    #[serde(flatten)]
-    pub parameter: ParamRef,
+    /// Parameter number within the slot.
+    pub parameter: Option<u16>,
+    /// Parameter name (case-insensitive); used when `parameter` is omitted.
+    pub name: Option<String>,
+    /// Which occurrence of `name`, from 1. Default 1.
+    pub occurrence: Option<u32>,
     /// Which mapping: cv, midi, i2c or perf_page.
     pub kind: MappingKind,
-    #[serde(flatten)]
-    pub fields: MappingFields,
+    /// CV: where the input bus is read: 0 = as it is just before this slot,
+    /// 1 = the module's inputs, n ≥ 2 = the outputs of slot n−2.
+    pub source: Option<u8>,
+    /// CV: the bus to read, 0 = none (unmapped).
+    pub input: Option<u8>,
+    /// CV: unipolar.
+    pub unipolar: Option<bool>,
+    /// CV: gate.
+    pub gate: Option<bool>,
+    /// CV: volts for the full range.
+    pub volts: Option<u8>,
+    /// CV: signed delta, -32768–32767 (negative values invert modulation).
+    pub delta: Option<i16>,
+    /// MIDI: channel 0–15.
+    pub channel: Option<u8>,
+    /// MIDI: CC or note number 0–127; I2C: control 0–255.
+    pub cc: Option<u16>,
+    /// MIDI: what the mapping responds to.
+    pub midi_type: Option<MidiType>,
+    /// MIDI, I2C, perf page: on or off.
+    pub enabled: Option<bool>,
+    /// MIDI, I2C: symmetric.
+    pub symmetric: Option<bool>,
+    /// MIDI: relative.
+    pub relative: Option<bool>,
+    /// MIDI, I2C, perf page: range minimum.
+    pub min: Option<i32>,
+    /// MIDI, I2C, perf page: range maximum.
+    pub max: Option<i32>,
+    /// MIDI: show the parameter when it changes.
+    pub view_change: Option<bool>,
+    /// MIDI, I2C: ignore while the algorithm is bypassed.
+    pub ignore_when_bypassed: Option<bool>,
+    /// Perf page: item 0–29.
+    pub item: Option<u8>,
+    /// Perf page: upper label, up to 14 printable ASCII characters.
+    pub upper_label: Option<String>,
+    /// Perf page: lower label, up to 14 printable ASCII characters.
+    pub lower_label: Option<String>,
     /// Refuse if the slot no longer holds this algorithm.
     pub expect: Option<Expect>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SlotArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -349,6 +436,7 @@ pub struct SlotArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RenameSlotArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -360,6 +448,7 @@ pub struct RenameSlotArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct VisualStyleArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -375,6 +464,7 @@ pub struct VisualStyleArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AddArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -387,6 +477,7 @@ pub struct AddArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct MoveArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -397,6 +488,7 @@ pub struct MoveArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RespecifyArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -407,6 +499,7 @@ pub struct RespecifyArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct NameArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -414,6 +507,7 @@ pub struct NameArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LoadArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -424,6 +518,7 @@ pub struct LoadArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BusArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -434,6 +529,7 @@ pub struct BusArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BusResetArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -442,6 +538,7 @@ pub struct BusResetArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SaveArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -450,6 +547,7 @@ pub struct SaveArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DisplayArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -474,6 +572,7 @@ pub enum Action {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RemoteArgs {
     /// NT name from list_nts. Optional when only one NT is connected.
     pub nt: Option<String>,
@@ -678,12 +777,13 @@ impl NtMcp {
         &self,
         Parameters(a): Parameters<ShowParameterArgs>,
     ) -> CallToolResult {
+        let param = a.param_ref();
         let want = crate::tracker::Fresh::Parameter {
             slot: a.slot,
-            parameter: a.parameter.clone(),
+            parameter: param.clone(),
         };
         self.read_fresh(a.nt.as_deref(), want, |m| {
-            view::parameter_view(m, a.slot, a.expect.as_ref(), &a.parameter)
+            view::parameter_view(m, a.slot, a.expect.as_ref(), &param)
         })
         .await
     }
@@ -965,7 +1065,11 @@ impl NtMcp {
         };
         let edit = Edit::SetParameter {
             slot: a.slot,
-            parameter: a.parameter,
+            parameter: ParamRef {
+                parameter: a.parameter,
+                name: a.name,
+                occurrence: a.occurrence,
+            },
             value,
             expect_value: a.expect_value,
         };
@@ -973,7 +1077,7 @@ impl NtMcp {
     }
 
     #[tool(
-        description = "Change a parameter's CV, MIDI or I2C mapping, or its performance page item (kind perf_page, with `item`). Fields you omit keep their current values. Replies with the mapping as the NT reads it back."
+        description = "Change a parameter's CV, MIDI or I2C mapping, or its performance page item (kind perf_page, with `item`). Each parameter holds one mapping of each kind (a second set_mapping for the same kind replaces/updates it; fields you omit keep their current values). Replies with the mapping as the NT reads it back."
     )]
     pub async fn set_mapping(
         &self,
@@ -982,9 +1086,33 @@ impl NtMcp {
     ) -> CallToolResult {
         let edit = Edit::SetMapping {
             slot: a.slot,
-            parameter: a.parameter,
+            parameter: ParamRef {
+                parameter: a.parameter,
+                name: a.name,
+                occurrence: a.occurrence,
+            },
             kind: a.kind,
-            fields: a.fields,
+            fields: MappingFields {
+                source: a.source,
+                input: a.input,
+                unipolar: a.unipolar,
+                gate: a.gate,
+                volts: a.volts,
+                delta: a.delta,
+                channel: a.channel,
+                cc: a.cc,
+                midi_type: a.midi_type,
+                enabled: a.enabled,
+                symmetric: a.symmetric,
+                relative: a.relative,
+                min: a.min,
+                max: a.max,
+                view_change: a.view_change,
+                ignore_when_bypassed: a.ignore_when_bypassed,
+                item: a.item,
+                upper_label: a.upper_label,
+                lower_label: a.lower_label,
+            },
         };
         self.run_edit(a.nt.as_deref(), &ctx, a.expect, edit).await
     }
@@ -1145,7 +1273,7 @@ impl NtMcp {
     }
 
     #[tool(
-        description = "Save the current preset to the SD card as <preset save folder>/<name>.json. Confirmed by the file appearing, or its date stamp or size changing. A file of that name is refused unless `overwrite`."
+        description = "Save the current preset under its current preset name (call rename_preset first to change it) to the SD card as <preset save folder>/<name>.json. Confirmed by the file appearing, or its date stamp or size changing. A file of that name is refused unless `overwrite: true`."
     )]
     pub async fn save_preset(
         &self,
@@ -1209,7 +1337,11 @@ impl NtMcp {
     ) -> CallToolResult {
         let edit = Edit::FocusParameter {
             slot: a.slot,
-            parameter: a.parameter,
+            parameter: ParamRef {
+                parameter: a.parameter,
+                name: a.name,
+                occurrence: a.occurrence,
+            },
         };
         self.run_edit(a.nt.as_deref(), &ctx, a.expect, edit).await
     }

@@ -305,25 +305,23 @@ fn cv_fields_are_checked_not_wrapped() {
             volts: Some(128),
             ..Default::default()
         },
-        MappingFields {
-            delta: Some(-1),
-            ..Default::default()
-        },
-        MappingFields {
-            delta: Some(65536),
-            ..Default::default()
-        },
     ] {
         assert_eq!(cv(f.clone()).unwrap_err().code, "invalid_argument", "{f:?}");
     }
-    // The whole unsigned range reads back as written.
-    let raw = cv(MappingFields {
-        delta: Some(65535),
-        ..Default::default()
-    })
-    .unwrap();
-    let (_, m) = protocol::mapping(&reply(8, &raw)).unwrap();
-    assert_eq!(m.cv.unwrap().delta, 65535);
+    // Signed 16-bit delta round-trips (including negative values and extremes).
+    for delta in [-40i16, i16::MIN, -1, 0, i16::MAX] {
+        let raw = cv(MappingFields {
+            delta: Some(delta),
+            ..Default::default()
+        })
+        .unwrap();
+        if delta == -40 {
+            // Wire layout matches dnt_preset_editor.html: (delta>>14)&3, (delta>>7)&0x7f, delta&0x7f.
+            assert_eq!(&raw[4..7], &[0x03, 0x7F, 0x58]);
+        }
+        let (_, m) = protocol::mapping(&reply(8, &raw)).unwrap();
+        assert_eq!(m.cv.unwrap().delta, delta, "delta {delta}");
+    }
 }
 
 #[test]

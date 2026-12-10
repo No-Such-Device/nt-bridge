@@ -50,6 +50,7 @@ impl MidiType {
 
 /// `set_mapping`'s fields. Anything omitted keeps its current value.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct MappingFields {
     /// CV: where the input bus is read: 0 = as it is just before this slot,
     /// 1 = the module's inputs, n ≥ 2 = the outputs of slot n−2. The NT
@@ -63,8 +64,8 @@ pub struct MappingFields {
     pub gate: Option<bool>,
     /// CV: volts for the full range.
     pub volts: Option<u8>,
-    /// CV: delta, 0–65535.
-    pub delta: Option<i32>,
+    /// CV: signed delta, -32768–32767 (negative values invert modulation).
+    pub delta: Option<i16>,
     /// MIDI: channel 0–15.
     pub channel: Option<u8>,
     /// MIDI: CC or note number 0–127; I2C: control 0–255.
@@ -740,11 +741,7 @@ pub fn change_mapping(
             bit(&mut d[2], 1, f.unipolar);
             bit(&mut d[2], 2, f.gate);
             if let Some(delta) = f.delta {
-                // Read back unsigned (`protocol::mapping`).
-                if !(0..=0xFFFF).contains(&delta) {
-                    return Err(invalid("`delta` must be 0–65535"));
-                }
-                d[4..7].copy_from_slice(&encode16(delta));
+                d[4..7].copy_from_slice(&encode16(delta as i32));
             }
         }
         MappingKind::Midi => {

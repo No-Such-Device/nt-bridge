@@ -53,11 +53,9 @@ async fn read_tools() {
         .show_parameter(Parameters(ShowParameterArgs {
             nt: None,
             slot: 0,
-            parameter: ParamRef {
-                parameter: None,
-                name: Some("gain".into()),
-                occurrence: Some(2),
-            },
+            parameter: None,
+            name: Some("gain".into()),
+            occurrence: Some(2),
             expect: None,
         }))
         .await);
@@ -437,6 +435,66 @@ async fn show_guide_works_without_any_connected_nt() {
         .await);
     assert_eq!(v["code"], "not_found");
     assert!(v["message"].as_str().unwrap().contains("signal-flow"));
+}
+
+#[test]
+fn unknown_tool_arguments_are_rejected() {
+    // Bug report #2: calling save_preset with {"name": "..."} must fail
+    // instead of silently ignoring `name`.
+    let e = serde_json::from_value::<SaveArgs>(json!({ "name": "Bak261210" })).unwrap_err();
+    assert!(e.to_string().contains("unknown field `name`"), "{e}");
+
+    let e = serde_json::from_value::<SetParameterArgs>(json!({
+        "slot": 0,
+        "parameter": 1,
+        "value": 5,
+        "bogus": true
+    }))
+    .unwrap_err();
+    assert!(e.to_string().contains("unknown field `bogus`"), "{e}");
+
+    let e = serde_json::from_value::<SetMappingArgs>(json!({
+        "slot": 0,
+        "parameter": 1,
+        "kind": "cv",
+        "delta": -40,
+        "extra": 1
+    }))
+    .unwrap_err();
+    assert!(e.to_string().contains("unknown field `extra`"), "{e}");
+
+    // Negative signed i16 delta parses cleanly; out-of-range unsigned value is rejected.
+    let ok_map: SetMappingArgs = serde_json::from_value(json!({
+        "slot": 0,
+        "parameter": 1,
+        "kind": "cv",
+        "delta": -40
+    }))
+    .unwrap();
+    assert_eq!(ok_map.delta, Some(-40));
+    assert!(
+        serde_json::from_value::<SetMappingArgs>(json!({
+            "slot": 0,
+            "parameter": 1,
+            "kind": "cv",
+            "delta": 65496
+        }))
+        .is_err()
+    );
+
+    // Every tool schema with parameters advertises additionalProperties: false.
+    let mcp = NtMcp::new(Arc::new(Registry::default()));
+    for tool in mcp.tool_router.list_all() {
+        if tool.name == "list_nts" {
+            continue;
+        }
+        assert_eq!(
+            tool.input_schema.get("additionalProperties"),
+            Some(&json!(false)),
+            "tool {} should reject unknown fields in its schema",
+            tool.name
+        );
+    }
 }
 
 #[tokio::test]

@@ -6,12 +6,13 @@ Control-rate mapping evaluation runs once per audio block (e.g. 2 kHz at 48 kHz 
 
 ## CV Mappings (`kind: "cv"`)
 
+- **One CV mapping per parameter:** Each parameter holds a single CV mapping (a second `set_mapping` with `kind: "cv"` replaces/updates it).
 - **Additive by default:** Unless `gate: true`, CV modulation *adds* to the parameter's base value (so 0V or an unpatched jack leaves the parameter at its base value).
 - **Scaling formula:**
   ```
   added_value = (CV_voltage * delta) / volts
   ```
-  Equivalently, a CV of `volts` shifts the parameter by `delta` raw units.
+  Equivalently, a CV of `volts` shifts the parameter by `delta` raw units. `delta` is signed (`-32768–32767`); negative values invert modulation.
 - **Sources (`source`):**
   - `0` (`Own inputs`, default): reads the bus state arriving at the mapped slot's own position in the chain.
   - `Module inputs`: reads physical module inputs before slot 0.

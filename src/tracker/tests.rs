@@ -48,6 +48,11 @@ struct Sim {
     buses: Vec<String>,
     silent: AtomicBool,
     plugin_loaded: bool,
+    /// Specification revealed by `plug` only once loaded (as on real NT plug-ins).
+    plugin_spec: Option<(i32, i32, i32)>,
+    /// Optional `0x39` memory query answer: `Some(true)` = DRAM out of memory,
+    /// `Some(false)` = fits in all pools.
+    mem_oom_dram: Option<bool>,
     /// A Lua program being loaded: slot, and when it is in (~1 s after the
     /// write, as on the NT).
     lua_load: Option<(usize, tokio::time::Instant)>,
@@ -258,6 +263,9 @@ fn write(sim: &mut Sim, cmd: u8, p: &[u8]) {
             if guid == "plug" && !sim.plugin_loaded {
                 return;
             }
+            if guid == "plug" && sim.plugin_spec.is_some() && specs.len() != 1 {
+                return;
+            }
             if let Some(slot) = template(&guid, &specs) {
                 sim.slots.push(slot);
             }
@@ -395,6 +403,8 @@ fn sim_with(slots: Vec<SimSlot>) -> SharedSim {
         buses: DEFAULT_BUSES.iter().map(|b| b.to_string()).collect(),
         silent: AtomicBool::new(false),
         plugin_loaded: false,
+        plugin_spec: None,
+        mem_oom_dram: None,
         lua_load: None,
         settings: vec![("Add algorithms bypassed", 1, 1), ("Pot threshold", 0, 5)],
         sd: BTreeMap::new(),
@@ -480,7 +490,12 @@ fn reply(sim: &Sim, cmd: u8, p: &[u8]) -> Option<Vec<u8>> {
             out.push(0);
         }
         0x31 => {
-            let (guid, name, spec, plugin) = LIBRARY.get(codec::decode_u21(p)? as usize)?;
+            let (guid, name, base_spec, plugin) = LIBRARY.get(codec::decode_u21(p)? as usize)?;
+            let spec = if *plugin && sim.plugin_loaded && sim.plugin_spec.is_some() {
+                &sim.plugin_spec
+            } else {
+                base_spec
+            };
             out.extend(&p[..3]);
             out.extend(guid.as_bytes());
             out.push(u8::from(spec.is_some()));
@@ -501,6 +516,26 @@ fn reply(sim: &Sim, cmd: u8, p: &[u8]) -> Option<Vec<u8>> {
                 out.extend(b"plug.o");
             }
             out.push(0);
+        }
+        0x39 => {
+            let oom = sim.mem_oom_dram?;
+            out.push(3);
+            let enc5 = |v: u64| -> [u8; 5] {
+                [
+                    ((v >> 28) & 0x7F) as u8,
+                    ((v >> 21) & 0x7F) as u8,
+                    ((v >> 14) & 0x7F) as u8,
+                    ((v >> 7) & 0x7F) as u8,
+                    (v & 0x7F) as u8,
+                ]
+            };
+            // totals, used, required for [sram, dram, dtc, itc]
+            let totals = [1000u64, 1000, 1000, 1000];
+            let used = [100u64, 900, 100, 100];
+            let req = [10u64, if oom { 200 } else { 50 }, 10, 10];
+            for v in totals.into_iter().chain(used).chain(req) {
+                out.extend(enc5(v));
+            }
         }
         0x59 => {
             out.extend([1, 1, sim.buses.len() as u8]);
@@ -3539,4 +3574,134 @@ async fn structural_edit_prechecks_all_slots_before_settling() {
     .expect("must confirm despite front-panel swap in another slot");
     assert_eq!(r["slot"], 2);
     assert_eq!(h.current().unwrap().preset.slots.len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unloaded_plugin_resolves_specs_after_load_on_first_try() {
+    // Hardware bug #3: unloaded plug-ins report 0 specifications in 0x31 until
+    // 0x38 loads them; add_algorithm must re-resolve specs from the loaded
+    // entry before sending 0x32 so the first call succeeds.
+    let sim = sim_with(vec![]);
+    sim.lock().unwrap().plugin_spec = Some((1, 4, 2));
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+    assert!(
+        h.current().unwrap().library[2].specifications.is_empty(),
+        "unloaded plug-in initially reports no specifications"
+    );
+
+    // 1) Default specifications (None) resolve to [2] after load and succeed on first try.
+    let r = edit(
+        &h,
+        None,
+        Edit::AddAlgorithm {
+            guid: "plug".into(),
+            specifications: None,
+            position: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["steps"], serde_json::json!(["load plug-in", "add"]));
+    assert_eq!(r["specifications"], serde_json::json!([2]));
+    assert_eq!(h.current().unwrap().preset.slots[0].specifications, vec![2]);
+
+    // 2) Simulate NT auto-unloading plug-ins; passing explicit specifications
+    // must still load first and validate against the loaded spec range.
+    sim.lock().unwrap().plugin_loaded = false;
+    let r = edit(
+        &h,
+        None,
+        Edit::AddAlgorithm {
+            guid: "plug".into(),
+            specifications: Some(vec![3]),
+            position: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["steps"], serde_json::json!(["load plug-in", "add"]));
+    assert_eq!(r["specifications"], serde_json::json!([3]));
+    assert_eq!(h.current().unwrap().preset.slots[1].specifications, vec![3]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn add_failure_reports_oom_only_when_memory_check_fails() {
+    let sim = sim_with(vec![]);
+    {
+        let mut s = sim.lock().unwrap();
+        s.ignore_writes = true;
+        s.mem_oom_dram = Some(false);
+    }
+    let (h, _) = start(sim.clone(), quiet());
+    h.ready().await.unwrap();
+
+    // When 0x39 says the algorithm fits, do not falsely suggest out-of-memory.
+    let e = edit(
+        &h,
+        None,
+        Edit::AddAlgorithm {
+            guid: "clck".into(),
+            specifications: None,
+            position: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "not_confirmed");
+    assert!(
+        !e.message.to_lowercase().contains("memory"),
+        "unexpected OOM hint: {}",
+        e.message
+    );
+
+    // When 0x39 reports DRAM exhaustion, name the exhausted pool and attach memory details.
+    sim.lock().unwrap().mem_oom_dram = Some(true);
+    let e = edit(
+        &h,
+        None,
+        Edit::AddAlgorithm {
+            guid: "clck".into(),
+            specifications: None,
+            position: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "not_confirmed");
+    assert!(e.message.contains("out of memory (DRAM)"), "{}", e.message);
+    assert_eq!(e.current.unwrap()["memory"]["fits"], false);
+}
+
+#[tokio::test(start_paused = true)]
+async fn negative_cv_delta_round_trips_through_set_mapping() {
+    let sim = sim_with(vec![clock_slot()]);
+    let (h, _) = start(sim, quiet());
+    h.ready().await.unwrap();
+    let r = edit(
+        &h,
+        None,
+        Edit::SetMapping {
+            slot: 0,
+            parameter: by_number(0),
+            kind: MappingKind::Cv,
+            fields: MappingFields {
+                input: Some(51),
+                volts: Some(5),
+                delta: Some(-40),
+                ..MappingFields::default()
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["mapping"]["cv"]["input"], 51);
+    assert_eq!(r["mapping"]["cv"]["delta"], -40);
+    assert_eq!(
+        h.current().unwrap().preset.slots[0].mappings[&0]
+            .cv
+            .unwrap()
+            .delta,
+        -40
+    );
 }

@@ -93,6 +93,14 @@ impl NtEntry {
     }
 }
 
+/// Result of atomically registering a newly discovered NT.
+pub enum Registered {
+    /// Inserted under a unique name (`entry.name`).
+    Added(Arc<NtEntry>),
+    /// An NT with this identity was already registered.
+    Existing(Arc<NtEntry>),
+}
+
 /// The NTs served. It only grows: an NT that goes away stays, absent, and
 /// keeps its name for when it returns (spec §11).
 #[derive(Default)]
@@ -117,6 +125,41 @@ impl Registry {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .push(Arc::new(nt));
+    }
+
+    /// Atomically claim a unique name and register an NT under one write lock.
+    /// If `identity` is already registered, returns `Existing` without calling
+    /// `build`. Otherwise picks `preferred` (or a unique suffixed name on
+    /// collision), builds the entry with that exact name, and stores it.
+    pub fn register(
+        &self,
+        preferred: &str,
+        identity: &str,
+        build: impl FnOnce(String) -> NtEntry,
+    ) -> Registered {
+        let mut nts = self.nts.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = nts.iter().find(|n| n.identity == identity) {
+            return Registered::Existing(Arc::clone(existing));
+        }
+        let name = if nts.iter().any(|e| e.name == preferred) {
+            let mut candidate = format!("{preferred}-{identity}");
+            let mut suffix = 2usize;
+            while nts.iter().any(|e| e.name == candidate) {
+                candidate = format!("{preferred}-{identity}-{suffix}");
+                suffix += 1;
+            }
+            tracing::warn!(
+                preferred,
+                unique = %candidate,
+                "NT name already taken; using a unique name"
+            );
+            candidate
+        } else {
+            preferred.to_string()
+        };
+        let entry = Arc::new(build(name));
+        nts.push(Arc::clone(&entry));
+        Registered::Added(entry)
     }
 
     /// The NT with this identity (USB serial), if it was ever seen.

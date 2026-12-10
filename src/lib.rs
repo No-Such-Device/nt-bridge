@@ -5,6 +5,7 @@ pub mod codec;
 pub mod config;
 pub mod discovery;
 pub mod edit;
+pub mod hotplug;
 pub(crate) mod mcp;
 pub mod model;
 pub(crate) mod ops;

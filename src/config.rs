@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_MAX_FILE_MIB: u64 = 8;
 const MAX_FILE_MIB: u64 = 50;
 
-#[derive(Debug, Default, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub listen: Option<SocketAddr>,
@@ -32,7 +32,7 @@ pub struct Config {
     pub nts: BTreeMap<String, NtConfig>,
 }
 
-#[derive(Debug, Default, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct NtConfig {
     pub name: Option<String>,

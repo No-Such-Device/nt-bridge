@@ -401,6 +401,45 @@ async fn file_tools_check_their_arguments_before_the_nt() {
 }
 
 #[tokio::test]
+async fn show_guide_works_without_any_connected_nt() {
+    let mcp = NtMcp::new(Arc::new(Registry::default()));
+    let v = ok(mcp
+        .show_guide(Parameters(GuideArgs {
+            topic: None,
+            query: None,
+        }))
+        .await);
+    assert_eq!(v["topic"], "overview");
+    assert!(v["content"].as_str().unwrap().contains("64-bus"));
+
+    let v = ok(mcp
+        .show_guide(Parameters(GuideArgs {
+            topic: Some("mappings".into()),
+            query: None,
+        }))
+        .await);
+    assert_eq!(v["topic"], "mappings");
+    assert!(v["content"].as_str().unwrap().contains("CV_voltage"));
+
+    let v = ok(mcp
+        .show_guide(Parameters(GuideArgs {
+            topic: None,
+            query: Some("Tintinnabuli".into()),
+        }))
+        .await);
+    assert_eq!(v["matches"][0]["topic"], "polysynths");
+
+    let v = err(mcp
+        .show_guide(Parameters(GuideArgs {
+            topic: Some("bogus".into()),
+            query: None,
+        }))
+        .await);
+    assert_eq!(v["code"], "not_found");
+    assert!(v["message"].as_str().unwrap().contains("signal-flow"));
+}
+
+#[tokio::test]
 async fn operations_need_a_supported_nt() {
     let mcp = NtMcp::new(registry(false));
     let v = err(mcp.show_cpu(Parameters(NtArgs { nt: None })).await);

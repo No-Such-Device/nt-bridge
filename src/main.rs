@@ -69,6 +69,15 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Emit or install the built-in disting NT operator Agent Skill.
+    Skill {
+        /// Print one reference topic instead of SKILL.md (signal-flow, mappings, presets, polysynths, sd-card, controls).
+        #[arg(long, conflicts_with = "install")]
+        topic: Option<String>,
+        /// Write SKILL.md and references/*.md into this directory (e.g. ~/.agents/skills/disting-nt-operator).
+        #[arg(long)]
+        install: Option<PathBuf>,
+    },
     /// Print the Bridge's version.
     Version,
 }
@@ -223,6 +232,29 @@ async fn main() -> anyhow::Result<()> {
             }
             return Ok(());
         }
+        Command::Skill { topic, install } => {
+            if let Some(dir) = install {
+                let written = nt_bridge::guide::install(dir)?;
+                println!(
+                    "Installed disting-nt-operator skill ({} files) to {}",
+                    written.len(),
+                    dir.display()
+                );
+            } else if let Some(name) = topic {
+                let t = nt_bridge::guide::find_topic(name).ok_or_else(|| {
+                    let valid = nt_bridge::guide::TOPICS
+                        .iter()
+                        .map(|t| t.id)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    anyhow::anyhow!("unknown skill topic \"{name}\"; valid topics: {valid}")
+                })?;
+                print!("{}", t.content);
+            } else {
+                print!("{}", nt_bridge::guide::SKILL_MD);
+            }
+            return Ok(());
+        }
         Command::Version => {
             println!("nt-bridge {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
@@ -235,6 +267,6 @@ async fn main() -> anyhow::Result<()> {
             serve(&cli, &cfg, *listen, token_file.clone()).await
         }
         Command::List => list(&cli, &cfg).await,
-        Command::Openapi { .. } | Command::Version => unreachable!(),
+        Command::Openapi { .. } | Command::Skill { .. } | Command::Version => unreachable!(),
     }
 }

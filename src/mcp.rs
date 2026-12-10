@@ -49,7 +49,8 @@ fn decode_base64(input: &str, what: &str, max: usize) -> Result<Vec<u8>, ToolErr
 }
 
 const INSTRUCTIONS: &str = "Tools for disting NT modules attached to this Bridge. \
-Every tool takes an optional `nt` (an NT name from list_nts; omit it when only one NT is connected). \
+Call `show_guide` for the condensed official disting NT operator manual (overview plus deep dives on signal-flow, mappings, presets, polysynths, sd-card, and controls, or keyword search via `query`). \
+Every hardware tool takes an optional `nt` (an NT name from list_nts; omit it when only one NT is connected). \
 Slots are addressed by position from 0; parameters by number, or by `name` plus `occurrence` (from 1). \
 Parameter numbers depend on the algorithm and its specifications, so read them with show_slot rather than assuming them. \
 Every reply carries the NT's `revision`; poll changes_since with it to learn what changed, whoever changed it. \
@@ -73,6 +74,14 @@ fn request_name(ctx: &RequestContext<RoleServer>) -> String {
     let raw = serde_json::to_string(&ctx.id).unwrap_or_default();
     let id: String = raw.trim_matches('"').chars().take(REQUEST_ID_MAX).collect();
     format!("{n}:{id}")
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GuideArgs {
+    /// Guide topic to read: `overview` (default), `signal-flow`, `mappings`, `presets`, `polysynths`, `sd-card`, or `controls` (also accepts aliases like `routing`, `midi`, `cv`, `tuning`, `lua`, `plugins`, `hardware`).
+    pub topic: Option<String>,
+    /// Keyword or phrase to search across the entire condensed disting NT manual (e.g. "overload", "Volts", "Serum", "Tintinnabuli").
+    pub query: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -621,6 +630,13 @@ impl NtMcp {
 
 #[tool_router]
 impl NtMcp {
+    #[tool(
+        description = "Read the condensed official disting NT operator guide (overview, or deep-dive topics: signal-flow, mappings, presets, polysynths, sd-card, controls) or search it with `query`. Works without an NT connected."
+    )]
+    pub async fn show_guide(&self, Parameters(a): Parameters<GuideArgs>) -> CallToolResult {
+        reply(crate::guide::show(a.topic.as_deref(), a.query.as_deref()))
+    }
+
     #[tool(
         description = "List the disting NTs this Bridge knows, with name, serial, firmware, status (connected, absent, unresponsive, unsupported) and revision."
     )]

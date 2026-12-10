@@ -42,6 +42,7 @@ The binary is `target/release/nt-bridge`.
 nt-bridge list     # the NTs on USB: name, serial, SysEx ID, firmware
 nt-bridge serve    # serve them on 127.0.0.1:3848 until Ctrl-C or SIGTERM
 nt-bridge openapi  # emit openapi.yaml from the code (add --json for JSON)
+nt-bridge skill    # print the built-in disting NT operator skill (or --install DIR)
 ```
 
 `serve` follows NTs that are unplugged, rebooted or plugged in while it runs.
@@ -103,7 +104,7 @@ The tools (every one takes an optional `nt` when several NTs are served):
 
 | Area | Tools |
 |---|---|
-| NTs and changes | `list_nts`, `changes_since`, `refresh` |
+| Guide & NTs | `show_guide`, `list_nts`, `changes_since`, `refresh` |
 | Reading | `show_preset`, `show_slot`, `show_parameter`, `search_parameters`, `list_algorithms`, `show_routing`, `show_settings` |
 | Values and mappings | `set_parameter`, `set_mapping`, `rename_slot`, `set_visual_style` |
 | Slots | `add_algorithm`, `remove_algorithm`, `move_algorithm`, `respecify_algorithm` |
@@ -118,6 +119,12 @@ that changed under the agent is refused, and `set_parameter` can take the
 value it expects to replace. Replies carry the model's `revision`;
 `changes_since` returns what changed after one, and whether an agent, the
 tunnel or the front panel changed it.
+
+The repo also bundles the condensed official manual as a ready-to-use Agent Skill in [`skills/disting-nt-operator/SKILL.md`](skills/disting-nt-operator/SKILL.md). Agents connected over MCP can read the exact same guide via `show_guide`, or you can install the skill into your agent's skill directory with:
+
+```sh
+nt-bridge skill --install ~/.agents/skills/disting-nt-operator
+```
 
 ## Connecting nt_helper
 

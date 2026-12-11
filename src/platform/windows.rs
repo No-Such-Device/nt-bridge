@@ -7,9 +7,9 @@
 //! the port's device node and that USB device share a container ID, the
 //! one Windows gives every device node of one physical device.
 //!
-//! Not yet checked against an NT on Windows (no USB passthrough to the test
-//! VM): the interface paths and container IDs Windows MIDI Services gives
-//! WinMM ports, and whether notification paths match midir's port IDs.
+//! Checked on the NT from Windows 11 25H2 (2026-12-10): midir's port ID is
+//! the USB interface's KS path, in lower case, the same for input and
+//! output, and the interface shares the USB device's container.
 
 use super::{SetupEvent, UsbNt};
 use midir::{MidiInput, MidiOutput};
@@ -225,6 +225,10 @@ unsafe extern "system" fn notified(
         }
         (tx, String::from_utf16_lossy(&link))
     };
+    // Windows writes these paths in upper case (`\\?\USB#VID_3773...\GLOBAL`),
+    // midir's port IDs in lower case; the paths themselves ignore case. So
+    // lower it, or a removed port would never match the source that went.
+    let path = path.to_ascii_lowercase();
     if !may_be_midi(&path) {
         return 0;
     }

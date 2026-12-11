@@ -23,12 +23,14 @@ assistants, scripts, and remote tools on your network.
 - **Hardware:** Expert Sleepers disting NT running firmware **1.21 or later**
   (older firmware appears as `unsupported` and supports raw MIDI tunnel
   pass-through only).
-- **OS:** macOS or Linux. Windows builds and should find the NT, but has not
-  yet been tested with one attached.
+- **OS:** macOS, Linux or Windows.
 - **Linux:** the ALSA development files to build (`sudo apt install
   libasound2-dev pkg-config` on Debian and Ubuntu), and membership of the
   `audio` group to open the MIDI sequencer (`sudo usermod -aG audio $USER`,
   then log in again).
+- **Windows:** Rust's MSVC toolchain (Visual Studio or its Build Tools, with
+  C++). If no program sees the NT and Device Manager shows its "disting NT"
+  audio device with code 10, unplug and replug it.
 - **Build toolchain:** Rust (edition 2024).
 
 ## Quick Start

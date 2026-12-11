@@ -1,12 +1,4 @@
-//! How CoreMIDI shows devices coming and going (spec §12, hotplug).
-//! - `watch SECS`: print the sources when they change, with no run loop
-//!   (they never do: a process needs a run loop to see changes).
-//! - `runloop SECS`: the same with a client on a run-loop thread, printing
-//!   its notifications.
-//! - `virtual SECS`: create a virtual source for that long.
-//! - `reboot`: reboot the NT on SysEx ID 0 (its USB goes for ~250 ms).
-//! - `send F0 .. F7`: send raw bytes, given in hex, to the NT.
-#![allow(non_upper_case_globals)]
+//! The CoreMIDI side of `hotplug_probe`.
 
 use midir::{MidiInput, MidiOutput};
 use std::time::{Duration, Instant};
@@ -40,7 +32,7 @@ fn names() -> Vec<String> {
     v
 }
 
-fn main() {
+pub fn main() {
     let args: Vec<String> = std::env::args().collect();
     let secs: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(10);
     match args.get(1).map(String::as_str) {

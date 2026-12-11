@@ -111,7 +111,11 @@ async fn list(cli: &Cli, cfg: &Config) -> anyhow::Result<()> {
                 "{:<12} {:<14} {:<10} {:<16} {:>7}  {:<14} {}",
                 name,
                 nt.serial.as_deref().unwrap_or("-"),
-                format!("{:08x}", nt.device_unique_id),
+                // 0 where there is none (Linux, or a port found by name).
+                match nt.device_unique_id {
+                    0 => "-".to_string(),
+                    id => format!("{id:08x}"),
+                },
                 nt.port_name,
                 f.map_or("-".to_string(), |f| f.sysex_id.to_string()),
                 f.map_or("-", |f| f.version.as_str()),

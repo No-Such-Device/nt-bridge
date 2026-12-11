@@ -1,6 +1,9 @@
 //! Platform layer: which NTs are on USB, their identity, and opening their
-//! MIDI ports (spec §3). macOS only in v1; other platforms report none.
+//! MIDI ports (spec §3). macOS (CoreMIDI) and Linux (ALSA and sysfs); other
+//! platforms report none, and reach an NT only by `--port`.
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 
@@ -12,9 +15,11 @@ use tokio::sync::mpsc;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsbNt {
     pub port_name: String,
-    /// The USB serial number (CoreMIDI device property `SerialNumber`).
+    /// The USB serial number (CoreMIDI device property `SerialNumber`, or
+    /// the USB device's `serial` in sysfs on Linux).
     pub serial: Option<String>,
-    /// CoreMIDI device unique ID; stands in when there is no serial.
+    /// CoreMIDI device unique ID; stands in when there is no serial. 0 on
+    /// Linux, where the port ID stands in.
     pub device_unique_id: u32,
     /// midir port IDs of the source and destination endpoints.
     pub input_id: String,
@@ -53,7 +58,11 @@ pub fn list() -> Vec<UsbNt> {
     {
         macos::list()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::list()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         Vec::new()
     }
@@ -115,13 +124,18 @@ impl Presence {
 /// Reports each change to the MIDI setup: devices plugged in or out. Start
 /// it before opening any port; CoreMIDI only updates a process's list of
 /// ports if a run loop serves its notifications. `None` where there is no
-/// watcher (other platforms), so NTs are found at start only.
+/// watcher (other platforms, or a Linux user who may not open the ALSA
+/// sequencer), so NTs are found at start only.
 pub fn watch() -> Option<mpsc::UnboundedReceiver<SetupEvent>> {
     #[cfg(target_os = "macos")]
     {
         macos::watch()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::watch()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         None
     }
@@ -131,8 +145,8 @@ pub fn watch() -> Option<mpsc::UnboundedReceiver<SetupEvent>> {
 /// For an NT the platform layer does not recognise, e.g. one behind a MIDI
 /// interface. No serial: the identity is the input port's ID.
 pub fn by_port_name(name: &str) -> anyhow::Result<Vec<UsbNt>> {
-    let mi = MidiInput::new("nt-bridge")?;
-    let mo = MidiOutput::new("nt-bridge")?;
+    let mi = midi_input()?;
+    let mo = midi_output()?;
     let mut outs: Vec<(String, String)> = mo
         .ports()
         .iter()
@@ -160,6 +174,29 @@ pub fn by_port_name(name: &str) -> anyhow::Result<Vec<UsbNt>> {
         });
     }
     Ok(nts)
+}
+
+fn midi_input() -> anyhow::Result<MidiInput> {
+    MidiInput::new("nt-bridge").map_err(midi_init_error)
+}
+
+fn midi_output() -> anyhow::Result<MidiOutput> {
+    MidiOutput::new("nt-bridge").map_err(midi_init_error)
+}
+
+/// midir's init error names no cause. On Linux the usual one is a user who
+/// may not open the ALSA sequencer: it belongs to the `audio` group, and a
+/// desktop login's access does not reach services or ssh sessions.
+fn midi_init_error(e: midir::InitError) -> anyhow::Error {
+    if cfg!(target_os = "linux") {
+        anyhow::anyhow!(
+            "{e}: cannot open the ALSA sequencer (/dev/snd/seq). \
+             If it is a permission problem, add this user to the audio group \
+             (sudo usermod -aG audio $USER) and start a new login session"
+        )
+    } else {
+        anyhow::anyhow!(e)
+    }
 }
 
 struct Out(MidiOutputConnection);
@@ -202,7 +239,7 @@ type Ports = (
 );
 
 fn ports(nt: &UsbNt) -> anyhow::Result<Ports> {
-    let mut mi = MidiInput::new("nt-bridge")?;
+    let mut mi = midi_input()?;
     mi.ignore(Ignore::None);
     let ip = mi
         .find_port_by_id(&nt.input_id)
@@ -218,7 +255,7 @@ fn ports(nt: &UsbNt) -> anyhow::Result<Ports> {
             (),
         )
         .map_err(|e| anyhow::anyhow!("open NT input: {e}"))?;
-    let mo = MidiOutput::new("nt-bridge")?;
+    let mo = midi_output()?;
     let op = mo
         .find_port_by_id(&nt.output_id)
         .ok_or_else(|| anyhow::anyhow!("NT output port {} not found", nt.output_id))?;

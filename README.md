@@ -23,8 +23,12 @@ assistants, scripts, and remote tools on your network.
 - **Hardware:** Expert Sleepers disting NT running firmware **1.21 or later**
   (older firmware appears as `unsupported` and supports raw MIDI tunnel
   pass-through only).
-- **OS:** macOS (Linux and Windows are planned; on other platforms you can
-  still target a port manually with `--port`, without serial numbers or hotplug).
+- **OS:** macOS or Linux. Windows is planned; there you can still target a
+  port manually with `--port`, without serial numbers or hotplug.
+- **Linux:** the ALSA development files to build (`sudo apt install
+  libasound2-dev pkg-config` on Debian and Ubuntu), and membership of the
+  `audio` group to open the MIDI sequencer (`sudo usermod -aG audio $USER`,
+  then log in again).
 - **Build toolchain:** Rust (edition 2024).
 
 ## Quick Start

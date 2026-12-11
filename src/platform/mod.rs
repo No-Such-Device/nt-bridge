@@ -1,11 +1,14 @@
 //! Platform layer: which NTs are on USB, their identity, and opening their
-//! MIDI ports (spec §3). macOS (CoreMIDI) and Linux (ALSA and sysfs); other
-//! platforms report none, and reach an NT only by `--port`.
+//! MIDI ports (spec §3). macOS (CoreMIDI), Linux (ALSA and sysfs) and
+//! Windows (WinMM and the Configuration Manager); other platforms report
+//! none, and reach an NT only by `--port`.
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "windows")]
+mod windows;
 
 use crate::session::{MidiOut, Session, SessionConfig};
 use midir::{Ignore, MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
@@ -15,11 +18,12 @@ use tokio::sync::mpsc;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsbNt {
     pub port_name: String,
-    /// The USB serial number (CoreMIDI device property `SerialNumber`, or
-    /// the USB device's `serial` in sysfs on Linux).
+    /// The USB serial number (CoreMIDI device property `SerialNumber`, the
+    /// USB device's `serial` in sysfs on Linux, or the last part of its
+    /// instance ID on Windows).
     pub serial: Option<String>,
     /// CoreMIDI device unique ID; stands in when there is no serial. 0 on
-    /// Linux, where the port ID stands in.
+    /// Linux and Windows, where the port ID stands in.
     pub device_unique_id: u32,
     /// midir port IDs of the source and destination endpoints.
     pub input_id: String,
@@ -62,7 +66,11 @@ pub fn list() -> Vec<UsbNt> {
     {
         linux::list()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::list()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         Vec::new()
     }
@@ -135,7 +143,11 @@ pub fn watch() -> Option<mpsc::UnboundedReceiver<SetupEvent>> {
     {
         linux::watch()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::watch()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         None
     }

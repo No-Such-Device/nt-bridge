@@ -23,8 +23,8 @@ assistants, scripts, and remote tools on your network.
 - **Hardware:** Expert Sleepers disting NT running firmware **1.21 or later**
   (older firmware appears as `unsupported` and supports raw MIDI tunnel
   pass-through only).
-- **OS:** macOS or Linux. Windows is planned; there you can still target a
-  port manually with `--port`, without serial numbers or hotplug.
+- **OS:** macOS or Linux. Windows builds and should find the NT, but has not
+  yet been tested with one attached.
 - **Linux:** the ALSA development files to build (`sudo apt install
   libasound2-dev pkg-config` on Debian and Ubuntu), and membership of the
   `audio` group to open the MIDI sequencer (`sudo usermod -aG audio $USER`,

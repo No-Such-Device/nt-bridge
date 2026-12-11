@@ -197,8 +197,10 @@ pub fn parse_list(p: &[u8]) -> Option<Vec<Entry>> {
 /// file data.
 pub fn parse_download(p: &[u8]) -> Option<Vec<u8>> {
     let data = p.strip_prefix(&[0x00, op::DOWNLOAD])?;
-    data.chunks_exact(2)
-        .map(|c| (c[0] <= 0x0F && c[1] <= 0x0F).then_some((c[0] << 4) | c[1]))
+    let (pairs, _checksum) = data.as_chunks::<2>();
+    pairs
+        .iter()
+        .map(|&[hi, lo]| (hi <= 0x0F && lo <= 0x0F).then_some((hi << 4) | lo))
         .collect()
 }
 

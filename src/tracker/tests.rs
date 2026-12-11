@@ -151,7 +151,7 @@ fn write(sim: &mut Sim, cmd: u8, p: &[u8]) {
                 return;
             };
             let n = param(p);
-            let v = codec::decode_i16(&p[4..7]).unwrap_or(0) as i32;
+            let v = codec::decode_i16(&p[4..7]).unwrap_or(0);
             if let (Some(sp), Some(val)) = (s.params.get(n), s.values.get_mut(n)) {
                 *val = v.clamp(0, sp.max);
                 // An action parameter that sets itself back.

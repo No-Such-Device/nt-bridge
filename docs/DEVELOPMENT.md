@@ -11,7 +11,7 @@ Internal architecture, testing, tracing, and hardware-probe reference for contri
 ## Source Layout
 
 - `src/codec.rs`, `src/protocol.rs`, `src/sd.rs` — MIDI/SysEx framing, reply decoders, and `0x7A` SD-card sub-protocol
-- `src/session.rs`, `src/discovery.rs`, `src/platform/`, `src/hotplug.rs` — USB MIDI I/O, request/reply serialization, hotplug (CoreMIDI on macOS, ALSA sequencer and sysfs on Linux)
+- `src/session.rs`, `src/discovery.rs`, `src/platform/`, `src/hotplug.rs` — USB MIDI I/O, request/reply serialization, hotplug (CoreMIDI on macOS, ALSA sequencer and sysfs on Linux, WinMM and the Configuration Manager on Windows)
 - `src/model.rs`, `src/reader.rs`, `src/tracker.rs`, `src/tracker/` — in-memory NT model, on-demand freshness, confirmed edits, tunnel read-back, and revision event log
 - `src/routing.rs`, `src/view.rs`, `src/ops.rs`, `src/edit.rs` — 64-bus routing derivation, JSON views, SD/screen/CPU/memory ops, edit encoders
 - `src/mcp.rs`, `src/server.rs`, `src/tunnel.rs`, `src/openapi.rs` — Axum HTTP server, Streamable HTTP MCP tools, WebSocket SysEx tunnel, and code-driven OpenAPI 3.1 generator
@@ -41,7 +41,7 @@ RUST_LOG=info,nt_bridge::session=trace nt-bridge serve  # logs every SysEx sent 
 
 - **Idle silence & on-demand freshness:** No background polling runs while idle (USB traffic can couple into the NT's analog outputs). MCP reads refresh the needed slice within a short shared freshness window; edits and tunnel writes read back what they change; CC notifications re-read only their mapped slots (a burst >8 triggers a full re-read).
 - **Confirmed changes & optimistic concurrency:** Slot edits accept `expect: {guid, specifications}` and `set_parameter` accepts `expect_value`. After writing, the Bridge settles and reads back from the module, returning what the NT now holds (or `not_confirmed`). Every reply carries `revision` for `changes_since`.
-- **Hotplug:** `serve` watches CoreMIDI setup notifications on macOS and the ALSA sequencer's announce port on Linux. An unplugged or rebooting NT keeps its name and model with status `absent` (closing active tunnel sockets with close code `4001`) and performs a full re-read on return.
+- **Hotplug:** `serve` watches CoreMIDI setup notifications on macOS, the ALSA sequencer's announce port on Linux, and device-interface notifications on Windows. An unplugged or rebooting NT keeps its name and model with status `absent` (closing active tunnel sockets with close code `4001`) and performs a full re-read on return.
 - **WebSocket tunnel (`/nts/{name}/midi`):** One complete MIDI message per binary frame. Frames starting `F0 00 21 27 6D` have their SysEx ID rewritten to the NT's ID on send and back to the client's ID on reply; replies go only to the requester, while unsolicited output fans out to every client. Tunnel writes trigger debounced read-backs so the MCP model stays current.
 - **OpenAPI & built-in skill:** Both `openapi.yaml` (`src/openapi.rs`) and `show_guide` / `nt-bridge skill` (`src/guide.rs`) are generated/embedded directly from code and `skills/disting-nt-operator/` so documentation never drifts from the implementation.
 

@@ -28,9 +28,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install ALSA headers
+      - name: Install Linux build and packaging dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config libgtk-3-dev libjson-glib-dev \
+            libayatana-appindicator3-dev squashfs-tools desktop-file-utils dbus-x11 xvfb xauth
       - name: Test
         run: cargo test --locked
       - name: Build for Windows or Linux
@@ -50,6 +53,14 @@ jobs:
           scripts/build-macos-app.sh
           lipo "target/release/NT Bridge.app/Contents/MacOS/NT Bridge" -verify_arch arm64
           lipo "target/release/NT Bridge.app/Contents/MacOS/NT Bridge" -verify_arch x86_64
+          scripts/build-dmg.sh
+      - name: Build and test Linux packages
+        if: runner.os == 'Linux'
+        run: scripts/build-linux-installers.sh
+      - name: Test Windows installation, tray and uninstall
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/build-windows-installer.ps1 -TestInstall
       - name: Check version and package
         env:
           PLATFORM: ${{ matrix.platform }}
@@ -81,6 +92,10 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/*.zip
+            dist/*.dmg
+            dist/*-setup.exe
+            dist/*.deb
+            dist/*.AppImage
           if-no-files-found: error
 
   publish:
@@ -103,6 +118,8 @@ jobs:
         run: |
           tag="$GITHUB_REF_NAME"
           files=("nt-bridge-$tag-linux-x86_64.tar.gz" "nt-bridge-$tag-macos-universal.tar.gz" "nt-bridge-$tag-windows-x86_64.zip")
+          files+=("nt-bridge-$tag-macos-universal.dmg" "nt-bridge-$tag-windows-x86_64-setup.exe"
+                  "nt-bridge-$tag-linux-x86_64.deb" "nt-bridge-$tag-linux-x86_64.AppImage")
           (cd dist && sha256sum "${files[@]}" > SHA256SUMS)
           notes="docs/releases/$tag.md"
           args=(--generate-notes)

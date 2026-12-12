@@ -28,7 +28,15 @@ cargo build --release
 
 Note: `tunnel::tests` bind ephemeral loopback TCP sockets to exercise WebSocket upgrades end to end.
 
-## macOS menu bar
+## Desktop packaging
+
+Start with `cargo build --release --locked`. Each host launches the sibling
+`nt-bridge serve --menu-bar` executable. The CLI reserves the configured
+address before MIDI discovery and sends changes in cached module status as
+newline-delimited JSON on stdout. Closing stdin on disconnect, quit or app
+exit cancels the server. No HTTP polling or external process control is needed.
+
+### macOS
 
 After a release build, run `scripts/build-macos-app.sh` on macOS with Swift 6.
 It signs the app and exercises the AppKit menu and bundled CLI on an ephemeral
@@ -37,10 +45,24 @@ loopback port with an NT filter that excludes hardware. Use
 `--args --connect` starts the bridge and `--args --open-at-login` registers
 the app as a login item. Move the app to Applications before registering.
 
-The app owns one child process. The CLI reserves the configured address before
-MIDI discovery and sends changes in cached module status as newline-delimited
-JSON on stdout. Closing the stdin pipe on disconnect, quit or app exit cancels
-the server. No HTTP polling or external process control is needed.
+Run `scripts/build-dmg.sh` to create, mount and verify the disk image.
+
+### Windows x64
+
+Run `./scripts/build-windows-installer.ps1` in PowerShell with .NET Framework
+4.8 and Inno Setup 6. The tray app uses Windows Forms and the current user's
+Run key. The workflow uses `-TestInstall` only on a clean Windows runner. This
+installs the app, exercises the tray controls twice and uninstalls it.
+
+### Linux x86-64
+
+On Ubuntu 24.04 install the packages in the Linux dependency step of
+`.github/workflows/release.yml` and run `scripts/build-linux-installers.sh`.
+The GTK app uses Ayatana AppIndicator, XDG autostart and a fallback window.
+The script builds a Debian package and an AppImage with a checksum-pinned
+runtime, then exercises both using Xvfb and a private session bus.
+All desktop tests exclude real modules and use ephemeral loopback ports.
+The Windows and Linux icons come from `macos/Icon.swift`.
 
 ## Logging and Wire Tracing
 

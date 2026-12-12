@@ -24,41 +24,44 @@ Connect the disting NT to your computer with a USB data cable. Firmware **1.21 o
 later** enables the assistant tools. Older firmware works with the raw MIDI
 tunnel only.
 
-Get the archive for your computer from [GitHub Releases](https://github.com/No-Such-Device/nt-bridge/releases/latest).
-The executable includes the operator guide. You do not need Rust to run it.
+Choose a download from [GitHub Releases](https://github.com/No-Such-Device/nt-bridge/releases/latest).
+The desktop app includes the bridge and its operator guide. No terminal or Rust installation is needed.
 
 | Computer | Download ending | How to start |
 |---|---|---|
-| Windows x64 | `windows-x86_64.zip` | Extract All, open the extracted folder in PowerShell |
-| Apple silicon or Intel Mac | `macos-universal.tar.gz` | Double-click to extract, then open the menu bar app or use Terminal |
-| Linux x86-64 | `linux-x86_64.tar.gz` | Extract with `tar -xzf <archive>`, then open the extracted folder in a terminal |
+| Mac, Apple silicon or Intel, macOS 13+ | `macos-universal.dmg` | Open the disk image, drag **NT Bridge** to Applications, then open it. Click **NT** in the menu bar. |
+| Windows x64 | `windows-x86_64-setup.exe` | Run the installer and start **NT Bridge**. Click its icon in the system tray, including the hidden icons area. |
+| Ubuntu 24.04 x86-64 or compatible | `linux-x86_64.deb` | Open the package with your software installer and launch **NT Bridge** from Applications. |
+| Other compatible Linux x86-64 desktops | `linux-x86_64.AppImage` | Save the file where you want to keep it, enable execution in its file properties and open it. |
 
-The Windows binary is unsigned and the Mac binary is ad hoc signed without
-Apple notarization. You can check your download against `SHA256SUMS` on the same
-release page using `Get-FileHash <archive>` in PowerShell, `shasum -a 256 <archive>`
-on macOS, or `sha256sum <archive>` on Linux.
+Choose **Connect**. The menu shows each NT and the listening address. **Waiting for NT**
+means the bridge is running and waiting for a module. On Linux, a small control
+window opens if the desktop has no compatible tray.
 
-### Mac menu bar (macOS 13 or later)
+- **Disconnect** releases MIDI and stops the server for all clients. Choose **Connect** to start again.
+- **Open at Login** launches the app when you sign in. The app remembers whether you left the bridge on or off.
+- **Quit NT Bridge** stops the server and removes the icon. On Linux without a tray, close the window to quit.
+- To find the controls again, reopen the app from Spotlight, Start or your desktop launcher.
 
-Move **NT Bridge.app** to Applications and open it. Click **NT** in the menu
-bar and choose **Connect**. A checkmark means a module is connected. A dashed
-circle means the bridge is starting or waiting for a module. Open the menu to
-see each NT and the listening address.
+Stop any separate `nt-bridge serve` process first. If the address is in use,
+stop the other server and choose **Retry Connection**. The app uses the same
+[configuration file](#configuration--network-security) as the CLI. On Windows the
+app uses your profile directory for `HOME` when it is unset.
 
-- **Disconnect** releases MIDI and stops the server for all clients. The menu
-  stays available. Choose **Connect** to start it again.
-- **Open at Login** starts the app when you sign in. The app remembers whether
-  you last left the bridge on or off.
-- **Quit NT Bridge** stops the server and removes the menu. Find NT Bridge in
-  Spotlight to reopen it. Spotlight also shows the menu if the app is already running.
+The Windows installer and binaries are unsigned. The Mac app is ad hoc signed
+without Apple notarization. Your system may warn you on first launch. Check
+your download against `SHA256SUMS` on the release page using `Get-FileHash <file>`
+in PowerShell, `shasum -a 256 <file>` on macOS, or `sha256sum <file>` on Linux.
 
-The app includes its own copy of `nt-bridge serve` and reads the same
-[configuration file](#configuration--network-security). Stop any Terminal
-copy first. If you see “Address already in use”, stop the other server and
-choose **Retry Connection**. For older downloads without the app, use the
-Terminal commands below.
+The AppImage targets Ubuntu 24.04 or compatible systems with GTK 3, GLib and
+ALSA. It needs FUSE for normal launch. If FUSE is unavailable, use the
+`.deb` on compatible systems or run the AppImage with `--appimage-extract-and-run`.
+Turn off **Open at Login** before moving or deleting an AppImage.
 
 ### Command line
+
+For scripts or headless use, download the Windows `.zip`, Mac `.tar.gz` or
+Linux `.tar.gz` archive. Extract it and open a terminal in the extracted folder.
 
 **Windows PowerShell**
 

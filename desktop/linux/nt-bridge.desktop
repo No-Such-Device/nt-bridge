@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=NT Bridge
+Comment=Connect and share a disting NT over USB MIDI
+Icon=nt-bridge
+Exec=nt-bridge-tray
+Categories=AudioVideo;Audio;Midi;
+Terminal=false

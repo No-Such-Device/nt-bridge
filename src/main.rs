@@ -1,4 +1,3 @@
-#[cfg(target_os = "macos")]
 mod menu_bar;
 
 use clap::{Parser, Subcommand};
@@ -63,8 +62,7 @@ enum Command {
         /// for any address other than loopback.
         #[arg(long)]
         token_file: Option<PathBuf>,
-        /// Private pipe protocol for the bundled macOS app.
-        #[cfg(target_os = "macos")]
+        /// Private pipe protocol for the bundled desktop apps.
         #[arg(long, hide = true)]
         menu_bar: bool,
     },
@@ -155,7 +153,6 @@ async fn serve(
         .bind()
         .await?;
     let cancel = CancellationToken::new();
-    #[cfg(target_os = "macos")]
     if matches!(cli.command, Command::Serve { menu_bar: true, .. }) {
         menu_bar::watch_parent(cancel.clone());
     }
@@ -178,7 +175,6 @@ async fn serve(
     if registry.all().is_empty() {
         warn!("no NT found; serving an empty list");
     }
-    #[cfg(target_os = "macos")]
     if matches!(cli.command, Command::Serve { menu_bar: true, .. }) {
         tokio::spawn(menu_bar::report(server.local_addr()?, registry.clone()));
     }
@@ -234,7 +230,6 @@ async fn shutdown_signal() {
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let result = run(&cli).await;
-    #[cfg(target_os = "macos")]
     if matches!(cli.command, Command::Serve { menu_bar: true, .. })
         && let Err(error) = &result
     {

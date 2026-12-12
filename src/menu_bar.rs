@@ -1,4 +1,4 @@
-//! Private pipes to NT Bridge.app. No control endpoint or credentials in the GUI.
+//! Private pipes to the desktop apps. No control endpoint or credentials in the GUI.
 use nt_bridge::registry::Registry;
 use serde_json::json;
 use std::io::{Read, Write};

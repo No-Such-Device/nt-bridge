@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+root=$(dirname "$(readlink -f "$0")")
+export LD_LIBRARY_PATH="$root/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec "$root/usr/bin/nt-bridge-tray" "$@"

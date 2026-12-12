@@ -302,25 +302,55 @@ pub(crate) fn router(
     }
 }
 
+/// A reserved address, held throughout MIDI discovery so a second copy
+/// cannot start probing the same hardware before noticing a port conflict.
+pub struct BoundServer {
+    listener: tokio::net::TcpListener,
+    cfg: ServeConfig,
+}
+
+impl ServeConfig {
+    pub async fn bind(self) -> anyhow::Result<BoundServer> {
+        let listener = tokio::net::TcpListener::bind(self.listen)
+            .await
+            .map_err(|e| anyhow::anyhow!("cannot listen on {}: {e}", self.listen))?;
+        Ok(BoundServer {
+            listener,
+            cfg: self,
+        })
+    }
+}
+
+impl BoundServer {
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    pub async fn serve(
+        self,
+        registry: Arc<Registry>,
+        cancel: CancellationToken,
+    ) -> anyhow::Result<()> {
+        let app = router(registry, &self.cfg, cancel.child_token());
+        tracing::info!(
+            listen = %self.local_addr()?,
+            auth = self.cfg.token.is_some(),
+            "serving {ROUTE_MCP}, {ROUTE_NTS}, and {ROUTE_OPENAPI_YAML}"
+        );
+        axum::serve(self.listener, app)
+            .with_graceful_shutdown(async move { cancel.cancelled().await })
+            .await?;
+        Ok(())
+    }
+}
+
 /// Serve until `cancel` fires.
 pub async fn serve(
     registry: Arc<Registry>,
     cfg: ServeConfig,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
-    let app = router(registry, &cfg, cancel.child_token());
-    let listener = tokio::net::TcpListener::bind(cfg.listen)
-        .await
-        .map_err(|e| anyhow::anyhow!("cannot listen on {}: {e}", cfg.listen))?;
-    tracing::info!(
-        listen = %cfg.listen,
-        auth = cfg.token.is_some(),
-        "serving {ROUTE_MCP}, {ROUTE_NTS}, and {ROUTE_OPENAPI_YAML}"
-    );
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move { cancel.cancelled().await })
-        .await?;
-    Ok(())
+    cfg.bind().await?.serve(registry, cancel).await
 }
 
 #[cfg(test)]

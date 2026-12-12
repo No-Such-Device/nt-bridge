@@ -47,6 +47,9 @@ jobs:
           lipo target/release/nt-bridge -verify_arch x86_64
           codesign --force --sign - target/release/nt-bridge
           codesign --verify target/release/nt-bridge
+          scripts/build-macos-app.sh
+          lipo "target/release/NT Bridge.app/Contents/MacOS/NT Bridge" -verify_arch arm64
+          lipo "target/release/NT Bridge.app/Contents/MacOS/NT Bridge" -verify_arch x86_64
       - name: Check version and package
         env:
           PLATFORM: ${{ matrix.platform }}
@@ -63,6 +66,9 @@ jobs:
           name="nt-bridge-$tag-$PLATFORM"
           mkdir -p "dist/$name"
           cp "target/release/$exe" README.md LICENSE "dist/$name/"
+          if [[ $RUNNER_OS == macOS ]]; then
+            cp -R "target/release/NT Bridge.app" "dist/$name/"
+          fi
           cd dist
           if [[ $RUNNER_OS == Windows ]]; then
             pwsh -NoProfile -Command "Compress-Archive -Path '$name' -DestinationPath '$name.zip'"

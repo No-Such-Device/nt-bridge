@@ -30,13 +30,35 @@ The executable includes the operator guide. You do not need Rust to run it.
 | Computer | Download ending | How to start |
 |---|---|---|
 | Windows x64 | `windows-x86_64.zip` | Extract All, open the extracted folder in PowerShell |
-| Apple silicon or Intel Mac | `macos-universal.tar.gz` | Double-click to extract, open Terminal in the extracted folder |
+| Apple silicon or Intel Mac | `macos-universal.tar.gz` | Double-click to extract, then open the menu bar app or use Terminal |
 | Linux x86-64 | `linux-x86_64.tar.gz` | Extract with `tar -xzf <archive>`, then open the extracted folder in a terminal |
 
 The Windows binary is unsigned and the Mac binary is ad hoc signed without
 Apple notarization. You can check your download against `SHA256SUMS` on the same
 release page using `Get-FileHash <archive>` in PowerShell, `shasum -a 256 <archive>`
 on macOS, or `sha256sum <archive>` on Linux.
+
+### Mac menu bar (macOS 13 or later)
+
+Move **NT Bridge.app** to Applications and open it. Click **NT** in the menu
+bar and choose **Connect**. A checkmark means a module is connected. A dashed
+circle means the bridge is starting or waiting for a module. Open the menu to
+see each NT and the listening address.
+
+- **Disconnect** releases MIDI and stops the server for all clients. The menu
+  stays available. Choose **Connect** to start it again.
+- **Open at Login** starts the app when you sign in. The app remembers whether
+  you last left the bridge on or off.
+- **Quit NT Bridge** stops the server and removes the menu. Find NT Bridge in
+  Spotlight to reopen it. Spotlight also shows the menu if the app is already running.
+
+The app includes its own copy of `nt-bridge serve` and reads the same
+[configuration file](#configuration--network-security). Stop any Terminal
+copy first. If you see “Address already in use”, stop the other server and
+choose **Retry Connection**. For older downloads without the app, use the
+Terminal commands below.
+
+### Command line
 
 **Windows PowerShell**
 
@@ -215,6 +237,10 @@ cargo build --locked --release
 
 The executable is in `target/release/`. Follow the startup instructions above
 from that directory.
+
+On macOS 13 or later with Swift 6, run `scripts/build-macos-app.sh` after the
+Cargo build to package and test `target/release/NT Bridge.app`. The app matches
+the architectures of the release executable.
 
 ## Contributing & Internals
 

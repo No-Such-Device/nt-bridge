@@ -1,3 +1,6 @@
+#[cfg(target_os = "macos")]
+mod menu_bar;
+
 use clap::{Parser, Subcommand};
 use nt_bridge::config::{self, Config};
 use nt_bridge::discovery::Found;
@@ -60,6 +63,10 @@ enum Command {
         /// for any address other than loopback.
         #[arg(long)]
         token_file: Option<PathBuf>,
+        /// Private pipe protocol for the bundled macOS app.
+        #[cfg(target_os = "macos")]
+        #[arg(long, hide = true)]
+        menu_bar: bool,
     },
     /// List the NTs connected to this machine.
     List,
@@ -144,7 +151,14 @@ async fn serve(
     let listen_addr = listen
         .or(cfg.listen)
         .unwrap_or_else(|| server::DEFAULT_LISTEN.parse().expect("valid default"));
-    let serve_cfg = ServeConfig::new(listen_addr, token, cfg.max_file_bytes())?;
+    let server = ServeConfig::new(listen_addr, token, cfg.max_file_bytes())?
+        .bind()
+        .await?;
+    let cancel = CancellationToken::new();
+    #[cfg(target_os = "macos")]
+    if matches!(cli.command, Command::Serve { menu_bar: true, .. }) {
+        menu_bar::watch_parent(cancel.clone());
+    }
 
     // Before any port is opened: CoreMIDI updates this process's port list
     // only once a run loop serves its notifications.
@@ -157,11 +171,17 @@ async fn serve(
         registry.clone(),
         TrackerConfig::default(),
     );
-    hp.sync_initial().await?;
+    tokio::select! {
+        result = hp.sync_initial() => result?,
+        () = cancel.cancelled() => return Ok(()),
+    }
     if registry.all().is_empty() {
         warn!("no NT found; serving an empty list");
     }
-    let cancel = CancellationToken::new();
+    #[cfg(target_os = "macos")]
+    if matches!(cli.command, Command::Serve { menu_bar: true, .. }) {
+        tokio::spawn(menu_bar::report(server.local_addr()?, registry.clone()));
+    }
     let stop = cancel.clone();
     tokio::spawn(async move {
         shutdown_signal().await;
@@ -182,7 +202,7 @@ async fn serve(
         std::future::pending::<()>().await
     };
     tokio::select! {
-        result = server::serve(registry.clone(), serve_cfg, cancel) => result,
+        result = server.serve(registry, cancel) => result,
         () = watching => Ok(()),
     }
 }
@@ -213,6 +233,17 @@ async fn shutdown_signal() {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let result = run(&cli).await;
+    #[cfg(target_os = "macos")]
+    if matches!(cli.command, Command::Serve { menu_bar: true, .. })
+        && let Err(error) = &result
+    {
+        menu_bar::report_error(error);
+    }
+    result
+}
+
+async fn run(cli: &Cli) -> anyhow::Result<()> {
     let default_level = match cli.command {
         Command::Serve { .. } => "info",
         _ => "warn",
@@ -267,10 +298,10 @@ async fn main() -> anyhow::Result<()> {
     }
     let cfg = Config::load(cli.config.as_deref())?;
     match &cli.command {
-        Command::Serve { listen, token_file } => {
-            serve(&cli, &cfg, *listen, token_file.clone()).await
-        }
-        Command::List => list(&cli, &cfg).await,
+        Command::Serve {
+            listen, token_file, ..
+        } => serve(cli, &cfg, *listen, token_file.clone()).await,
+        Command::List => list(cli, &cfg).await,
         Command::Openapi { .. } | Command::Skill { .. } | Command::Version => unreachable!(),
     }
 }

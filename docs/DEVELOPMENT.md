@@ -28,6 +28,20 @@ cargo build --release
 
 Note: `tunnel::tests` bind ephemeral loopback TCP sockets to exercise WebSocket upgrades end to end.
 
+## macOS menu bar
+
+After a release build, run `scripts/build-macos-app.sh` on macOS with Swift 6.
+It signs the app and exercises the AppKit menu and bundled CLI on an ephemeral
+loopback port with an NT filter that excludes hardware. Use
+`open "target/release/NT Bridge.app"` to try it. On a fresh launch,
+`--args --connect` starts the bridge and `--args --open-at-login` registers
+the app as a login item. Move the app to Applications before registering.
+
+The app owns one child process. The CLI reserves the configured address before
+MIDI discovery and sends changes in cached module status as newline-delimited
+JSON on stdout. Closing the stdin pipe on disconnect, quit or app exit cancels
+the server. No HTTP polling or external process control is needed.
+
 ## Logging and Wire Tracing
 
 Logs go to `stderr` (`info` default for `serve`, `warn` for other subcommands). Control verbosity with `RUST_LOG`:

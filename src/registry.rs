@@ -72,13 +72,11 @@ pub struct NtEntry {
 
 impl NtEntry {
     pub fn status(&self) -> NtStatus {
-        if self.model.is_none() {
-            return NtStatus::Unsupported;
-        }
         match self.session.health() {
+            Health::Closed => NtStatus::Absent,
+            _ if self.model.is_none() => NtStatus::Unsupported,
             Health::Responsive => NtStatus::Connected,
             Health::Unresponsive => NtStatus::Unresponsive,
-            Health::Closed => NtStatus::Absent,
         }
     }
 

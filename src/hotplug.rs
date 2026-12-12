@@ -593,6 +593,45 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn unplugged_older_firmware_is_absent_until_replugged() {
+        use crate::registry::NtStatus;
+
+        let ports = FakePorts::default();
+        ports.add_device("11112-0077", "in-1", true);
+        ports.0.lock().unwrap().devices[0].firmware = "v1.20.0".into();
+        let registry = Arc::new(Registry::default());
+        let mut hp = Hotplug::new(
+            ports.clone(),
+            PortFilter::default(),
+            Config::default(),
+            registry.clone(),
+            TrackerConfig::default(),
+        );
+        hp.sync_initial().await.unwrap();
+        let entry = registry.by_identity("11112-0077").unwrap();
+        let mut state = entry.session.watch_state();
+        assert_eq!(entry.list_item().status, NtStatus::Unsupported);
+
+        ports.remove_device("11112-0077");
+        hp.sync_once(&HashSet::new()).await;
+        state
+            .wait_for(|s| s.health == Health::Closed)
+            .await
+            .unwrap();
+        assert_eq!(entry.list_item().status, NtStatus::Absent);
+        assert_eq!(entry.detail().status, NtStatus::Absent);
+
+        ports.add_device("11112-0077", "in-1", true);
+        ports.0.lock().unwrap().devices[0].firmware = "v1.20.0".into();
+        hp.sync_once(&HashSet::new()).await;
+        state
+            .wait_for(|s| s.health == Health::Responsive)
+            .await
+            .unwrap();
+        assert_eq!(entry.detail().status, NtStatus::Unsupported);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn unplug_detaches_and_replug_reopens_existing_session() {
         let ports = FakePorts::default();
         ports.add_device("11112-0077", "in-1", true);

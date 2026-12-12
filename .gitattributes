@@ -1,0 +1,3 @@
+# The embedded guide parses YAML delimiters with LF on every platform.
+skills/**/*.md text eol=lf
+*.sh text eol=lf

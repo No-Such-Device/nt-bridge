@@ -43,7 +43,8 @@ jobs:
           cargo build --locked --release --target aarch64-apple-darwin --target x86_64-apple-darwin
           mkdir -p target/release
           lipo -create target/{aarch64,x86_64}-apple-darwin/release/nt-bridge -output target/release/nt-bridge
-          lipo -verify_arch arm64 x86_64 target/release/nt-bridge
+          lipo target/release/nt-bridge -verify_arch arm64
+          lipo target/release/nt-bridge -verify_arch x86_64
           codesign --force --sign - target/release/nt-bridge
           codesign --verify target/release/nt-bridge
       - name: Check version and package

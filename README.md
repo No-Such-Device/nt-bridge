@@ -18,45 +18,75 @@ assistants, scripts, and remote tools on your network.
   not bleed into the NT's analog outputs, and follows unplugs/reboots
   automatically.
 
-## Requirements
+## Download and run
 
-- **Hardware:** Expert Sleepers disting NT running firmware **1.21 or later**
-  (older firmware appears as `unsupported` and supports raw MIDI tunnel
-  pass-through only).
-- **OS:** macOS, Linux or Windows.
-- **Linux:** the ALSA development files to build (`sudo apt install
-  libasound2-dev pkg-config` on Debian and Ubuntu), and membership of the
-  `audio` group to open the MIDI sequencer (`sudo usermod -aG audio $USER`,
-  then log in again).
-- **Windows:** Rust's MSVC toolchain (Visual Studio or its Build Tools, with
-  C++). If no program sees the NT and Device Manager shows its "disting NT"
-  audio device with code 10, unplug and replug it.
-- **Build toolchain:** Rust (edition 2024).
+Connect the disting NT to your computer with a USB data cable. Firmware **1.21 or
+later** enables the assistant tools. Older firmware works with the raw MIDI
+tunnel only.
 
-## Quick Start
+Get the archive for your computer from [GitHub Releases](https://github.com/No-Such-Device/nt-bridge/releases/latest).
+The executable includes the operator guide. You do not need Rust to run it.
 
-Build from source:
+| Computer | Download ending | How to start |
+|---|---|---|
+| Windows x64 | `windows-x86_64.zip` | Extract All, open the extracted folder in PowerShell |
+| Apple silicon or Intel Mac | `macos-universal.tar.gz` | Double-click to extract, open Terminal in the extracted folder |
+| Linux x86-64 | `linux-x86_64.tar.gz` | Extract with `tar -xzf <archive>`, then open the extracted folder in a terminal |
 
-```sh
-cargo build --release
+The Windows binary is unsigned and the Mac binary is ad hoc signed without
+Apple notarization. You can check your download against `SHA256SUMS` on the same
+release page using `Get-FileHash <archive>` in PowerShell, `shasum -a 256 <archive>`
+on macOS, or `sha256sum <archive>` on Linux.
+
+**Windows PowerShell**
+
+```powershell
+.\nt-bridge.exe list
+.\nt-bridge.exe serve
 ```
 
-Check that your disting NT is detected:
+**macOS and Linux**
 
 ```sh
-./target/release/nt-bridge list
+./nt-bridge list
+./nt-bridge serve
 ```
 
-Start the Bridge (runs in the foreground on `http://127.0.0.1:3848` until Ctrl-C
-or SIGTERM):
+`list` should show your module's name, serial, SysEx ID, firmware and support
+status. Leave `serve` running while using the Bridge. Press Ctrl-C to stop it.
+The examples below use `nt-bridge` on your PATH. You can keep using the local
+path shown above instead.
+
+In a second terminal, check what the running Bridge sees.
 
 ```sh
-./target/release/nt-bridge serve
+curl http://127.0.0.1:3848/nts
 ```
+
+In PowerShell, use `Invoke-RestMethod http://127.0.0.1:3848/nts`.
+A module with status `connected` is ready once its initial preset read finishes.
+An empty list means the Bridge is running and has yet to find a module.
+
+### Troubleshooting
+
+- **No module listed** — Check the cable, close other applications using the
+  MIDI port and try again. If the NT is behind a MIDI interface, try
+  `nt-bridge list --port "part of the port name" --sysex-id 0` with the NT's
+  actual ID. Use the same flags with `serve`.
+- **Windows** — If Device Manager shows code 10 on the disting NT audio device,
+  unplug and reconnect the USB cable.
+- **Linux** — You need the ALSA runtime and access to `/dev/snd/seq`. If your
+  distribution grants access via the `audio` group, add your user with
+  `sudo usermod -aG audio "$USER"` and log out and back in.
+- **Absent or unresponsive** — `absent` means the MIDI connection went away.
+  `unresponsive` means the port is present but the NT stopped answering.
+  The Bridge retries automatically. Allow time for a reboot before retrying an edit.
 
 ## Using with an AI Assistant
 
-Add NT Bridge as an HTTP MCP server. For Claude Code:
+Choose **Streamable HTTP** in your MCP client and enter
+`http://127.0.0.1:3848/mcp`. For example, in Claude Code run one of these
+commands on the computer running the assistant.
 
 ```sh
 # Local machine
@@ -66,6 +96,15 @@ claude mcp add --transport http nt-bridge http://127.0.0.1:3848/mcp
 claude mcp add --transport http nt-bridge http://bridge-host:3848/mcp \
   --header "Authorization: Bearer $(cat ~/.config/nt-bridge/token)"
 ```
+
+Try a first request that leaves the preset unchanged.
+
+> List my connected NTs. Show the current preset and trace the signal path to
+> Outputs 1 and 2. Tell me which slots can overwrite those buses. Make no edits.
+
+Preset edits take effect immediately in RAM. Ask the assistant to save under
+a new name when you want to keep a patch. File operations such as deleting an
+SD file take effect immediately on the card.
 
 ### Install the Built-in Operator Skill (Optional)
 
@@ -78,7 +117,7 @@ nt-bridge skill --install ~/.agents/skills/disting-nt-operator
 ```
 
 (The source skill also lives in
-[skills/disting-nt-operator/SKILL.md](skills/disting-nt-operator/SKILL.md).)
+[skills/disting-nt-operator/SKILL.md](https://github.com/No-Such-Device/nt-bridge/blob/main/skills/disting-nt-operator/SKILL.md).)
 
 ### What Your Assistant Can Do
 
@@ -95,9 +134,7 @@ connected (omit it when you have one):
 | Module controls | `show_screen`, `show_cpu`, `check_memory`, `remote_control`, `focus_parameter`, `wake`, `set_setting`, `revert_settings`, `send_tuning` |
 | MicroSD & plug-ins | `list_sd`, `read_sd_file`, `write_sd_file`, `delete_sd_file`, `make_sd_directory`, `rename_sd`, `remount_sd`, `load_plugin`, `install_plugin` |
 
-Edits modify RAM on the module and are confirmed by reading back from the
-hardware; call `save_preset` when you want to write the preset to the MicroSD
-card.
+Use `save_preset` to write a preset to the MicroSD card.
 
 ## CLI Commands & Options
 
@@ -116,7 +153,7 @@ Common flags:
 | `--nt NAME` | Limit to a specific NT name (e.g. `nt-0077`) or serial number |
 | `--port TEXT` | Match a specific MIDI port by name (useful behind a MIDI interface) |
 | `--sysex-id N` | Address the NT at SysEx ID `0–126` instead of scanning |
-| `--scan-all-ids` | Scan every SysEx ID on each port to find multiple NTs on one port |
+| `--scan-all-ids` | List every responding ID on a port. `serve` uses the first reply, so select a particular NT with `--sysex-id` |
 | `--config FILE` | Path to config file (default `~/.config/nt-bridge/config.toml`) |
 | `serve --listen ADDR` | Listen address (default `127.0.0.1:3848`) |
 | `serve --token-file FILE` | Bearer token file (also `NT_BRIDGE_TOKEN`; required off-loopback) |
@@ -124,7 +161,9 @@ Common flags:
 ## Configuration & Network Security
 
 Create `~/.config/nt-bridge/config.toml` to give modules friendly names or
-expose the Bridge on your LAN (CLI flags override file settings):
+expose the Bridge on your LAN. CLI flags override file settings. On Windows,
+pass `--config` with an explicit file path if `HOME` is unset. In that case,
+use a full path for `token_file` too.
 
 ```toml
 listen = "0.0.0.0:3848"
@@ -140,7 +179,9 @@ sysex_id = 0
 Without a custom name, modules are named `nt-` plus the last four characters of
 their serial number (for example, `nt-0077`).
 
-**Security:**
+If you enable LAN access, put a private token in the specified file and give
+it only to trusted clients. A client can modify presets and SD files.
+
 - On loopback (`127.0.0.1` / `::1`), no token is required, and browser origins
   and non-loopback `Host` headers are blocked automatically.
 - Listening on any non-loopback address requires a bearer token, sent as
@@ -161,10 +202,24 @@ their serial number (for example, `nt-0077`).
 Remote `nt_helper` integration over `/nts/{name}/midi` is planned on the
 `nt_helper` side.
 
+## Build from source
+
+Install stable Rust with Cargo. Linux builds need ALSA headers and pkg-config
+(`sudo apt install libasound2-dev pkg-config` on Ubuntu). On Windows, install the
+MSVC Rust toolchain and Visual Studio Build Tools with C++ support. On macOS,
+install Xcode Command Line Tools.
+
+```sh
+cargo build --locked --release
+```
+
+The executable is in `target/release/`. Follow the startup instructions above
+from that directory.
+
 ## Contributing & Internals
 
 For architecture notes, design specs, running tests, wire-level SysEx tracing,
-and hardware probes, see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+and hardware probes, see the [developer guide](https://github.com/No-Such-Device/nt-bridge/blob/main/docs/DEVELOPMENT.md).
 
 ## License
 

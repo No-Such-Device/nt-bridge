@@ -59,6 +59,7 @@ pub struct NtDetail {
     pub preset: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct NtEntry {
     pub name: String,
     /// USB serial, or the CoreMIDI unique ID as 8 hex digits.
@@ -211,6 +212,17 @@ impl Registry {
         let entry = Arc::new(build(name));
         nts.push(Arc::clone(&entry));
         Registered::Added(entry)
+    }
+
+    /// Publish the new port name after a replug, keeping the live session
+    /// and model shared with existing clients.
+    pub(crate) fn update_port(&self, identity: &str, port: &str) {
+        let mut nts = self.nts.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = nts.iter_mut().find(|n| n.identity == identity)
+            && entry.port != port
+        {
+            port.clone_into(&mut Arc::make_mut(entry).port);
+        }
     }
 
     /// The NT with this identity (USB serial), if it was ever seen.

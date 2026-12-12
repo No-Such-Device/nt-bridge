@@ -123,7 +123,7 @@ pub struct Hotplug<P: MidiPorts> {
     session_cfg: SessionConfig,
     tracker_cfg: TrackerConfig,
     presence: Presence,
-    open_ports: HashMap<String, String>,
+    open_ports: HashMap<String, UsbNt>,
     /// NTs on USB but not yet served: since when.
     waiting: HashMap<String, Instant>,
     /// Set when `filtered_ports` transiently failed, so the retry timer re-runs.
@@ -193,8 +193,8 @@ impl<P: MidiPorts> Hotplug<P> {
         // Gone and back already: the old ports are dead whatever the list
         // says, even if it cannot be read now.
         let mut detached_bounced = Vec::new();
-        self.open_ports.retain(|identity, input| {
-            let is_bounced = bounced.contains(input);
+        self.open_ports.retain(|identity, port| {
+            let is_bounced = bounced.contains(&port.input_id);
             if is_bounced {
                 info!(%identity, "NT went away");
                 if let Some(entry) = self.registry.by_identity(identity) {
@@ -224,12 +224,17 @@ impl<P: MidiPorts> Hotplug<P> {
     }
 
     async fn reconcile(&mut self, nts: Vec<UsbNt>, bounced: &HashSet<String>) {
-        let present: HashMap<String, &UsbNt> = nts.iter().map(|n| (n.identity(), n)).collect();
-        debug!(nts = ?present.keys().collect::<Vec<_>>(), "MIDI setup checked");
-        self.open_ports.retain(|identity, _| {
-            let here = present.contains_key(identity);
+        let present: HashSet<String> = nts.iter().map(UsbNt::identity).collect();
+        debug!(nts = ?present, "MIDI setup checked");
+        self.open_ports.retain(|identity, port| {
+            // A rescan can be the only notification after lost MIDI events.
+            let here = nts.iter().any(|n| {
+                n.input_id == port.input_id
+                    && n.output_id == port.output_id
+                    && n.identity() == *identity
+            });
             if !here {
-                info!(%identity, "NT unplugged");
+                info!(%identity, "NT ports went away");
                 if let Some(entry) = self.registry.by_identity(identity) {
                     entry.session.detach();
                 }
@@ -237,7 +242,7 @@ impl<P: MidiPorts> Hotplug<P> {
             here
         });
         self.waiting
-            .retain(|identity, _| present.contains_key(identity));
+            .retain(|identity, _| present.contains(identity));
         for nt in &nts {
             let identity = nt.identity();
             if self.open_ports.contains_key(&identity) {
@@ -258,6 +263,7 @@ impl<P: MidiPorts> Hotplug<P> {
             let opened = if let Some(entry) = self.registry.by_identity(&identity) {
                 match self.ports.reopen(nt, &entry.session) {
                     Ok(()) => {
+                        self.registry.update_port(&identity, &nt.port_name);
                         info!(name = %entry.name, %identity, "NT plugged in again");
                         true
                     }
@@ -271,7 +277,7 @@ impl<P: MidiPorts> Hotplug<P> {
             };
             if opened {
                 self.waiting.remove(&identity);
-                self.open_ports.insert(identity, nt.input_id.clone());
+                self.open_ports.insert(identity, nt.clone());
             }
         }
     }
@@ -632,6 +638,36 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn changed_endpoints_reopen_the_same_session_without_a_removal_notice() {
+        let ports = FakePorts::default();
+        ports.add_device("11112-0077", "in-1", true);
+        let registry = Arc::new(Registry::default());
+        let mut hp = Hotplug::new(
+            ports.clone(),
+            PortFilter::default(),
+            Config::default(),
+            registry.clone(),
+            TrackerConfig::default(),
+        );
+        hp.sync_initial().await.unwrap();
+        let mut state = registry.find(None).unwrap().session.watch_state();
+        let initial = state.borrow().ports;
+
+        // A rescan after missed setup events can find the same serial on new ports.
+        ports.remove_device("11112-0077");
+        ports.add_device("11112-0077", "in-2", true);
+        hp.sync_once(&HashSet::new()).await;
+        assert_eq!(ports.reopens("11112-0077"), 1);
+        state.wait_for(|s| s.ports > initial).await.unwrap();
+
+        ports.0.lock().unwrap().devices[0].usb.output_id = "out-3".into();
+        hp.sync_once(&HashSet::new()).await;
+        assert_eq!(ports.reopens("11112-0077"), 2);
+        hp.sync_once(&HashSet::new()).await;
+        assert_eq!(ports.reopens("11112-0077"), 2, "unchanged ports stay open");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn unplug_detaches_and_replug_reopens_existing_session() {
         let ports = FakePorts::default();
         ports.add_device("11112-0077", "in-1", true);
@@ -655,12 +691,17 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(entry.session.health(), Health::Closed);
 
-        ports.add_device("11112-0077", "in-1", true);
-        tx.send(SetupEvent::SourceAdded("in-1".into())).unwrap();
+        ports.add_device("11112-0077", "in-2", true);
+        ports.0.lock().unwrap().devices[0].usb.port_name = "disting NT 29:0".into();
+        tx.send(SetupEvent::SourceAdded("in-2".into())).unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(entry.session.health(), Health::Responsive);
         assert_eq!(ports.reopens("11112-0077"), 1);
         assert_eq!(registry.all().len(), 1, "same entry reused");
+        assert_eq!(
+            registry.find(None).unwrap().detail().port,
+            "disting NT 29:0"
+        );
         task.abort();
     }
 

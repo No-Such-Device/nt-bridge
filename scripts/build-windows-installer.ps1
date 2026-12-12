@@ -6,11 +6,11 @@ $version = (./target/release/nt-bridge.exe version) -replace '^nt-bridge ', ''
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid version' }
 & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /platform:x64 /codepage:65001 `
     /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll `
-    /win32icon:desktop/windows/nt-bridge.ico '/out:target/release/NT Bridge.exe' desktop/windows/Tray.cs
+    /win32icon:desktop\windows\nt-bridge.ico '/out:target\release\NT Bridge.exe' desktop\windows\Tray.cs
 if ($LASTEXITCODE) { throw 'Tray compilation failed' }
 $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
 if (!(Test-Path $compiler)) { $compiler = (Get-Command ISCC.exe).Source }
-& $compiler "/DVersion=$version" desktop/windows/setup.iss
+& $compiler "/DVersion=$version" desktop\windows\setup.iss
 if ($LASTEXITCODE) { throw 'Inno Setup failed' }
 if (!$TestInstall) { return }
 
